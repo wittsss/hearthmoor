@@ -36,6 +36,8 @@ pub(super) struct Open {
 #[derive(Resource, Default)]
 pub(super) struct Dialog {
     pub(super) open: Option<Open>,
+    /// A person whose goods the hero asked to see, for [`super::vendor`] to open.
+    pub(super) trade: Option<Entity>,
     /// Bumped on every change, for the view.
     rev: u32,
 }
@@ -108,6 +110,8 @@ pub(super) enum Action {
     Show(Page),
     Accept(String),
     Complete(String),
+    /// "Let me browse your goods": the stock merchant window.
+    Trade,
     Close,
 }
 
@@ -287,6 +291,17 @@ pub(super) fn draw_dialog(
                         ],
                     ));
                 }
+                if zone.vendor(open.entry).is_some() {
+                    p.spawn((
+                        Button,
+                        Node {
+                            padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
+                            ..default()
+                        },
+                        Action::Trade,
+                        children![text(&f, "Let me browse your goods.", 15.0, GOLD)],
+                    ));
+                }
                 row(p, |r| {
                     r.spawn(button(&f, "Goodbye", Action::Close, false));
                 });
@@ -433,6 +448,10 @@ pub(super) fn run(
     };
     match action {
         Action::Show(page) => dialog.show(page),
+        Action::Trade => {
+            dialog.trade = dialog.open.as_ref().map(|o| o.npc);
+            dialog.close();
+        }
         Action::Close => {
             chronicle.cue(sounds::TALK_CLOSE);
             dialog.close();

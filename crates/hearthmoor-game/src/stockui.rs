@@ -1,5 +1,5 @@
 //! The stock interface, trimmed to what Hearthmoor uses: the bags, the character window, the loot
-//! window, item tooltips and the popups and error lines they raise. The rest of FrameXML (the action bar,
+//! and merchant windows, item tooltips and the popups and error lines they raise. The rest of FrameXML (the action bar,
 //! unit frames, minimap, chat) duplicates Hearthmoor's own panels, so it is hidden once the UI is
 //! up, and the stock key bindings that Hearthmoor's own keys mean something else by are cleared
 //! for the session (never saved).
@@ -41,6 +41,13 @@ if GameMenuButtonLogout then
 end
 -- The loot window opens beside the hero, clear of Hearthmoor's skills panel, instead of in the
 -- left panel slot; Escape still closes it.
+-- So does the merchant window.
+if MerchantFrame then
+    UIPanelWindows["MerchantFrame"] = nil
+    table.insert(UISpecialFrames, "MerchantFrame")
+    MerchantFrame:ClearAllPoints()
+    MerchantFrame:SetPoint("CENTER", UIParent, "CENTER", -170, 40)
+end
 if LootFrame then
     UIPanelWindows["LootFrame"] = nil
     table.insert(UISpecialFrames, "LootFrame")

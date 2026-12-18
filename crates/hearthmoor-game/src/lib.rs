@@ -28,6 +28,7 @@ mod sounds;
 mod stockui;
 mod ui;
 mod units;
+mod vendor;
 
 use benilla_world::schedule::WorldStage;
 use bevy::prelude::*;
@@ -76,6 +77,8 @@ impl Plugin for HearthmoorPlugin {
             .init_resource::<combat::Target>()
             .init_resource::<loot::LootRequests>()
             .init_resource::<loot::Looting>()
+            .init_resource::<vendor::VendorRequests>()
+            .init_resource::<vendor::Shop>()
             .init_resource::<combat::HeroState>()
             .init_resource::<creatures::Respawns>()
             .init_resource::<ui::Chronicle>()
@@ -126,6 +129,7 @@ impl Plugin for HearthmoorPlugin {
                     combat::creature_attacks,
                     loot::roll_deaths,
                     loot::serve_loot,
+                    vendor::serve_shop,
                     combat::reap,
                     combat::hero_vitals,
                     dialog::track,

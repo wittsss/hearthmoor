@@ -411,7 +411,10 @@ pub(super) fn serve(
     mut quests: ResMut<Quests>,
     mut paid: Local<Option<(u32, std::collections::BTreeSet<String>)>>,
     mut chronicle: ResMut<Chronicle>,
-    mut loot: ResMut<super::loot::LootRequests>,
+    (mut loot, mut shop): (
+        ResMut<super::loot::LootRequests>,
+        ResMut<super::vendor::VendorRequests>,
+    ),
 ) {
     let Some(link) = link else {
         return;
@@ -467,6 +470,12 @@ pub(super) fn serve(
             | ClientCommand::LootMoney
             | ClientCommand::LootRelease { .. } => {
                 loot.0.push(cmd.clone());
+                continue;
+            }
+            ClientCommand::BuyItem { .. }
+            | ClientCommand::BuyItemInSlot { .. }
+            | ClientCommand::SellItem { .. } => {
+                shop.0.push(cmd.clone());
                 continue;
             }
             _ => {}

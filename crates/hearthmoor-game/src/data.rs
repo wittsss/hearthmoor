@@ -25,6 +25,16 @@ pub(super) struct ZoneFile {
     pub(super) item: Vec<ItemDef>,
     #[serde(default)]
     pub(super) loot: Vec<LootDef>,
+    #[serde(default)]
+    pub(super) vendor: Vec<VendorDef>,
+}
+
+/// A vendor's stock (`npc_vendor`): unlimited, in the order the window lists it.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub(super) struct VendorDef {
+    /// The person's `creature_template` entry.
+    pub(super) npc: u32,
+    pub(super) items: Vec<u32>,
 }
 
 /// One row of a creature's loot table (`creature_loot_template`): rolled on its own at every
@@ -99,6 +109,9 @@ pub(super) struct ItemDef {
     /// `(ItemModType, value)` pairs.
     #[serde(default)]
     pub(super) stats: Vec<(u32, i32)>,
+    /// How many one purchase gives, for `buy_price`.
+    #[serde(default = "one")]
+    pub(super) buy_count: u32,
 }
 
 fn one() -> u32 {
@@ -320,6 +333,7 @@ impl Zone {
                     npc: Vec::new(),
                     item: Vec::new(),
                     loot: Vec::new(),
+                    vendor: Vec::new(),
                 })
             }
         }
@@ -331,6 +345,11 @@ impl Zone {
 
     pub(super) fn creature(&self, entry: u32) -> Option<&CreatureDef> {
         self.0.creature.iter().find(|c| c.entry == entry)
+    }
+
+    /// What a person sells, if they sell.
+    pub(super) fn vendor(&self, npc: u32) -> Option<&VendorDef> {
+        self.0.vendor.iter().find(|v| v.npc == npc)
     }
 
     /// The loot table of a creature entry.

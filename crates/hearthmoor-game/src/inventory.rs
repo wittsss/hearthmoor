@@ -477,6 +477,7 @@ mod tests {
             container_slots: 0,
             description: String::new(),
             stats: Vec::new(),
+            buy_count: 1,
         }
     }
 

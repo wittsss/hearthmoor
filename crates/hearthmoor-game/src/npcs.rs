@@ -326,6 +326,7 @@ pub(super) fn settle(
 
 /// Opens the talk once the hero is close enough, and turns the person to face it.
 pub(super) fn reach_talk(
+    zone: Res<Zone>,
     mut talk: ResMut<TalkOrder>,
     mut dialog: ResMut<Dialog>,
     quests: Res<Quests>,
@@ -345,6 +346,13 @@ pub(super) fn reach_talk(
     talk.0 = None;
     let to_hero = me.translation - tf.translation;
     tf.rotation = Quat::from_rotation_y(units::yaw_toward(to_hero));
+    // A vendor with nothing else to say opens the shop at once.
+    if zone.vendor(npc.entry).is_some()
+        && super::dialog::options(&quests, &skills, npc.entry).is_empty()
+    {
+        dialog.trade = Some(e);
+        return;
+    }
     chronicle.cue(super::sounds::TALK_OPEN);
     dialog.open(e, npc.entry, &npc.name, &quests, &skills);
 }

@@ -13,8 +13,10 @@
 //! - `HEARTHMOOR_MAX_S=<s>` quits after that many real seconds.
 //! - `HEARTHMOOR_OPEN=1` opens the stock bags and character window ten seconds in.
 
+use super::inventory::{PACK_FIRST, SLOTS};
 use super::loot::{Loot, LootRequests, Looting};
 use super::realm::Belongings;
+use super::vendor::{Shop, VendorRequests};
 use benilla_app::host::ClientCommand;
 use benilla_world::world_point::WorldPoint;
 use bevy::prelude::*;
@@ -68,6 +70,20 @@ pub(super) fn plugin(app: &mut App) {
 
 /// Corpses with loot on them.
 type Corpses<'w, 's> = Query<'w, 's, (Entity, &'static Transform), (With<Loot>, Without<Hero>)>;
+
+/// Free pack slots at or under which the bot sells its junk.
+const BOT_SELL_AT: usize = 3;
+
+/// What the bot loots and sells with: the looting state, corpses with loot, the pack and purse,
+/// the shop, and the two request queues it presses through.
+type Trade<'w, 's> = (
+    ResMut<'w, Looting>,
+    Corpses<'w, 's>,
+    Res<'w, Belongings>,
+    ResMut<'w, LootRequests>,
+    Res<'w, Shop>,
+    ResMut<'w, VendorRequests>,
+);
 /// How far the bot goes out of its way for a corpse with loot, yards.
 const BOT_LOOT_RANGE: f32 = 15.0;
 /// Pictures asked for, by name, and when to quit.
@@ -288,14 +304,9 @@ fn autoquest(
     mut target: ResMut<Target>,
     (mut talk, mut order): (ResMut<TalkOrder>, ResMut<MoveOrder>),
     hero: Query<(Entity, &Transform), With<Hero>>,
-    npcs: Query<(Entity, &Npc), Without<Hero>>,
+    npcs: Query<(Entity, &Npc, &Transform), Without<Hero>>,
     creatures: Query<(Entity, &Transform, &Creature), Without<Hero>>,
-    (mut looting, corpses, purse, mut requests): (
-        ResMut<Looting>,
-        Corpses,
-        Res<Belongings>,
-        ResMut<LootRequests>,
-    ),
+    (mut looting, corpses, purse, mut requests, shop, mut sales): Trade,
 ) {
     let now = real.elapsed_secs();
     if quests.all_done() {
@@ -453,6 +464,51 @@ fn autoquest(
     if looting.walk_to.is_some() {
         return;
     }
+
+    // A pack nearly full of junk goes to the nearest vendor: sell every grey item, then move on.
+    let free = (PACK_FIRST..SLOTS as u8)
+        .filter(|s| purse.inv.get(*s).is_none())
+        .count();
+    let junk: Vec<u64> = purse
+        .inv
+        .items()
+        .filter(|(slot, st)| {
+            *slot >= PACK_FIRST
+                && zone
+                    .item(st.entry)
+                    .is_some_and(|d| d.quality == 0 && d.sell_price > 0)
+        })
+        .map(|(_, st)| st.guid)
+        .collect();
+    if shop.is_open() {
+        if !junk.is_empty() {
+            bot.say(format!("sells {} junk", junk.len()));
+            if let Some(vendor) = shop.guid() {
+                for g in junk {
+                    sales.0.push(ClientCommand::SellItem {
+                        vendor,
+                        item_guid: g,
+                        count: 0,
+                    });
+                }
+            }
+            return;
+        }
+    } else if free <= BOT_SELL_AT && !junk.is_empty() {
+        let vendor = npcs
+            .iter()
+            .filter(|(_, n, _)| {
+                zone.vendor(n.entry).is_some()
+                    && dialog::options(&quests, &skills, n.entry).is_empty()
+            })
+            .map(|(e, _, tf)| (e, flat(tf.translation - me.translation).length()))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((e, _)) = vendor {
+            bot.say("takes its junk to a vendor".into());
+            talk.0 = Some(e);
+            return;
+        }
+    }
     let corpse = corpses
         .iter()
         .map(|(e, tf)| (e, flat(tf.translation - me.translation).length()))
@@ -463,7 +519,11 @@ fn autoquest(
         return;
     }
 
-    let person = |entry: u32| npcs.iter().find(|(_, n)| n.entry == entry).map(|(e, _)| e);
+    let person = |entry: u32| {
+        npcs.iter()
+            .find(|(_, n, _)| n.entry == entry)
+            .map(|(e, ..)| e)
+    };
     // Hand in what is ready.
     let ready = quests
         .active()
@@ -536,6 +596,7 @@ fn describe(a: &Action) -> String {
         Action::Show(p) => format!("{p:?}"),
         Action::Accept(id) => format!("Accept {id}"),
         Action::Complete(id) => format!("Complete {id}"),
+        Action::Trade => "Browse goods".into(),
         Action::Close => "Goodbye".into(),
     }
 }

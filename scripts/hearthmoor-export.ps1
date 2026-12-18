@@ -31,6 +31,9 @@ $zones = @{
         # Osworth, Dane Winslow, Drusilla La Salle, Jorik Kerridan, Priestess Anetta, Brother
         # Sammuel, Brother Paxton, Khelden Bremen, Northshire Guard, Northshire Peasant.
         npcs = @(823, 197, 911, 196, 78, 1213, 190, 152, 11940, 9296, 6373, 459, 915, 375, 925, 951, 198, 1642, 11260)
+        # Vendors among them, whose npc_vendor stock is exported: Janos Hammerknuckle (weapons),
+        # Brother Danil (food and drink), Dermot Johns (cloth and leather), Godric Rothgar (mail).
+        vendors = @(78, 152, 190, 1213)
         start = @(-8949.95, -132.49, 83.53)
         # Items the hero starts with or earns: a human warrior's starting kit (playercreateinfo_item),
         # then Northshire's own quest rewards.
@@ -204,13 +207,27 @@ foreach ($p in $people) {
 }
 
 # The items, with every field SMSG_ITEM_QUERY_SINGLE_RESPONSE carries that Hearthmoor's items use.
-$itemIds = (@($z.items) + @($lootItems) | Sort-Object -Unique) -join ','
+# Vendor stock, in the vendor's own row order. Limited stock (maxcount) is not exported yet.
+$vendorText = [Text.StringBuilder]::new()
+$vendorItems = @()
+foreach ($v in $z.vendors) {
+    $rows = Invoke-Query "SELECT item FROM npc_vendor WHERE entry = $v AND condition_id = 0 ORDER BY slot, item;"
+    $stock = @($rows | ForEach-Object { $_[0] })
+    $vendorItems += $stock
+    [void]$vendorText.AppendLine('[[vendor]]')
+    [void]$vendorText.AppendLine("npc = $v")
+    [void]$vendorText.AppendLine("items = [$($stock -join ', ')]")
+    [void]$vendorText.AppendLine()
+}
+
+$itemIds = (@($z.items) + @($lootItems) + @($vendorItems) | Sort-Object -Unique) -join ','
 $items = Invoke-Query @"
 SELECT i.entry, i.name, i.class, i.subclass, i.display_id, i.quality, i.flags, i.buy_price,
        i.sell_price, i.inventory_type, i.item_level, i.required_level, i.max_count, i.stackable,
        i.armor, i.dmg_min1, i.dmg_max1, i.dmg_type1, i.delay, i.block, i.bonding, i.material,
        i.sheath, i.max_durability, i.container_slots, IFNULL(i.description, ''),
-       i.stat_type1, i.stat_value1, i.stat_type2, i.stat_value2, i.stat_type3, i.stat_value3
+       i.stat_type1, i.stat_value1, i.stat_type2, i.stat_value2, i.stat_type3, i.stat_value3,
+       i.buy_count
 FROM item_template i
 WHERE i.entry IN ($itemIds)
   AND i.patch = (SELECT MAX(p.patch) FROM item_template p WHERE p.entry = i.entry)
@@ -248,14 +265,16 @@ foreach ($i in $items) {
     [void]$out.AppendLine("container_slots = $($f[24])")
     [void]$out.AppendLine("description = $(Format-Str $f[25])")
     [void]$out.AppendLine("stats = [$($stats -join ', ')]")
+    [void]$out.AppendLine("buy_count = $($f[32])")
     [void]$out.AppendLine()
 }
 
 [void]$out.Append($loot.ToString())
+[void]$out.Append($vendorText.ToString())
 
 $root = Split-Path -Parent $PSScriptRoot
 $dir = Join-Path $root 'hearthmoor-data'
 New-Item -ItemType Directory -Force $dir | Out-Null
 $file = Join-Path $dir "$Zone.toml"
 [IO.File]::WriteAllText($file, $out.ToString(), [Text.UTF8Encoding]::new($false))
-"wrote $file : $($templates.Count) creature types, $count spawns, $npcCount people, $($items.Count) items, $lootRows loot rows"
+"wrote $file : $($templates.Count) creature types, $count spawns, $npcCount people, $($items.Count) items, $lootRows loot rows, $($z.vendors.Count) vendors"

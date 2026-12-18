@@ -26,6 +26,8 @@ The save game is `benilla-config/hearthmoor/save.toml`: skill XP and quest progr
 | Left click ground | Walk there |
 | Left or right click a creature, or Tab | Fight it (auto-attack until it falls) |
 | Left click a person or their name | Walk over and talk |
+| Left click a sparkling corpse | Walk over and loot it (the stock loot window); Shift-click takes it all |
+| "Let me browse your goods", or talk to a vendor | The stock merchant window: click to buy, right-click a bag item to sell |
 | 1, 2 | Heroic Strike, Thunder Clap (once a trainer teaches them) |
 | Esc | Stand down / close the talk window |
 | Wheel, Q/E, middle-drag | Zoom, turn the camera |
