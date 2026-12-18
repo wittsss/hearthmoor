@@ -42,7 +42,7 @@ use super::dialog::{self, Action, Dialog, Page};
 use super::hero::{Hero, MoveOrder};
 use super::npcs::{Npc, TalkOrder};
 use super::quests::{Killed, Objective, Quests};
-use super::skills::{Skill, Skills};
+use super::skills::{CombatStyle, Skill, Skills};
 use super::ui::Chronicle;
 use super::units::{flat, Fx};
 
@@ -272,6 +272,20 @@ fn crowd_goal(quests: &Quests, skills: &Skills) -> Option<u32> {
     })
 }
 
+/// The combat style that trains the skill an open level objective asks for, if there is one.
+fn style_goal(quests: &Quests, skills: &Skills) -> Option<CombatStyle> {
+    quests.active().find_map(|q| {
+        q.objective.iter().enumerate().find_map(|(i, o)| match o {
+            Objective::Level { skill, .. } if quests.have(q, i, skills) < o.need() => {
+                CombatStyle::ALL
+                    .into_iter()
+                    .find(|s| s.skill().key() == skill)
+            }
+            _ => None,
+        })
+    })
+}
+
 /// Logs the worn gear's durability and the purse whenever either changes (a death, a repair, a
 /// sale, loot), so a run's wear and repair bills can be read from its log.
 fn log_gear(zone: Res<Zone>, b: Res<Belongings>, mut last: Local<String>) {
@@ -396,7 +410,7 @@ fn autoquest(
     mut chronicle: ResMut<Chronicle>,
     mut state: ResMut<HeroState>,
     mut target: ResMut<Target>,
-    (mut talk, mut order): (ResMut<TalkOrder>, ResMut<MoveOrder>),
+    (mut talk, mut order, mut style): (ResMut<TalkOrder>, ResMut<MoveOrder>, ResMut<CombatStyle>),
     hero: Query<(Entity, &Transform), With<Hero>>,
     npcs: Query<(Entity, &Npc, &Transform), Without<Hero>>,
     creatures: Query<(Entity, &Transform, &Creature), Without<Hero>>,
@@ -476,6 +490,12 @@ fn autoquest(
         return;
     }
     bot.reading = 0.0;
+
+    // The stance a level objective needs (Strength 5 is trained Aggressive), else Accurate.
+    let wanted = style_goal(&quests, &skills).unwrap_or_default();
+    if *style != wanted {
+        *style = wanted;
+    }
 
     // Abilities: pressed as a player would, the moment each is ready and a fight is on; a crowd
     // clap waits for the crowd.

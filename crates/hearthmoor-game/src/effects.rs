@@ -6,10 +6,6 @@ use std::collections::HashMap;
 use bevy::prelude::*;
 use serde::Deserialize;
 
-use super::creatures::Creature;
-use super::hero::Hero;
-use benilla_app::host::MovementState;
-
 /// Dazed: movement slowed by half, seconds.
 pub(super) const DAZE_S: f32 = 6.0;
 pub(super) const DAZE_SPEED: f32 = 0.5;
@@ -23,8 +19,6 @@ pub(super) const SUNDER_ARMOR_PER_STACK: f32 = 0.1;
 /// Opening: the window after a dodge or a block.
 pub(super) const OPENING_S: f32 = 4.0;
 
-/// A creature that moves further than this in a frame was put somewhere, not walked.
-const JUMP: f32 = 3.0;
 const EPS: f32 = 1e-3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Deserialize)]
@@ -175,19 +169,24 @@ impl Effects {
     }
 }
 
-/// The effects on each creature, and where it stood last frame for the slow.
+/// The effects on each creature.
 #[derive(Resource, Default)]
 pub(super) struct Afflictions {
-    by_unit: HashMap<Entity, (Effects, Option<Vec3>)>,
+    by_unit: HashMap<Entity, Effects>,
 }
 
 impl Afflictions {
     pub(super) fn get(&self, e: Entity) -> Option<&Effects> {
-        self.by_unit.get(&e).map(|(fx, _)| fx)
+        self.by_unit.get(&e)
+    }
+
+    /// The share of its speed `e` keeps: what a creature's movement multiplies its pace by.
+    pub(super) fn speed(&self, e: Entity) -> f32 {
+        self.get(e).map_or(1.0, Effects::speed)
     }
 
     pub(super) fn on(&mut self, e: Entity) -> &mut Effects {
-        &mut self.by_unit.entry(e).or_default().0
+        self.by_unit.entry(e).or_default()
     }
 
     /// Forgets the units `keep` says are gone.
@@ -198,44 +197,14 @@ impl Afflictions {
     /// Advances every unit's effects; the bleed damage each took, and forgets the cleared.
     pub(super) fn tick(&mut self, dt: f32) -> Vec<(Entity, f32)> {
         let mut due = Vec::new();
-        for (e, (fx, _)) in &mut self.by_unit {
+        for (e, fx) in &mut self.by_unit {
             let d = fx.tick(dt);
             if d > 0.0 {
                 due.push((*e, d));
             }
         }
-        self.by_unit.retain(|_, (fx, _)| !fx.is_empty());
+        self.by_unit.retain(|_, fx| !fx.is_empty());
         due
-    }
-}
-
-type Walker = (&'static mut Transform, &'static mut MovementState);
-
-/// Dazed creatures cover half the ground. The creatures' own movement runs first
-/// ([`super::creatures::think`]); this keeps only the share of this frame's step that the effect
-/// leaves, from where the creature stood after the last one.
-pub(super) fn slow_creatures(
-    mut afflictions: ResMut<Afflictions>,
-    mut creatures: Query<Walker, (With<Creature>, Without<Hero>)>,
-) {
-    for (e, (fx, last)) in &mut afflictions.by_unit {
-        let Ok((mut tf, mut mv)) = creatures.get_mut(*e) else {
-            *last = None;
-            continue;
-        };
-        let speed = fx.speed();
-        if speed >= 1.0 {
-            *last = None;
-            continue;
-        }
-        if let Some(prev) = *last {
-            let step = tf.translation - prev;
-            if step.length() < JUMP {
-                tf.translation = prev + step * speed;
-                mv.speed *= speed;
-            }
-        }
-        *last = Some(tf.translation);
     }
 }
 
@@ -309,5 +278,20 @@ mod tests {
         assert!(a.get(e).is_some_and(|fx| fx.has(Effect::Dazed)));
         a.tick(DAZE_S + 1.0);
         assert!(a.get(e).is_none());
+    }
+
+    #[test]
+    fn a_creatures_pace_follows_its_effects() {
+        let mut a = Afflictions::default();
+        let (dazed, free) = {
+            let mut w = World::new();
+            (w.spawn_empty().id(), w.spawn_empty().id())
+        };
+        a.on(dazed).apply(Effect::Dazed, 0.0);
+        a.on(free).apply(Effect::Bleeding, 10.0);
+        assert_eq!(a.speed(dazed), DAZE_SPEED);
+        assert_eq!(a.speed(free), 1.0);
+        a.tick(DAZE_S + 1.0);
+        assert_eq!(a.speed(dazed), 1.0);
     }
 }

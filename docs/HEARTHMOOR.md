@@ -1,7 +1,7 @@
 # Hearthmoor
 
 An offline, top-down RPG built on the benilla engine: click to move, tab-target fights, skills
-that level 1–99 from use, RuneScape-style, and a quest chain per zone. There is no server. The hero,
+that level 1–99 from use, RuneScape-style, abilities you press, and a quest chain per zone. There is no server. The hero,
 the creatures and the people are local units the engine dresses with the player's own 1.12.1 client
 data. The game is its own crate, `crates/hearthmoor-game`, and the launcher is `crates/hearthmoor`.
 The game reaches the client only through `benilla_app::host` and starts it with
@@ -22,7 +22,7 @@ The game reaches the client only through `benilla_app::host` and starts it with
    this still loads, without them: **re-run the export** (the owner does, never an agent) to get them.
 3. `cargo run --profile play -p hearthmoor`
 
-The save game is `benilla-config/hearthmoor/save.toml`: skill XP, quest progress, the purse, the
+The save game is `benilla-config/hearthmoor/save.toml`: skill XP (Attack, Strength, Defence), quest progress, the purse, the
 items the hero carries and wears, and the durability each has lost (save version 3).
 
 ## Playing
@@ -30,12 +30,13 @@ items the hero carries and wears, and the durability each has lost (save version
 | Input | Does |
 | --- | --- |
 | Left click ground | Walk there |
-| Left or right click a creature, or Tab | Fight it (auto-attack until it falls) |
+| Left or right click a creature, or Tab | Fight it (white swings are automatic until it falls) |
 | Left click a person or their name | Walk over and talk |
 | Left click a sparkling corpse | Walk over and loot it (the stock loot window); Shift-click takes it all |
 | "Let me browse your goods", or talk to a vendor | The stock merchant window: click to buy, right-click a bag item to sell |
 | The merchant window's repair button (an armorer) | Mends the gear that has lost durability, at the price the window shows |
-| 1, 2 | Heroic Strike, Thunder Clap (once a trainer teaches them) |
+| 1, 2, 3, 4 | Heroic Strike, Thunder Clap, Rend, Revenge (when unlocked; abilities fire only when pressed) |
+| Accurate, Aggressive, Defensive buttons | The combat style: which skill the damage you deal trains |
 | Esc | Stand down / close the talk window |
 | Wheel, Q/E, middle-drag | Zoom, turn the camera |
 | B | The bags (the stock WoW backpack) |
@@ -43,9 +44,33 @@ items the hero carries and wears, and the durability each has lost (save version
 | Right-click an item in the bags | Wear it (or take it off, from the character window) |
 | Drag an item out of the bags | Destroy it |
 
-Skills: Melee (swings), Defence (blows taken), Heroic Strike and Thunder Clap (their uses). One XP
-per point of damage, on the curve `40 · (level − 1)^2.2`. Combat level is
-`0.4 · (Melee + Defence) + 0.1 · (both abilities)`.
+### Skills, styles and abilities
+
+Skills are Attack, Strength and Defence, 1–99, on RuneScape's XP curve (83 XP for level 2, 1,154
+for 10, 13,034,431 for 99; `skills.rs`). Damage dealt trains the style's skill and damage taken
+trains Defence, both at 4 XP per point. Combat level is the mean of the three skills.
+
+| Skill | Trained by | Does |
+| --- | --- | --- |
+| Attack | Accurate style (the default) | Unlocks and scales Heroic Strike and Rend |
+| Strength | Aggressive style | Raises the swing's damage (max hit); unlocks and scales Thunder Clap |
+| Defence | Defensive style, and every blow taken | Raises max health; softens blows 1% per level (capped at 60%, with armor); unlocks and scales Revenge |
+
+Abilities do not level; they unlock at a skill level, and some also need a trainer quest. They are
+data in `content/abilities.toml` (cooldown, rage cost, hit, effects), and each builds on an
+earlier one's effect:
+
+| Key | Ability | Unlock | Does |
+| --- | --- | --- | --- |
+| 1 | Heroic Strike | Attack 1, Llane's quest | A heavy hit; 1.5× on a Dazed foe; adds 3 s to a Bleed |
+| 2 | Thunder Clap | Strength 5, Llane's quest | Hits and Dazes everything within 8 yards |
+| 3 | Rend | Attack 10 | 12 s of Bleeding |
+| 4 | Revenge | Defence 10 | Hits harder than Heroic Strike and Dazes, but only in an Opening |
+
+Effects (`effects.rs`): Dazed (6 s, creatures move at half speed), Bleeding (12 s, a tick every
+2 s), Opening (4 s after a creature dodges the hero or the hero blocks); Sundered is defined for a
+later ability. Creatures dodge 5% of the hero's swings and abilities; the hero blocks 5% of hits
+with a shield worn. A button glows while its payoff is ready.
 
 ## Northshire Valley: the tutorial (levels 1–6)
 
@@ -54,13 +79,13 @@ teaches one thing:
 
 | # | Quest | Giver | Teaches | Reward |
 | --- | --- | --- | --- | --- |
-| 1 | A Watchful Welcome | Deputy Willem | Talking, quest markers | Melee XP |
+| 1 | A Watchful Welcome | Deputy Willem | Talking, quest markers | Attack XP |
 | 2 | Wolves at the Treeline | Marshal McBride | Fighting, Tab, health; the bags and wearing gear | Wolfskin Bracers |
 | 3 | Report to the Trainer | McBride → Llane Beshere | Abilities | Heroic Strike |
 | 4 | Steel Discipline | Llane | Cooldowns | Outfitter Gloves |
 | 5 | Pelts for the Tanner | Eagan Peltskinner | Drops | Soft Fur-lined Shoes |
 | 6 | Scrap for the Forge | Janos Hammerknuckle | Weapons and armor | Militia Shortsword |
-| 7 | The Ringing Blow | Llane | Skill levels (Melee 5) | Thunder Clap, Tapered Pants |
+| 7 | The Ringing Blow | Llane | Skill levels (Strength 5) | Thunder Clap, Tapered Pants |
 | 8 | Thunder in the Ranks | Llane | Fighting crowds | Ensign Cloak |
 | 9 | The Echo Ridge Kobolds | McBride | — | Outfitter Belt |
 | 10 | Brigands in the Vineyard | McBride | Tougher foes | Layered Tunic |
@@ -89,7 +114,7 @@ average damage adds to each swing, and armor softens blows as 1.12 does,
 `armor / (armor + 400 + 85 x attacker level)`, on top of Defence's 1% per level (capped at 60%).
 
 `hearthmoor-game/src/stockui.rs` hides the parts of the stock interface that Hearthmoor's own panels replace
-(action bars, unit frames, minimap, chat) and clears the stock bindings on Tab, 1 and 2 for the
+(action bars, unit frames, minimap, chat) and clears the stock bindings on Tab and 1 to 4 for the
 session. A save from before items gets the starting kit and the items of the quests it had done.
 McBride and Llane stand indoors in the database. The content moves them outdoors
 (`npc_place`), because the camera cannot see under the abbey roof.

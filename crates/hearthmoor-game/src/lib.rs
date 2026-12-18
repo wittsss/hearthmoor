@@ -129,8 +129,7 @@ impl Plugin for HearthmoorPlugin {
                     creatures::spawn_zone,
                     npcs::spawn_npcs,
                     creatures::respawn,
-                    // A dazed creature keeps half of the step its own movement just took.
-                    (creatures::think, effects::slow_creatures).chain(),
+                    creatures::think,
                     npcs::settle,
                     npcs::reach_talk,
                     combat::sync_unlocks,
