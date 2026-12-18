@@ -14,6 +14,17 @@
 //! - `HEARTHMOOR_DIE_AT=<s>[,<s>...]` drops the hero's health to nothing once at each of those
 //!   real seconds in (`40,70,100` kills three times; a single number kills once).
 //! - `HEARTHMOOR_OPEN=1` opens the stock bags and character window ten seconds in.
+//! - `HEARTHMOOR_BALANCE=<dir>` (with `HEARTHMOOR_AUTOQUEST=1`) makes the run a balance probe: it
+//!   writes `<dir>/<timestamp>-quests.csv`, one row per quest handed in (game and real seconds from
+//!   accept to hand-in, deaths, kills, XP per skill, copper gained and spent in that span), and
+//!   `<dir>/<timestamp>-run.csv`, one row for the run (totals, XP and deaths per game hour, final
+//!   skill levels, the purse, copper spent on repairs). `1` means `target/balance/`; a relative
+//!   `<dir>` is relative to the working directory; the timestamp is UTC, `YYYYMMDD-HHMMSS`, of
+//!   the run clock's start. The run clock starts when the loading screen is down and the hero
+//!   stands in the world, and stops when every quest is done (`completed` 1) or the run is cut off
+//!   (`HEARTHMOOR_MAX_S`, a closed window: `completed` 0). A quest's span overlaps another's when
+//!   both are taken at once; its columns count everything that happened inside it.
+//!   `scripts/balance-run.ps1` plays several runs and `scripts/balance-report.py` reads them.
 
 use super::inventory::{PACK_FIRST, SLOTS};
 use super::loot::{Loot, LootRequests, Looting};
@@ -30,7 +41,7 @@ use super::data::Zone;
 use super::dialog::{self, Action, Dialog, Page};
 use super::hero::{Hero, MoveOrder};
 use super::npcs::{Npc, TalkOrder};
-use super::quests::{Objective, Quests};
+use super::quests::{Killed, Objective, Quests};
 use super::skills::{Skill, Skills};
 use super::ui::Chronicle;
 use super::units::{flat, Fx};
@@ -96,6 +107,16 @@ pub(super) fn plugin(app: &mut App) {
     }
     app.init_resource::<Shots>()
         .add_systems(PostUpdate, (take_shots, deadline));
+    if let Some(dir) = balance_dir() {
+        if !env_on("HEARTHMOOR_AUTOQUEST") {
+            warn!("balance: HEARTHMOOR_BALANCE without HEARTHMOOR_AUTOQUEST: nothing plays the quests");
+        }
+        app.insert_resource(Balance::new(dir)).add_systems(
+            PostUpdate,
+            // After the exits, so it sees a time limit asked for in the same frame.
+            record_balance.after(take_shots).after(deadline),
+        );
+    }
     if std::env::var("HEARTHMOOR_SHOT").is_ok() {
         app.add_systems(Update, shoot_and_exit);
     }
@@ -811,9 +832,732 @@ fn shoot_and_exit(
     }
 }
 
+// ---- The balance probe: what a run of the quest chain cost, as CSV. ----
+
+/// Where `HEARTHMOOR_BALANCE` says to write: `1` is `target/balance`, unset, empty or `0` is off.
+fn balance_dir() -> Option<std::path::PathBuf> {
+    let v = std::env::var("HEARTHMOOR_BALANCE").ok()?;
+    match v.trim() {
+        "" | "0" => None,
+        "1" => Some("target/balance".into()),
+        dir => Some(dir.into()),
+    }
+}
+
+/// Everything a span of the run cost, counted from the run clock's start.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Tally {
+    deaths: u32,
+    kills: u32,
+    /// XP gained per skill, in `Skill::ALL` order.
+    xp: [u64; 4],
+    /// Copper that came in (loot, sales, rewards).
+    gained: u64,
+    /// Copper that went out. The bot buys nothing, so this is its repair bills.
+    spent: u64,
+}
+
+impl Tally {
+    /// What happened after `start`.
+    fn since(&self, start: &Tally) -> Tally {
+        Tally {
+            deaths: self.deaths.saturating_sub(start.deaths),
+            kills: self.kills.saturating_sub(start.kills),
+            xp: std::array::from_fn(|i| self.xp[i].saturating_sub(start.xp[i])),
+            gained: self.gained.saturating_sub(start.gained),
+            spent: self.spent.saturating_sub(start.spent),
+        }
+    }
+
+    fn xp_total(&self) -> u64 {
+        self.xp.iter().sum()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Status {
+    /// Not taken.
+    Open,
+    Active,
+    Done,
+}
+
+/// One quest as the recorder sees it this frame.
+struct QuestView<'a> {
+    /// Its place in the chain, from 1.
+    n: usize,
+    id: &'a str,
+    title: &'a str,
+    status: Status,
+}
+
+/// One frame's readings.
+struct Obs<'a> {
+    game_s: f64,
+    real_s: f64,
+    xp: [u64; 4],
+    money: u32,
+    dead: bool,
+    /// Creatures the hero killed this frame.
+    kills: u32,
+    quests: &'a [QuestView<'a>],
+}
+
+/// A quest handed in: the span from its accept to its hand-in.
+#[derive(Clone, Debug, PartialEq)]
+struct QuestRow {
+    n: usize,
+    id: String,
+    title: String,
+    /// Game seconds from the run clock's start to the accept.
+    accepted_s: f64,
+    game_s: f64,
+    real_s: f64,
+    tally: Tally,
+}
+
+/// A quest taken, waiting for its hand-in.
+struct Taken {
+    id: String,
+    title: String,
+    game_s: f64,
+    real_s: f64,
+    at: Tally,
+}
+
+#[derive(Clone, Copy)]
+struct Start {
+    game_s: f64,
+    real_s: f64,
+    xp: [u64; 4],
+}
+
+#[derive(Clone, Copy)]
+struct End {
+    game_s: f64,
+    real_s: f64,
+    completed: bool,
+}
+
+/// Turns frame readings into per-quest rows and run totals. No Bevy in it, so it is tested alone.
+#[derive(Default)]
+struct Tracker {
+    start: Option<Start>,
+    end: Option<End>,
+    totals: Tally,
+    money: u32,
+    dead: bool,
+    open: std::collections::BTreeMap<usize, Taken>,
+    rows: Vec<QuestRow>,
+}
+
+impl Tracker {
+    fn begun(&self) -> bool {
+        self.start.is_some()
+    }
+
+    /// Starts the run clock; quests already taken count as taken now.
+    fn begin(&mut self, o: &Obs) {
+        self.start = Some(Start {
+            game_s: o.game_s,
+            real_s: o.real_s,
+            xp: o.xp,
+        });
+        self.money = o.money;
+        self.dead = o.dead;
+        for q in o.quests.iter().filter(|q| q.status == Status::Active) {
+            self.take(q, o);
+        }
+    }
+
+    fn take(&mut self, q: &QuestView, o: &Obs) {
+        let at = self.totals;
+        self.open.entry(q.n).or_insert_with(|| Taken {
+            id: q.id.to_string(),
+            title: q.title.to_string(),
+            game_s: o.game_s,
+            real_s: o.real_s,
+            at,
+        });
+    }
+
+    /// Reads one frame; the quests handed in during it.
+    fn observe(&mut self, o: &Obs) -> Vec<QuestRow> {
+        let (Some(start), None) = (self.start, self.end) else {
+            return Vec::new();
+        };
+        if o.dead && !self.dead {
+            self.totals.deaths += 1;
+        }
+        self.dead = o.dead;
+        self.totals.kills += o.kills;
+        for (total, (now, base)) in self.totals.xp.iter_mut().zip(o.xp.iter().zip(start.xp)) {
+            *total = now.saturating_sub(base);
+        }
+        match o.money.cmp(&self.money) {
+            std::cmp::Ordering::Greater => self.totals.gained += u64::from(o.money - self.money),
+            std::cmp::Ordering::Less => self.totals.spent += u64::from(self.money - o.money),
+            std::cmp::Ordering::Equal => {}
+        }
+        self.money = o.money;
+        let mut closed = Vec::new();
+        for q in o.quests {
+            match q.status {
+                Status::Active => self.take(q, o),
+                Status::Done => {
+                    if let Some(t) = self.open.remove(&q.n) {
+                        let row = QuestRow {
+                            n: q.n,
+                            id: t.id,
+                            title: t.title,
+                            accepted_s: t.game_s - start.game_s,
+                            game_s: o.game_s - t.game_s,
+                            real_s: o.real_s - t.real_s,
+                            tally: self.totals.since(&t.at),
+                        };
+                        self.rows.push(row.clone());
+                        closed.push(row);
+                    }
+                }
+                Status::Open => {}
+            }
+        }
+        closed
+    }
+
+    /// Stops the run clock (once).
+    fn finish(&mut self, o: &Obs, completed: bool) {
+        if self.start.is_some() && self.end.is_none() {
+            self.end = Some(End {
+                game_s: o.game_s,
+                real_s: o.real_s,
+                completed,
+            });
+        }
+    }
+
+    /// The run's row, once it has started and stopped.
+    fn run_row(&self, run: &str, extra: RunExtra) -> Option<RunRow> {
+        let (start, end) = (self.start?, self.end?);
+        Some(RunRow {
+            run: run.to_string(),
+            completed: end.completed,
+            speed: extra.speed,
+            load_real_s: extra.load_real_s,
+            game_s: end.game_s - start.game_s,
+            real_s: end.real_s - start.real_s,
+            quests_done: self.rows.len(),
+            totals: self.totals,
+            levels: extra.levels,
+            copper_end: extra.copper_end,
+        })
+    }
+}
+
+/// What the tracker cannot see: the settings and the end state of the hero.
+struct RunExtra {
+    speed: f32,
+    load_real_s: f64,
+    levels: [u32; 4],
+    copper_end: u32,
+}
+
+/// One run.
+#[derive(Debug, PartialEq)]
+struct RunRow {
+    run: String,
+    completed: bool,
+    speed: f32,
+    /// Real seconds from launch to the run clock's start.
+    load_real_s: f64,
+    game_s: f64,
+    real_s: f64,
+    quests_done: usize,
+    totals: Tally,
+    levels: [u32; 4],
+    copper_end: u32,
+}
+
+impl RunRow {
+    fn per_game_hour(&self, n: f64) -> f64 {
+        if self.game_s > 0.0 {
+            n * 3600.0 / self.game_s
+        } else {
+            0.0
+        }
+    }
+}
+
+const QUEST_HEADER: [&str; 17] = [
+    "run",
+    "n",
+    "quest_id",
+    "title",
+    "accepted_s",
+    "game_s",
+    "real_s",
+    "deaths",
+    "kills",
+    "xp_melee",
+    "xp_defence",
+    "xp_heroic_strike",
+    "xp_thunder_clap",
+    "xp_total",
+    "copper_gained",
+    "copper_spent",
+    "overlaps",
+];
+
+const RUN_HEADER: [&str; 19] = [
+    "run",
+    "completed",
+    "speed",
+    "load_real_s",
+    "game_s",
+    "real_s",
+    "quests_done",
+    "deaths",
+    "kills",
+    "xp_total",
+    "xp_per_game_hour",
+    "deaths_per_game_hour",
+    "level_melee",
+    "level_defence",
+    "level_heroic_strike",
+    "level_thunder_clap",
+    "copper_end",
+    "copper_gained",
+    "repair_copper",
+];
+
+/// A CSV field, quoted when it holds a comma, a quote or a line break.
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn csv_line<S: AsRef<str>>(fields: &[S]) -> String {
+    let mut line = fields
+        .iter()
+        .map(|f| csv_field(f.as_ref()))
+        .collect::<Vec<_>>()
+        .join(",");
+    line.push('\n');
+    line
+}
+
+/// Whether two quests' spans overlap in game time (`accepted_s` to `accepted_s + game_s`).
+fn overlaps(a: &QuestRow, b: &QuestRow) -> bool {
+    a.accepted_s < b.accepted_s + b.game_s && b.accepted_s < a.accepted_s + a.game_s
+}
+
+/// The per-quest file: a header and a row per quest handed in, in hand-in order.
+fn quests_csv(run: &str, rows: &[QuestRow]) -> String {
+    let mut out = csv_line(&QUEST_HEADER);
+    for r in rows {
+        let t = &r.tally;
+        let overlapping: Vec<String> = rows
+            .iter()
+            .filter(|o| o.n != r.n && overlaps(r, o))
+            .map(|o| o.n.to_string())
+            .collect();
+        out.push_str(&csv_line(&[
+            run.to_string(),
+            r.n.to_string(),
+            r.id.clone(),
+            r.title.clone(),
+            format!("{:.1}", r.accepted_s),
+            format!("{:.1}", r.game_s),
+            format!("{:.1}", r.real_s),
+            t.deaths.to_string(),
+            t.kills.to_string(),
+            t.xp[0].to_string(),
+            t.xp[1].to_string(),
+            t.xp[2].to_string(),
+            t.xp[3].to_string(),
+            t.xp_total().to_string(),
+            t.gained.to_string(),
+            t.spent.to_string(),
+            overlapping.join(" "),
+        ]));
+    }
+    out
+}
+
+/// The per-run file: a header and the run's one row.
+fn run_csv(r: &RunRow) -> String {
+    let mut out = csv_line(&RUN_HEADER);
+    out.push_str(&csv_line(&[
+        r.run.clone(),
+        u8::from(r.completed).to_string(),
+        r.speed.to_string(),
+        format!("{:.1}", r.load_real_s),
+        format!("{:.1}", r.game_s),
+        format!("{:.1}", r.real_s),
+        r.quests_done.to_string(),
+        r.totals.deaths.to_string(),
+        r.totals.kills.to_string(),
+        r.totals.xp_total().to_string(),
+        format!("{:.1}", r.per_game_hour(r.totals.xp_total() as f64)),
+        format!("{:.2}", r.per_game_hour(f64::from(r.totals.deaths))),
+        r.levels[0].to_string(),
+        r.levels[1].to_string(),
+        r.levels[2].to_string(),
+        r.levels[3].to_string(),
+        r.copper_end.to_string(),
+        r.totals.gained.to_string(),
+        r.totals.spent.to_string(),
+    ]));
+    out
+}
+
+/// `YYYYMMDD-HHMMSS` in UTC for a Unix time (Hinnant's civil-from-days).
+fn utc_stamp(unix_s: u64) -> String {
+    let days = (unix_s / 86_400) as i64;
+    let rem = unix_s % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// The probe's state for the run in progress.
+#[derive(Resource)]
+struct Balance {
+    dir: std::path::PathBuf,
+    /// The UTC time the run clock started, which names the files.
+    stamp: String,
+    load_real_s: f64,
+    tracker: Tracker,
+    written: bool,
+}
+
+impl Balance {
+    fn new(dir: std::path::PathBuf) -> Self {
+        Self {
+            dir,
+            stamp: String::new(),
+            load_real_s: 0.0,
+            tracker: Tracker::default(),
+            written: false,
+        }
+    }
+
+    /// Writes the two files; the run is over either way.
+    fn write(&mut self, extra: RunExtra) {
+        self.written = true;
+        let Some(run) = self.tracker.run_row(&self.stamp, extra) else {
+            return;
+        };
+        let quests = self.dir.join(format!("{}-quests.csv", self.stamp));
+        let run_file = self.dir.join(format!("{}-run.csv", self.stamp));
+        let result = std::fs::create_dir_all(&self.dir)
+            .and_then(|()| std::fs::write(&quests, quests_csv(&self.stamp, &self.tracker.rows)))
+            .and_then(|()| std::fs::write(&run_file, run_csv(&run)));
+        match result {
+            Ok(()) => info!(
+                "balance: wrote {} and {} (completed {}, {:.0} game s, {:.0} real s, {} deaths)",
+                quests.display(),
+                run_file.display(),
+                run.completed,
+                run.game_s,
+                run.real_s,
+                run.totals.deaths
+            ),
+            Err(e) => warn!("balance: could not write into {}: {e}", self.dir.display()),
+        }
+    }
+}
+
+/// Watches the run and writes its CSVs when the chain is done or the run is cut off.
+#[allow(clippy::too_many_arguments)]
+fn record_balance(
+    real: Res<Time<Real>>,
+    game: Res<Time<Virtual>>,
+    loading: Res<benilla_app::host::LoadingScreen>,
+    quests: Res<Quests>,
+    skills: Res<Skills>,
+    purse: Res<Belongings>,
+    state: Res<HeroState>,
+    hero: Query<(), With<Hero>>,
+    mut killed: MessageReader<Killed>,
+    mut exit: MessageReader<AppExit>,
+    mut bal: ResMut<Balance>,
+) {
+    let kills = killed.read().count() as u32;
+    let exiting = exit.read().count() > 0;
+    if bal.written {
+        return;
+    }
+    let views: Vec<QuestView> = quests
+        .book
+        .quest
+        .iter()
+        .enumerate()
+        .map(|(i, q)| QuestView {
+            n: i + 1,
+            id: &q.id,
+            title: &q.title,
+            status: if quests.is_done(&q.id) {
+                Status::Done
+            } else if quests.active().any(|a| a.id == q.id) {
+                Status::Active
+            } else {
+                Status::Open
+            },
+        })
+        .collect();
+    let obs = Obs {
+        game_s: game.elapsed_secs_f64(),
+        real_s: real.elapsed_secs_f64(),
+        xp: Skill::ALL.map(|s| skills.xp(s)),
+        money: purse.money,
+        dead: state.dead(),
+        kills,
+        quests: &views,
+    };
+    if !bal.tracker.begun() {
+        if loading.covering() || hero.is_empty() {
+            if exiting {
+                bal.written = true;
+                warn!("balance: the run ended before the world loaded; nothing written");
+            }
+            return;
+        }
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        bal.stamp = utc_stamp(unix);
+        bal.load_real_s = obs.real_s;
+        bal.tracker.begin(&obs);
+        info!(
+            "balance: run {} clock started at {:.1} real s",
+            bal.stamp, obs.real_s
+        );
+        return;
+    }
+    for r in bal.tracker.observe(&obs) {
+        info!(
+            "balance: quest {} {:?} handed in: {:.1} game s, {:.1} real s, {} deaths, {} kills, {} xp, +{}c",
+            r.n,
+            r.title,
+            r.game_s,
+            r.real_s,
+            r.tally.deaths,
+            r.tally.kills,
+            r.tally.xp_total(),
+            r.tally.gained
+        );
+    }
+    let done = quests.all_done();
+    if done || exiting {
+        bal.tracker.finish(&obs, done);
+        let extra = RunExtra {
+            speed: env_f32("HEARTHMOOR_SPEED").map_or(1.0, |s| s.clamp(0.1, 8.0)),
+            load_real_s: bal.load_real_s,
+            levels: Skill::ALL.map(|s| skills.level(s)),
+            copper_end: purse.money,
+        };
+        bal.write(extra);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn view(n: usize, id: &str, status: Status) -> QuestView<'_> {
+        QuestView {
+            n,
+            id,
+            title: id,
+            status,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn obs<'a>(
+        game_s: f64,
+        xp: [u64; 4],
+        money: u32,
+        dead: bool,
+        kills: u32,
+        quests: &'a [QuestView<'a>],
+    ) -> Obs<'a> {
+        Obs {
+            game_s,
+            real_s: game_s / 2.0,
+            xp,
+            money,
+            dead,
+            kills,
+            quests,
+        }
+    }
+
+    #[test]
+    fn a_quest_row_counts_what_happened_between_its_accept_and_its_hand_in() {
+        use Status::{Active, Done, Open};
+        let mut t = Tracker::default();
+        t.begin(&obs(
+            10.0,
+            [100, 0, 0, 0],
+            50,
+            false,
+            0,
+            &[view(1, "a", Open)],
+        ));
+        // Quest 1 taken, a kill, a win of 30c.
+        let q = [view(1, "a", Active), view(2, "b", Open)];
+        assert!(t
+            .observe(&obs(20.0, [100, 0, 0, 0], 50, false, 0, &q))
+            .is_empty());
+        assert!(t
+            .observe(&obs(30.0, [140, 5, 0, 0], 80, false, 1, &q))
+            .is_empty());
+        // A death, then a repair bill of 20c, then the hand-in with a reward of 10 XP.
+        assert!(t
+            .observe(&obs(40.0, [140, 5, 0, 0], 80, true, 0, &q))
+            .is_empty());
+        assert!(t
+            .observe(&obs(50.0, [140, 5, 0, 0], 60, false, 0, &q))
+            .is_empty());
+        let q = [view(1, "a", Done), view(2, "b", Active)];
+        let closed = t.observe(&obs(60.0, [150, 5, 0, 0], 60, false, 0, &q));
+        assert_eq!(closed.len(), 1);
+        let r = &closed[0];
+        assert_eq!((r.n, r.id.as_str()), (1, "a"));
+        assert_eq!((r.accepted_s, r.game_s, r.real_s), (10.0, 40.0, 20.0));
+        assert_eq!(
+            r.tally,
+            Tally {
+                deaths: 1,
+                kills: 1,
+                xp: [50, 5, 0, 0],
+                gained: 30,
+                spent: 20
+            }
+        );
+        // Quest 2 starts from a fresh baseline: nothing of quest 1 leaks into it.
+        let q = [view(1, "a", Done), view(2, "b", Done)];
+        let closed = t.observe(&obs(70.0, [150, 9, 0, 0], 61, false, 2, &q));
+        assert_eq!(closed[0].tally.xp, [0, 4, 0, 0]);
+        assert_eq!((closed[0].tally.kills, closed[0].tally.gained), (2, 1));
+        assert_eq!(closed[0].tally.deaths, 0);
+        // A done quest is not recorded twice.
+        assert!(t
+            .observe(&obs(80.0, [150, 9, 0, 0], 61, false, 0, &q))
+            .is_empty());
+        assert_eq!(t.rows.len(), 2);
+    }
+
+    #[test]
+    fn the_run_row_totals_the_whole_run_and_stops_at_the_end() {
+        use Status::{Active, Done};
+        let mut t = Tracker::default();
+        t.begin(&obs(100.0, [0; 4], 0, false, 0, &[view(1, "a", Active)]));
+        let q = [view(1, "a", Done)];
+        t.observe(&obs(1900.0, [900, 90, 0, 0], 120, false, 4, &q));
+        t.finish(&obs(1900.0, [900, 90, 0, 0], 120, false, 0, &q), true);
+        // After the end nothing counts.
+        t.observe(&obs(2500.0, [9000, 90, 0, 0], 0, true, 40, &q));
+        let extra = RunExtra {
+            speed: 3.0,
+            load_real_s: 12.5,
+            levels: [7, 3, 2, 1],
+            copper_end: 120,
+        };
+        let row = t.run_row("20261218-120000", extra).unwrap();
+        assert!(row.completed);
+        assert_eq!((row.game_s, row.real_s), (1800.0, 900.0));
+        assert_eq!(row.totals.xp_total(), 990);
+        // 990 XP in half a game hour; no deaths.
+        assert_eq!(row.per_game_hour(row.totals.xp_total() as f64), 1980.0);
+        let csv = run_csv(&row);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].split(',').count(), RUN_HEADER.len());
+        assert_eq!(lines[1].split(',').count(), RUN_HEADER.len());
+        assert_eq!(
+            lines[1],
+            "20261218-120000,1,3,12.5,1800.0,900.0,1,0,4,990,1980.0,0.00,7,3,2,1,120,120,0"
+        );
+        // No end, no row.
+        let mut t = Tracker::default();
+        t.begin(&obs(0.0, [0; 4], 0, false, 0, &[]));
+        let extra = RunExtra {
+            speed: 1.0,
+            load_real_s: 0.0,
+            levels: [1; 4],
+            copper_end: 0,
+        };
+        assert!(t.run_row("x", extra).is_none());
+    }
+
+    #[test]
+    fn quest_rows_write_one_csv_line_each_with_quoted_titles() {
+        let row = |n: usize, title: &str, accepted_s: f64, game_s: f64| QuestRow {
+            n,
+            id: format!("q{n}"),
+            title: title.to_string(),
+            accepted_s,
+            game_s,
+            real_s: game_s / 3.0,
+            tally: Tally {
+                deaths: 1,
+                kills: 6,
+                xp: [10, 20, 0, 4],
+                gained: 33,
+                spent: 7,
+            },
+        };
+        let rows = [
+            row(1, "Plain", 0.0, 100.0),
+            row(2, "Say \"Hi\", Marshal", 50.0, 100.0),
+            row(3, "Later", 200.0, 10.0),
+        ];
+        let csv = quests_csv("r", &rows);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].split(',').count(), QUEST_HEADER.len());
+        assert_eq!(
+            lines[1],
+            "r,1,q1,Plain,0.0,100.0,33.3,1,6,10,20,0,4,34,33,7,2"
+        );
+        // A quoted title keeps its comma and doubles its quote; quests 1 and 2 overlap in time.
+        assert_eq!(
+            lines[2],
+            "r,2,q2,\"Say \"\"Hi\"\", Marshal\",50.0,100.0,33.3,1,6,10,20,0,4,34,33,7,1"
+        );
+        assert_eq!(
+            lines[3],
+            "r,3,q3,Later,200.0,10.0,3.3,1,6,10,20,0,4,34,33,7,"
+        );
+        assert_eq!(csv_field("plain"), "plain");
+        assert_eq!(csv_field("a\nb"), "\"a\nb\"");
+    }
+
+    #[test]
+    fn the_file_stamp_is_utc() {
+        assert_eq!(utc_stamp(0), "19700101-000000");
+        assert_eq!(utc_stamp(1_000_000_000), "20010909-014640");
+        assert_eq!(utc_stamp(1_709_208_000), "20240229-120000");
+        assert_eq!(utc_stamp(1_709_251_199), "20240229-235959");
+    }
 
     #[test]
     fn a_broke_bot_with_nothing_to_sell_stays_away_from_the_armorer() {
