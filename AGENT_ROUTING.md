@@ -13,10 +13,10 @@ enabled or disabled, and update §1.
 project: hearthmoor-wow (benilla + Hearthmoor)
 routing_mode: hybrid                 # task class first (§3); implementation picks by path (§2)
 orchestrator: claude-opus-5-5 @ effort=medium
-claude_plan: unset                   # owner to fill: Pro | Max 5x | Max 20x
-antigravity_plan: unset              # owner to fill: Free | AI Pro | Ultra
-fable_budget_per_session: 2          # Fable delegations before asking the owner
-prefer_offload_when_claude_usage_over: 60%
+claude_plan: Pro
+antigravity_plan: AI Pro             # Gemini quota refreshes every 5 hours
+fable_budget_per_session: 1          # Fable delegations before asking the owner (Pro: keep it rare)
+prefer_offload_when_claude_usage_over: 50%   # Pro's window is small: offload to Helium early
 ```
 
 ## 1. Providers
