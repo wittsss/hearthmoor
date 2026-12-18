@@ -127,9 +127,47 @@ mended.
 - `HEARTHMOOR_OPEN=1` opens the bags and the character window ten seconds in.
 - With `HEARTHMOOR_AUTOQUEST`, the bot also wears each reward through the stock bag's right-click.
 - `BENILLA_HOME=<dir>` keeps a test run's save apart from yours.
+- `HEARTHMOOR_BALANCE=<dir>` (with `HEARTHMOOR_AUTOQUEST`) makes the run a balance probe; see
+  below. `1` means `target/balance/`.
 
 Example:
 
 ```powershell
 $env:HEARTHMOOR_AUTOQUEST="1"; $env:HEARTHMOOR_EXIT_WHEN_DONE="1"; $env:HEARTHMOOR_SPEED="3"; $env:WOW_NOSOUND="1"; .\target\play\hearthmoor.exe
+```
+
+### The balance probe
+
+With `HEARTHMOOR_BALANCE=<dir>` the bot's run is measured and written as two CSVs, named by the
+UTC time the run clock started (`YYYYMMDD-HHMMSS`). A relative `<dir>` is relative to the working
+directory; `1` means `target/balance/`. The run clock starts once the loading screen is down and
+the hero stands in the world, and stops when every quest is done (`completed` 1) or the run is cut
+off, by `HEARTHMOOR_MAX_S` or a closed window (`completed` 0, whatever was reached is written).
+
+- `<stamp>-quests.csv`: one row per quest handed in. `game_s` and `real_s` run from accept to
+  hand-in (`accepted_s` is when it was taken, in game seconds into the run); `deaths`, `kills`,
+  `xp_<skill>`, `xp_total` (the reward included), `copper_gained` and `copper_spent` count what
+  happened inside that span. Quests taken while another is open overlap, and each counts
+  everything in its own span; `overlaps` lists the other quests' numbers.
+- `<stamp>-run.csv`: one row. Game and real time, deaths, kills, `xp_per_game_hour`,
+  `deaths_per_game_hour`, the final skill levels, `copper_end`, `copper_gained` and
+  `repair_copper` (all copper spent: the bot buys nothing, so the repair bills).
+
+The log says `balance: run <stamp> clock started`, a `balance: quest ...` line per hand-in and
+`balance: wrote ...` at the end; a run is valid when it has all of them and `bot: every quest is
+done`.
+
+`scripts/balance-run.ps1 -Runs N [-Speed X] [-Profile dev|play]` builds once and plays N runs
+one after another, each with its own scratch `BENILLA_HOME`, into `target/balance/<stamp>/`, checks
+each run from its log, and prints the report. Its default speed is 4x; at higher speeds combat
+steps in coarser frames, so the numbers drift from the 1x game. The game's random rolls are seeded
+from the clock and there is no `HEARTHMOOR_SEED` (it would need a change to `rng.rs`), so runs
+differ. `scripts/balance-report.py <folder>` (standard library only) reads the CSVs again at any
+time: a table per quest (median and worst game time, deaths, XP), a summary per run, and flags for
+any quest whose median game time is over five minutes or that killed the hero more than once in a
+run.
+
+```powershell
+.\scripts\balance-run.ps1 -Runs 5 -Speed 4
+python scripts\balance-report.py target\balance\<stamp>
 ```
