@@ -59,7 +59,7 @@ struct HearthmoorPlugin;
 impl Plugin for HearthmoorPlugin {
     fn build(&self, app: &mut App) {
         let zone = data::Zone::load_or_empty();
-        let save = save::read();
+        let (save, save_lock) = save::read();
         let book = quests::Book::northshire();
         let zone_items = data::Zone(zone.0.clone());
         let name = save.name.clone().unwrap_or_else(|| "Recruit".into());
@@ -76,6 +76,7 @@ impl Plugin for HearthmoorPlugin {
             .init_resource::<combat::HeroState>()
             .init_resource::<creatures::Respawns>()
             .init_resource::<ui::Chronicle>()
+            .insert_resource(save_lock)
             .insert_resource(skills::Skills::from_save(&save))
             .insert_resource(save::belongings(&save, &book, &zone_items))
             .insert_resource(realm::roster(&name))

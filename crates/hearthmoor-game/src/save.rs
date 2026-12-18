@@ -1,6 +1,10 @@
 //! The save game, `benilla-config/hearthmoor/save.toml`: the hero's name, skill XP, quest progress
 //! and belongings. Read once at start, written a few seconds after a skill changes, at once after a
 //! quest step or an item move, and on exit.
+//!
+//! Every save carries a `version`. A save from an older build is upgraded on load, one step of
+//! [`MIGRATIONS`] at a time, after a copy of it is kept as `save.toml.v<N>.bak`. A save from a newer
+//! build is never overwritten: the game runs without saving instead.
 
 use std::collections::BTreeMap;
 
@@ -14,8 +18,24 @@ use super::skills::Skills;
 /// Seconds a skill change may wait before it is written.
 const SKILL_SAVE_EVERY: f32 = 10.0;
 
+/// One step up the save format: `MIGRATIONS[n]` turns a version `n` save into version `n + 1`. It
+/// works on the raw TOML, so it can rename or reshape what the current [`SaveFile`] no longer reads.
+/// A new format adds a step at the end; old steps never change.
+type Migration = fn(&mut toml::Table);
+
+const MIGRATIONS: &[Migration] = &[
+    // 0 -> 1: the format as it was before saves were versioned; only the stamp is new.
+    |_| {},
+];
+
+/// The version this build writes.
+pub(super) const CURRENT: u32 = MIGRATIONS.len() as u32;
+
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
 pub(super) struct SaveFile {
+    /// The format version; 0 in a save from before versions.
+    #[serde(default)]
+    pub(super) version: u32,
     /// The hero's name; "Recruit" when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) name: Option<String>,
@@ -57,20 +77,90 @@ fn save_path() -> Option<std::path::PathBuf> {
     benilla_app::config_dir().map(|h| h.join("hearthmoor").join("save.toml"))
 }
 
-/// The save on disk, or a fresh game.
-pub(super) fn read() -> SaveFile {
+/// Whether the save on disk may be written. False when it came from a newer build, which this one
+/// must not overwrite.
+#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+pub(super) struct SaveLock {
+    pub(super) writable: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Parsed {
+    /// Read, and if it was older, upgraded; `from` is the version on disk.
+    Ok {
+        save: SaveFile,
+        from: u32,
+    },
+    /// From a build newer than this one.
+    Newer(u32),
+    Unreadable(String),
+}
+
+/// Reads a save's text, upgrading it to [`CURRENT`].
+fn parse(text: &str) -> Parsed {
+    let mut table: toml::Table = match toml::from_str(text) {
+        Ok(t) => t,
+        Err(e) => return Parsed::Unreadable(e.to_string()),
+    };
+    let from = match table.get("version") {
+        None => 0,
+        Some(toml::Value::Integer(v)) if *v >= 0 => *v as u32,
+        Some(v) => return Parsed::Unreadable(format!("version is {v}, not a whole number")),
+    };
+    if from > CURRENT {
+        return Parsed::Newer(from);
+    }
+    for step in &MIGRATIONS[from as usize..] {
+        step(&mut table);
+    }
+    table.insert("version".into(), toml::Value::Integer(CURRENT.into()));
+    match toml::Value::Table(table).try_into() {
+        Ok(save) => Parsed::Ok { save, from },
+        Err(e) => Parsed::Unreadable(e.to_string()),
+    }
+}
+
+/// The save on disk, or a fresh game, and whether it may be written back.
+pub(super) fn read() -> (SaveFile, SaveLock) {
+    let fresh = (SaveFile::default(), SaveLock { writable: true });
     let Some(path) = save_path() else {
-        return SaveFile::default();
+        return fresh;
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
-        return SaveFile::default();
+        return fresh;
     };
-    match toml::from_str(&text) {
-        Ok(save) => {
-            info!("hearthmoor: loaded {}", path.display());
-            save
+    match parse(&text) {
+        Parsed::Ok { save, from } => {
+            if from < CURRENT {
+                // The old file, as it was, before the first write replaces it.
+                let bak = path.with_extension(format!("toml.v{from}.bak"));
+                if let Err(e) = std::fs::copy(&path, &bak) {
+                    warn!(
+                        "hearthmoor: couldn't back up the save to {}: {e}",
+                        bak.display()
+                    );
+                    return (save, SaveLock { writable: false });
+                }
+                write(&save);
+                info!(
+                    "hearthmoor: upgraded {} from version {from} to {CURRENT} (old copy {})",
+                    path.display(),
+                    bak.display()
+                );
+            } else {
+                info!("hearthmoor: loaded {}", path.display());
+            }
+            (save, SaveLock { writable: true })
         }
-        Err(e) => {
+        Parsed::Newer(v) => {
+            warn!(
+                "hearthmoor: {} is save version {v}, from a newer build than this one ({CURRENT}). \
+                 Playing without saving, so it is left as it is.",
+                path.display()
+            );
+            (SaveFile::default(), SaveLock { writable: false })
+        }
+        Parsed::Unreadable(e) => {
             // Kept aside rather than overwritten, so a bad edit never costs the game.
             let aside = path.with_extension("toml.unreadable");
             let _ = std::fs::copy(&path, &aside);
@@ -79,7 +169,7 @@ pub(super) fn read() -> SaveFile {
                 path.display(),
                 aside.display()
             );
-            SaveFile::default()
+            fresh
         }
     }
 }
@@ -100,7 +190,10 @@ fn write(save: &SaveFile) {
 }
 
 fn snapshot(skills: &Skills, quests: &Quests, b: &Belongings) -> SaveFile {
-    let mut save = SaveFile::default();
+    let mut save = SaveFile {
+        version: CURRENT,
+        ..default()
+    };
     skills.write_save(&mut save);
     quests.write_save(&mut save);
     save.name = Some(b.name.clone());
@@ -162,6 +255,7 @@ pub(super) fn autosave(
     time: Res<Time<Real>>,
     mut since: Local<f32>,
     mut exits: MessageReader<AppExit>,
+    lock: Res<SaveLock>,
     mut skills: ResMut<Skills>,
     mut quests: ResMut<Quests>,
     mut b: ResMut<Belongings>,
@@ -172,7 +266,9 @@ pub(super) fn autosave(
     if !(due || exiting && skills.dirty) {
         return;
     }
-    write(&snapshot(&skills, &quests, &b));
+    if lock.writable {
+        write(&snapshot(&skills, &quests, &b));
+    }
     skills.dirty = false;
     quests.dirty = false;
     b.dirty = false;
@@ -183,11 +279,83 @@ pub(super) fn autosave(
 mod tests {
     use super::*;
 
+    /// A save written before versions, as the game wrote it on 2026-12-18.
+    const V0_SAVE: &str = r#"
+name = "Aldric"
+
+[xp]
+defence = 410
+heroic_strike = 120
+melee = 2300
+
+[quests.wolves]
+done = true
+progress = [6]
+
+[quests.discipline]
+progress = [2]
+
+[[items]]
+slot = 15
+entry = 25
+
+[[items]]
+slot = 23
+entry = 6070
+count = 1
+"#;
+
     #[test]
     fn an_old_skills_only_save_still_reads() {
-        let save: SaveFile = toml::from_str("[xp]\nmelee = 12\n").unwrap();
+        let Parsed::Ok { save, from } = parse("[xp]\nmelee = 12\n") else {
+            panic!("didn't read");
+        };
+        assert_eq!(from, 0);
         assert_eq!(save.xp["melee"], 12);
         assert!(save.quests.is_empty());
+    }
+
+    #[test]
+    fn a_save_from_before_versions_upgrades_with_everything_kept() {
+        let Parsed::Ok { save, from } = parse(V0_SAVE) else {
+            panic!("didn't read");
+        };
+        assert_eq!(from, 0);
+        assert_eq!(save.version, CURRENT);
+        assert_eq!(save.name.as_deref(), Some("Aldric"));
+        assert_eq!(save.xp["melee"], 2300);
+        assert_eq!(save.xp["heroic_strike"], 120);
+        assert!(save.quests["wolves"].done);
+        assert_eq!(save.quests["discipline"].progress, vec![2]);
+        let items = save.items.unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].count, 1);
+    }
+
+    #[test]
+    fn every_version_upgrades_to_the_current_one() {
+        for v in 0..=CURRENT {
+            let Parsed::Ok { save, from } = parse(&format!("version = {v}\n[xp]\nmelee = 5\n"))
+            else {
+                panic!("version {v} didn't read");
+            };
+            assert_eq!((from, save.version, save.xp["melee"]), (v, CURRENT, 5));
+        }
+    }
+
+    #[test]
+    fn a_save_from_a_newer_build_is_refused() {
+        assert_eq!(
+            parse(&format!("version = {}\n", CURRENT + 1)),
+            Parsed::Newer(CURRENT + 1)
+        );
+    }
+
+    #[test]
+    fn a_broken_save_is_unreadable() {
+        assert!(matches!(parse("xp = ["), Parsed::Unreadable(_)));
+        assert!(matches!(parse("version = -1"), Parsed::Unreadable(_)));
+        assert!(matches!(parse("version = \"two\""), Parsed::Unreadable(_)));
     }
 
     #[test]
@@ -214,8 +382,16 @@ mod tests {
                 count: 1,
             },
         ]);
+        save.version = CURRENT;
         let text = toml::to_string(&save).unwrap();
-        assert_eq!(toml::from_str::<SaveFile>(&text).unwrap(), save);
+        assert!(text.starts_with(&format!("version = {CURRENT}")));
+        assert_eq!(
+            parse(&text),
+            Parsed::Ok {
+                save,
+                from: CURRENT
+            }
+        );
     }
 
     #[test]
