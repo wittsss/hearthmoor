@@ -22,3 +22,33 @@ tables vendored at a pinned commit, which the tests check against, `scripts/` th
 instruments, `third_party/` vendored code.
 
 @docs/METHOD.md
+
+## Hearthmoor
+
+`crates/hearthmoor-game` (run by `crates/hearthmoor`) is Hearthmoor: a top-down RPG on this
+client, with Hearthmoor standing in for the server. Its own guide is `docs/HEARTHMOOR.md`. These
+rules are the owner's decisions and bind every agent working on it:
+
+- **Personal only.** It uses Blizzard assets from the owner's own 1.12.1 client and VMaNGOS data,
+  and is never sold or distributed. Don't propose store listings, public releases, outside
+  testers or ports to original assets. Keep the client (`WoW/`), `hearthmoor-data/` and saves
+  out of git: this repository is public.
+- **Combat.** Only white swings are automatic; every ability fires only when pressed. Auto-cast
+  may return later, but must always be less efficient than pressing. Skills (Attack, Strength,
+  Defence, 1-99) are separate from abilities, which unlock at skill levels. Each new ability
+  builds on an earlier one's effect (Thunder Clap dazes; Heroic Strike hits a dazed foe harder).
+- **Death penalty.** Death costs durability, not money: 10% from every worn item; broken gear
+  gives nothing until an armorer repairs it at vanilla's price for its level, type and quality.
+
+Gates before a commit: `cargo fmt -p hearthmoor-game`, `cargo clippy -p hearthmoor-game
+--all-targets -- -D warnings` (add `-p benilla-app` when it changes), `cargo test -p
+hearthmoor-game`, `cargo build -p hearthmoor`. The game reaches the client only through
+`benilla_app::host`; a game-only change rebuilds in seconds.
+
+Zone data comes from the owner's local VMaNGOS database through `scripts/hearthmoor-export.ps1`
+(run it from PowerShell; it only reads). The quest bot plays the zone unattended: see the
+switches at the top of `crates/hearthmoor-game/src/devrun.rs` (`HEARTHMOOR_AUTOQUEST`,
+`HEARTHMOOR_SPEED`, `HEARTHMOOR_MAX_S`, `HEARTHMOOR_DIE_AT`, ...), with `WOW_UNATTENDED=1
+WOW_NOSOUND=1` and `BENILLA_HOME` pointed at a scratch folder so the real save is untouched.
+
+Work happens on the `first-fight` branch. The roadmap is the owner's "Hearthmoor alpha plan".
