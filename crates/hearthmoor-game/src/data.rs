@@ -27,6 +27,53 @@ pub(super) struct ZoneFile {
     pub(super) loot: Vec<LootDef>,
     #[serde(default)]
     pub(super) vendor: Vec<VendorDef>,
+    /// Game-object templates: Copper Vein, forges, anvils. Absent from a file exported before them.
+    /// Read by the mining and smithing step that places them; until then only the tests read it.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) gameobject: Vec<GameObjectDef>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) go_spawn: Vec<GoSpawnDef>,
+}
+
+/// A game-object template (`gameobject_template`): what every spawn of `entry` looks like.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub(super) struct GameObjectDef {
+    pub(super) entry: u32,
+    /// `GameobjectTypes`: 3 chest (a vein), 8 spell focus (a forge or an anvil).
+    #[serde(rename = "type")]
+    pub(super) kind: u32,
+    /// `GameObjectDisplayInfo` id.
+    pub(super) display: u32,
+    pub(super) name: String,
+    #[serde(default = "unit_size")]
+    pub(super) size: f32,
+    /// The template's first data field: the lock id of a chest, the `SpellFocusObject` id of a
+    /// spell focus.
+    #[serde(default)]
+    pub(super) data0: i32,
+}
+
+fn unit_size() -> f32 {
+    1.0
+}
+
+/// One placed game object (`gameobject`).
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub(super) struct GoSpawnDef {
+    /// The database guid, unique among the zone's game objects.
+    pub(super) id: u32,
+    pub(super) entry: u32,
+    /// WoW coordinates.
+    pub(super) pos: [f32; 3],
+    /// WoW orientation, radians.
+    pub(super) facing: f32,
+    /// The rotation quaternion the database stores (rotation0..3).
+    #[serde(default)]
+    pub(super) rotation: [f32; 4],
+    #[serde(default)]
+    pub(super) respawn_s: u32,
 }
 
 /// A vendor's stock (`npc_vendor`): unlimited, in the order the window lists it.
@@ -337,6 +384,8 @@ impl Zone {
                     item: Vec::new(),
                     loot: Vec::new(),
                     vendor: Vec::new(),
+                    gameobject: Vec::new(),
+                    go_spawn: Vec::new(),
                 })
             }
         }
@@ -358,6 +407,18 @@ impl Zone {
     /// The loot table of a creature entry.
     pub(super) fn loot(&self, creature: u32) -> impl Iterator<Item = &LootDef> + '_ {
         self.0.loot.iter().filter(move |l| l.creature == creature)
+    }
+
+    /// A game-object template by entry.
+    #[allow(dead_code)]
+    pub(super) fn gameobject(&self, entry: u32) -> Option<&GameObjectDef> {
+        self.0.gameobject.iter().find(|g| g.entry == entry)
+    }
+
+    /// Every placed game object of a template entry.
+    #[allow(dead_code)]
+    pub(super) fn go_spawns(&self, entry: u32) -> impl Iterator<Item = &GoSpawnDef> + '_ {
+        self.0.go_spawn.iter().filter(move |s| s.entry == entry)
     }
 }
 
@@ -382,5 +443,107 @@ mod tests {
             }
             Err(e) => assert!(e.starts_with("no zone file"), "{e}"),
         }
+    }
+
+    /// What `scripts/hearthmoor-export.ps1` writes for game objects, in its own shape.
+    const WITH_OBJECTS: &str = r#"
+name = "Test Valley"
+map = 0
+start = [1.0, 2.0, 3.0]
+
+[[gameobject]]
+entry = 1731
+type = 3
+display = 311
+name = "Copper Vein"
+size = 1
+data0 = 43
+
+[[gameobject]]
+entry = 1685
+type = 8
+display = 411
+name = "Forge"
+size = 1.5
+data0 = 3
+
+[[go_spawn]]
+id = 4001
+entry = 1731
+pos = [-8800.5, -100.25, 90]
+facing = 1.57
+rotation = [0, 0, 0.707, 0.707]
+respawn_s = 300
+
+[[go_spawn]]
+id = 4002
+entry = 1731
+pos = [-8810, -110, 91]
+facing = 0
+
+[[go_spawn]]
+id = 4003
+entry = 1685
+pos = [-8900, -120, 85]
+facing = 3.14
+rotation = [0, 0, 1, 0]
+respawn_s = 180
+"#;
+
+    fn zone_from(text: &str) -> Zone {
+        Zone(toml::from_str(text).expect("zone file parses"))
+    }
+
+    #[test]
+    fn game_objects_and_their_spawns_parse() {
+        let zone = zone_from(WITH_OBJECTS);
+        assert_eq!(zone.0.gameobject.len(), 2);
+        assert_eq!(zone.0.go_spawn.len(), 3);
+
+        let vein = zone.gameobject(1731).expect("copper vein");
+        assert_eq!((vein.kind, vein.display, vein.data0), (3, 311, 43));
+        assert_eq!((vein.name.as_str(), vein.size), ("Copper Vein", 1.0));
+        assert_eq!(zone.gameobject(1685).map(|g| g.size), Some(1.5));
+        assert!(zone.gameobject(9999).is_none());
+
+        let veins: Vec<_> = zone.go_spawns(1731).collect();
+        assert_eq!(veins.len(), 2);
+        assert_eq!(veins[0].id, 4001);
+        assert_eq!(veins[0].pos, [-8800.5, -100.25, 90.0]);
+        assert_eq!(veins[0].rotation, [0.0, 0.0, 0.707, 0.707]);
+        assert_eq!(veins[0].respawn_s, 300);
+        // A spawn without a rotation or respawn reads with the defaults.
+        assert_eq!((veins[1].rotation, veins[1].respawn_s), ([0.0; 4], 0));
+        assert_eq!(zone.go_spawns(1685).count(), 1);
+        assert_eq!(zone.go_spawns(9999).count(), 0);
+    }
+
+    /// A zone file exported before game objects existed still loads, with none of them.
+    #[test]
+    fn a_zone_file_from_before_game_objects_still_parses() {
+        let zone = zone_from(
+            r#"
+name = "Old Valley"
+map = 0
+start = [0.0, 0.0, 0.0]
+
+[[spawn]]
+id = 1
+entry = 6
+pos = [1.0, 2.0, 3.0]
+facing = 0.5
+wander = 5
+respawn_s = 120
+
+[[vendor]]
+npc = 152
+items = [159, 4540]
+"#,
+        );
+        assert_eq!(zone.0.spawn.len(), 1);
+        assert_eq!(zone.vendor(152).map(|v| v.items.len()), Some(2));
+        assert!(zone.0.gameobject.is_empty() && zone.0.go_spawn.is_empty());
+        assert!(zone.gameobject(1731).is_none());
+        assert_eq!(zone.go_spawns(1731).count(), 0);
     }
 }

@@ -5,6 +5,9 @@
 #   scripts/hearthmoor-export.ps1                       # Northshire, root password from the creds file
 #   scripts/hearthmoor-export.ps1 -Credentials <file>   # a file with a "password: <pw>" line
 #
+# It also writes the zone's game objects (Copper Vein, forges, anvils) and the Mining and
+# Blacksmithing trade items.
+#
 # Per template it writes the levels it spawns at, with health and swing damage per level computed
 # the way VMaNGOS does: creature_classlevelstats by unit class and level, times the template's
 # multipliers; a swing is (melee_damage + attack_power / 14) * attack_time.
@@ -38,6 +41,19 @@ $zones = @{
         # Items the hero starts with or earns: a human warrior's starting kit (playercreateinfo_item),
         # then Northshire's own quest rewards.
         items = @(25, 38, 39, 40, 2362, 6070, 11192, 80, 1161, 6076, 3070, 2186, 60, 6078)
+        # Mining and Blacksmithing. Game objects exported by entry: Copper Vein.
+        objects = @(1731)
+        # Also every spell-focus object (gameobject_template type 8) spawned within the zone radius
+        # whose name contains one of these: the forges and anvils a smith works at.
+        focus_names = @('Forge', 'Anvil')
+        # Trade items by entry: Mining Pick, Copper Ore, Copper Bar.
+        trade_items = @(2901, 2770, 2840)
+        # Trade items by name: what the earliest Blacksmithing recipes that use Copper Bars make. A
+        # weapon or armor of that name that some spell creates (the recipe's product).
+        trade_names = @('Copper Dagger', 'Copper Mace', 'Copper Chain Vest', 'Rough Copper Vest')
+        # Goods a vendor holds that npc_vendor does not list: Brother Danil, the valley's general
+        # goods, carries the Mining Pick. Appended to that vendor's stock.
+        vendor_extra = @(@{ npc = 152; items = @(2901) })
     }
 }
 $z = $zones[$Zone]
@@ -213,6 +229,10 @@ $vendorItems = @()
 foreach ($v in $z.vendors) {
     $rows = Invoke-Query "SELECT item FROM npc_vendor WHERE entry = $v AND condition_id = 0 ORDER BY slot, item;"
     $stock = @($rows | ForEach-Object { $_[0] })
+    foreach ($extra in $z.vendor_extra) {
+        if ($extra.npc -ne $v) { continue }
+        foreach ($e in $extra.items) { if ("$e" -notin $stock) { $stock += "$e" } }
+    }
     # UNIT_NPC_FLAG_REPAIR (0x4000): an armorer or weaponsmith who mends gear.
     $flags = Invoke-Query "SELECT t.npc_flags FROM creature_template t WHERE t.entry = $v ORDER BY t.patch DESC LIMIT 1;"
     $repairs = ([int]$flags[0][0] -band 0x4000) -ne 0
@@ -224,7 +244,33 @@ foreach ($v in $z.vendors) {
     [void]$vendorText.AppendLine()
 }
 
-$itemIds = (@($z.items) + @($lootItems) + @($vendorItems) | Sort-Object -Unique) -join ','
+foreach ($extra in $z.vendor_extra) {
+    if ($extra.npc -notin $z.vendors) { throw "vendor_extra names npc $($extra.npc), which is not in vendors" }
+}
+
+# Trade items found by name: the product of a spell (the recipe), so a same-named item that no
+# recipe makes is left out. Names with no match are reported, not fatal ("Rough Copper Vest" may not
+# exist in this database).
+$tradeFound = @()
+if ($z.trade_names) {
+    $nameList = ($z.trade_names | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ','
+    $tradeRows = Invoke-Query @"
+SELECT i.entry, i.name
+FROM item_template i
+WHERE i.name IN ($nameList) AND i.class IN (2, 4)
+  AND i.patch = (SELECT MAX(p.patch) FROM item_template p WHERE p.entry = i.entry)
+  AND EXISTS (SELECT 1 FROM spell_template s
+              WHERE s.build = (SELECT MAX(b.build) FROM spell_template b WHERE b.entry = s.entry)
+                AND i.entry IN (s.effectItemType1, s.effectItemType2, s.effectItemType3))
+ORDER BY i.entry;
+"@
+    $tradeFound = @($tradeRows | ForEach-Object { $_[0] })
+    foreach ($n in $z.trade_names) {
+        if (-not (@($tradeRows | Where-Object { $_[1] -eq $n }))) { Write-Warning "trade item '$n' not found" }
+    }
+}
+
+$itemIds = (@($z.items) + @($z.trade_items) + @($tradeFound) + @($lootItems) + @($vendorItems) | Sort-Object -Unique) -join ','
 $items = Invoke-Query @"
 SELECT i.entry, i.name, i.class, i.subclass, i.display_id, i.quality, i.flags, i.buy_price,
        i.sell_price, i.inventory_type, i.item_level, i.required_level, i.max_count, i.stackable,
@@ -273,6 +319,74 @@ foreach ($i in $items) {
     [void]$out.AppendLine()
 }
 
+foreach ($e in $z.trade_items) {
+    if (-not ($items | Where-Object { $_[0] -eq "$e" })) { Write-Warning "trade item $e not found in item_template" }
+}
+
+# Game objects: the listed entries, plus every spell-focus object (type 8) within the zone radius
+# whose name holds one of focus_names. The patch rules are the creatures': the template at its
+# latest patch, the spawn live at patch 1.12 (10).
+$near = "g.map = $($z.map) AND g.patch_min <= 10 AND g.patch_max >= 10 AND SQRT(POW(g.position_x - ($($z.x)), 2) + POW(g.position_y - ($($z.y)), 2)) < $($z.radius)"
+$goIds = @($z.objects)
+if ($z.focus_names) {
+    $like = ($z.focus_names | ForEach-Object { "t.name LIKE '%" + ($_ -replace "'", "''") + "%'" }) -join ' OR '
+    $focus = Invoke-Query @"
+SELECT DISTINCT t.entry
+FROM gameobject_template t
+JOIN gameobject g ON g.id = t.entry
+WHERE t.type = 8 AND ($like)
+  AND t.patch = (SELECT MAX(p.patch) FROM gameobject_template p WHERE p.entry = t.entry)
+  AND $near
+ORDER BY t.entry;
+"@
+    $goIds += @($focus | ForEach-Object { $_[0] })
+}
+$goList = ($goIds | Sort-Object -Unique) -join ','
+$goCount = 0; $goSpawnCount = 0
+if ($goList) {
+    $objects = Invoke-Query @"
+SELECT t.entry, t.type, t.displayId, t.name, t.size, t.data0
+FROM gameobject_template t
+WHERE t.entry IN ($goList)
+  AND t.patch = (SELECT MAX(p.patch) FROM gameobject_template p WHERE p.entry = t.entry)
+ORDER BY t.entry;
+"@
+    foreach ($o in $objects) {
+        $entry, $type, $display, $name, $size, $data0 = $o
+        [void]$out.AppendLine('[[gameobject]]')
+        [void]$out.AppendLine("entry = $entry")
+        [void]$out.AppendLine("type = $type")
+        [void]$out.AppendLine("display = $display")
+        [void]$out.AppendLine("name = $(Format-Str $name)")
+        [void]$out.AppendLine("size = $(Format-Num $size)")
+        [void]$out.AppendLine("data0 = $data0")
+        [void]$out.AppendLine()
+        $goCount++
+    }
+    foreach ($e in $z.objects) {
+        if (-not ($objects | Where-Object { $_[0] -eq "$e" })) { Write-Warning "game object $e not found in gameobject_template" }
+    }
+    $goSpawns = Invoke-Query @"
+SELECT g.guid, g.id, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0,
+       g.rotation1, g.rotation2, g.rotation3, g.spawntimesecsmin
+FROM gameobject g
+WHERE g.id IN ($goList) AND $near
+ORDER BY g.guid;
+"@
+    foreach ($s in $goSpawns) {
+        $guid, $id, $x, $y, $zz, $o, $r0, $r1, $r2, $r3, $respawn = $s
+        [void]$out.AppendLine('[[go_spawn]]')
+        [void]$out.AppendLine("id = $guid")
+        [void]$out.AppendLine("entry = $id")
+        [void]$out.AppendLine("pos = [$(Format-Num $x), $(Format-Num $y), $(Format-Num $zz)]")
+        [void]$out.AppendLine("facing = $(Format-Num $o)")
+        [void]$out.AppendLine("rotation = [$(Format-Num $r0), $(Format-Num $r1), $(Format-Num $r2), $(Format-Num $r3)]")
+        [void]$out.AppendLine("respawn_s = $respawn")
+        [void]$out.AppendLine()
+        $goSpawnCount++
+    }
+}
+
 [void]$out.Append($loot.ToString())
 [void]$out.Append($vendorText.ToString())
 
@@ -281,4 +395,4 @@ $dir = Join-Path $root 'hearthmoor-data'
 New-Item -ItemType Directory -Force $dir | Out-Null
 $file = Join-Path $dir "$Zone.toml"
 [IO.File]::WriteAllText($file, $out.ToString(), [Text.UTF8Encoding]::new($false))
-"wrote $file : $($templates.Count) creature types, $count spawns, $npcCount people, $($items.Count) items, $lootRows loot rows, $($z.vendors.Count) vendors"
+"wrote $file : $($templates.Count) creature types, $count spawns, $npcCount people, $($items.Count) items, $lootRows loot rows, $($z.vendors.Count) vendors, $goCount game objects, $goSpawnCount object spawns"

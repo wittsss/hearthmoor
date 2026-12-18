@@ -14,7 +14,12 @@ The game reaches the client only through `benilla_app::host` and starts it with
 2. The zone file: a local VMaNGOS world database exported by
    `scripts/hearthmoor-export.ps1` into `hearthmoor-data/northshire.toml`. It is gitignored,
    because VMaNGOS data is GPL. It holds the creatures (stats, spawns) and the people (looks,
-   titles, spots, held items).
+   titles, spots, held items), the vendors' stock, and, for Mining and Blacksmithing, the zone's
+   game objects: `[[gameobject]]` templates (Copper Vein, and every forge and anvil, found as
+   spell-focus objects by name) with their `[[go_spawn]]` placements, plus the trade items (Mining
+   Pick, Copper Ore, Copper Bar and the Copper Bar recipes' products). Brother Danil's stock gains
+   the Mining Pick, a `vendor_extra` row in the script's zone config. A zone file exported before
+   this still loads, without them: **re-run the export** (the owner does, never an agent) to get them.
 3. `cargo run --profile play -p hearthmoor`
 
 The save game is `benilla-config/hearthmoor/save.toml`: skill XP, quest progress, the purse, the
