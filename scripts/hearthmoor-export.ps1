@@ -63,17 +63,19 @@ $out = [Text.StringBuilder]::new()
 [void]$out.AppendLine("start = [$(($z.start | ForEach-Object { Format-Num $_ }) -join ', ')]")
 [void]$out.AppendLine()
 
+$lootIds = @{}
+$loot = [Text.StringBuilder]::new()
 $templates = Invoke-Query @"
 SELECT t.entry, t.name, t.level_min, t.level_max, t.unit_class, t.display_id1, t.display_id2,
        t.display_id3, t.display_id4, t.display_scale1, t.base_attack_time, t.health_multiplier,
-       t.damage_multiplier, t.speed_walk, t.speed_run, t.type
+       t.damage_multiplier, t.speed_walk, t.speed_run, t.type, t.gold_min, t.gold_max, t.loot_id
 FROM creature_template t
 WHERE t.entry IN ($ids)
   AND t.patch = (SELECT MAX(p.patch) FROM creature_template p WHERE p.entry = t.entry)
 ORDER BY t.entry;
 "@
 foreach ($t in $templates) {
-    $entry, $name, $lmin, $lmax, $class, $d1, $d2, $d3, $d4, $scale, $atk, $hpMul, $dmgMul, $walk, $run, $type = $t
+    $entry, $name, $lmin, $lmax, $class, $d1, $d2, $d3, $d4, $scale, $atk, $hpMul, $dmgMul, $walk, $run, $type, $goldMin, $goldMax, $lootId = $t
     $displays = @($d1, $d2, $d3, $d4) | Where-Object { $_ -ne '0' }
     $stats = Invoke-Query "SELECT level, health, melee_damage, attack_power FROM creature_classlevelstats WHERE class=$class AND level BETWEEN $lmin AND $lmax ORDER BY level;"
     $health = @(); $damage = @()
@@ -94,7 +96,46 @@ foreach ($t in $templates) {
     [void]$out.AppendLine("speed_walk = $(Format-Num $walk)")
     [void]$out.AppendLine("speed_run = $(Format-Num $run)")
     [void]$out.AppendLine("creature_type = $type")
+    # Copper dropped, rolled evenly between the two (vmangos `Loot::generateMoneyLoot`).
+    [void]$out.AppendLine("money = [$goldMin, $goldMax]")
     [void]$out.AppendLine()
+    if ($lootId -ne '0') { $lootIds[$entry] = $lootId }
+}
+
+# Loot: each creature's creature_loot_template rows at patch 1.12 (10). Every row rolls on its own;
+# a reference row (negative mincountOrRef) rolls once and then gives one item of its
+# reference_loot_template list, picked evenly, as vmangos does for a group of zero-chance rows.
+# Quest-only rows (negative chance) are left out: Hearthmoor's quests are its own.
+$lootRows = 0
+$lootItems = [Collections.Generic.HashSet[string]]::new()
+foreach ($entry in $lootIds.Keys) {
+    $rows = Invoke-Query @"
+SELECT l.item, l.ChanceOrQuestChance, l.groupid, l.mincountOrRef, l.maxcount
+FROM creature_loot_template l
+WHERE l.entry = $($lootIds[$entry]) AND l.condition_id = 0 AND l.patch_min <= 10 AND l.patch_max >= 10
+ORDER BY l.item;
+"@
+    foreach ($r in $rows) {
+        $item, $chance, $group, $min, $max = $r
+        if ([double]$chance -le 0) { continue }
+        if ($group -ne '0') { throw "creature $entry loot $item is in group $group; groups are not exported yet" }
+        if ([int]$min -lt 0) {
+            $picks = Invoke-Query "SELECT item FROM reference_loot_template WHERE entry = $(-[int]$min) AND condition_id = 0 AND patch_min <= 10 AND patch_max >= 10 ORDER BY item;"
+            $pickItems = @($picks | ForEach-Object { $_[0] })
+            $lootCount = '[1, 1]'
+        } else {
+            $pickItems = @($item)
+            $lootCount = "[$min, $max]"
+        }
+        foreach ($i in $pickItems) { [void]$lootItems.Add($i) }
+        [void]$loot.AppendLine('[[loot]]')
+        [void]$loot.AppendLine("creature = $entry")
+        [void]$loot.AppendLine("chance = $(Format-Num $chance)")
+        [void]$loot.AppendLine("count = $lootCount")
+        [void]$loot.AppendLine("items = [$($pickItems -join ', ')]")
+        [void]$loot.AppendLine()
+        $lootRows++
+    }
 }
 
 $spawns = Invoke-Query @"
@@ -163,7 +204,7 @@ foreach ($p in $people) {
 }
 
 # The items, with every field SMSG_ITEM_QUERY_SINGLE_RESPONSE carries that Hearthmoor's items use.
-$itemIds = $z.items -join ','
+$itemIds = (@($z.items) + @($lootItems) | Sort-Object -Unique) -join ','
 $items = Invoke-Query @"
 SELECT i.entry, i.name, i.class, i.subclass, i.display_id, i.quality, i.flags, i.buy_price,
        i.sell_price, i.inventory_type, i.item_level, i.required_level, i.max_count, i.stackable,
@@ -210,9 +251,11 @@ foreach ($i in $items) {
     [void]$out.AppendLine()
 }
 
+[void]$out.Append($loot.ToString())
+
 $root = Split-Path -Parent $PSScriptRoot
 $dir = Join-Path $root 'hearthmoor-data'
 New-Item -ItemType Directory -Force $dir | Out-Null
 $file = Join-Path $dir "$Zone.toml"
 [IO.File]::WriteAllText($file, $out.ToString(), [Text.UTF8Encoding]::new($false))
-"wrote $file : $($templates.Count) creature types, $count spawns, $npcCount people, $($items.Count) items"
+"wrote $file : $($templates.Count) creature types, $count spawns, $npcCount people, $($items.Count) items, $lootRows loot rows"

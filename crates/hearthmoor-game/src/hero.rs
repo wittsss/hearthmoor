@@ -1,5 +1,6 @@
 //! The hero: its body, click-to-move over the terrain, and the clicks and keys that pick a fight.
 
+use super::loot::{Loot, Looting};
 use benilla_world::world_point::WorldPoint;
 use bevy::prelude::*;
 
@@ -56,6 +57,8 @@ pub(super) fn adopt(
 enum Pick {
     Creature(Entity),
     Npc(Entity),
+    /// A corpse with loot on it.
+    Corpse(Entity),
 }
 
 #[allow(clippy::type_complexity)] // two disjoint Bevy queries
@@ -66,10 +69,14 @@ fn under_cursor(
     ground: Option<Vec3>,
     creatures: &Query<(Entity, &Transform, &Creature), Without<Hero>>,
     npcs: &Query<(Entity, &Transform), (With<Npc>, Without<Hero>)>,
+    corpses: &Query<(Entity, &Transform), (With<Loot>, Without<Hero>)>,
 ) -> Option<Pick> {
     if let Some(e) = hovered.and_then(|h| h.target) {
         if creatures.get(e).is_ok_and(|(_, _, c)| c.alive()) {
             return Some(Pick::Creature(e));
+        }
+        if corpses.contains(e) {
+            return Some(Pick::Corpse(e));
         }
         if npcs.contains(e) {
             return Some(Pick::Npc(e));
@@ -91,15 +98,21 @@ fn under_cursor(
         (Some(f), Some(p)) if p.1 < f.1 => Some(Pick::Npc(p.0)),
         (Some(f), _) => Some(Pick::Creature(f.0)),
         (None, Some(p)) => Some(Pick::Npc(p.0)),
-        (None, None) => None,
+        (None, None) => corpses
+            .iter()
+            .map(|(e, tf)| (e, flat(tf.translation - ground).length()))
+            .filter(|(_, d)| *d < CLICK_SLOP)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(e, _)| Pick::Corpse(e)),
     }
 }
 
 /// A person's body radius for clicks, yards.
 const NPC_RADIUS: f32 = 0.6;
 
-/// Left click: a creature is a fight, a person a talk, the ground a walk. Right click on a
-/// creature fights too. Tab picks the nearest fight, Escape stands down.
+/// Left click: a creature is a fight, a person a talk, a sparkling corpse a loot (Shift: take it
+/// all), the ground a walk. Right click on a creature fights too. Tab picks the nearest fight,
+/// Escape stands down.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn read_input(
     mouse: Res<ButtonInput<MouseButton>>,
@@ -111,9 +124,11 @@ pub(super) fn read_input(
     hero: Query<&Transform, With<Hero>>,
     creatures: Query<(Entity, &Transform, &Creature), Without<Hero>>,
     npcs: Query<(Entity, &Transform), (With<Npc>, Without<Hero>)>,
+    corpses: Query<(Entity, &Transform), (With<Loot>, Without<Hero>)>,
     mut target: ResMut<Target>,
     mut order: ResMut<MoveOrder>,
     mut talk: ResMut<TalkOrder>,
+    mut looting: ResMut<Looting>,
     mut chronicle: ResMut<super::ui::Chronicle>,
 ) {
     if state.dead() {
@@ -123,11 +138,21 @@ pub(super) fn read_input(
     let clicked_left = mouse.just_pressed(MouseButton::Left);
     let clicked_right = mouse.just_pressed(MouseButton::Right);
     if (clicked_left || clicked_right) && !over_ui.any() {
-        match under_cursor(hovered.as_deref(), ground.0, &creatures, &npcs) {
+        let pick = under_cursor(hovered.as_deref(), ground.0, &creatures, &npcs, &corpses);
+        if !matches!(pick, Some(Pick::Corpse(_))) {
+            looting.walk_to = None;
+        }
+        match pick {
             Some(Pick::Creature(e)) => {
                 target.engage(e);
                 order.0 = None;
                 talk.0 = None;
+            }
+            Some(Pick::Corpse(e)) => {
+                let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+                looting.go(e, shift);
+                talk.0 = None;
+                target.attacking = false;
             }
             Some(Pick::Npc(e)) => {
                 talk.0 = Some(e);

@@ -17,6 +17,7 @@ mod dialog;
 mod guide;
 mod hero;
 mod inventory;
+mod loot;
 mod npcs;
 mod quests;
 mod realm;
@@ -73,6 +74,8 @@ impl Plugin for HearthmoorPlugin {
             .init_resource::<npcs::TalkOrder>()
             .init_resource::<dialog::Dialog>()
             .init_resource::<combat::Target>()
+            .init_resource::<loot::LootRequests>()
+            .init_resource::<loot::Looting>()
             .init_resource::<combat::HeroState>()
             .init_resource::<creatures::Respawns>()
             .init_resource::<ui::Chronicle>()
@@ -121,6 +124,8 @@ impl Plugin for HearthmoorPlugin {
                     combat::hero_attacks,
                     combat::cast_abilities,
                     combat::creature_attacks,
+                    loot::roll_deaths,
+                    loot::serve_loot,
                     combat::reap,
                     combat::hero_vitals,
                     dialog::track,

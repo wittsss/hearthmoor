@@ -72,6 +72,7 @@ mod f {
     pub(super) const VISIBLE_ITEM_STRIDE: u16 = 12;
     pub(super) const INV_SLOT_HEAD: u16 = 486;
     pub(super) const NEXT_LEVEL_XP: u16 = 717;
+    pub(super) const COINAGE: u16 = 1176;
     pub(super) const PLAYER_FIELD_BYTES_2: u16 = 1260;
 }
 
@@ -85,6 +86,8 @@ pub(super) struct Belongings {
     pub(super) inv: Inventory,
     /// The hero's name, shown on its character window.
     pub(super) name: String,
+    /// Copper in the purse.
+    pub(super) money: u32,
     /// Changed since the save last took it.
     pub(super) dirty: bool,
     /// Bumped by every change, for readers that recompute from what is worn.
@@ -94,10 +97,11 @@ pub(super) struct Belongings {
 }
 
 impl Belongings {
-    pub(super) fn new(inv: Inventory, name: String) -> Self {
+    pub(super) fn new(inv: Inventory, name: String, money: u32) -> Self {
         Self {
             inv,
             name,
+            money,
             dirty: false,
             rev: 1,
             entered: false,
@@ -221,6 +225,7 @@ fn player_create(b: &Belongings, hero: &HeroState, skills: &Skills, zone: &Zone)
         (f::PLAYER_BYTES_2, u32::from(FACIAL_HAIR) | 2 << 24),
         (f::NEXT_LEVEL_XP, 400),
         (f::PLAYER_FIELD_BYTES_2, 0),
+        (f::COINAGE, b.money),
     ];
     pairs.extend(guid_pair(0, PLAYER_GUID));
     pairs.extend(inventory_fields(&b.inv));
@@ -270,7 +275,15 @@ fn item_create(st: Stack, zone: &Zone) -> SessionEvent {
 }
 
 /// The events a change makes: new items' creates, recounts, the player array, then the gone ones.
-fn change_events(change: &Change, b: &Belongings, zone: &Zone) -> Vec<SessionEvent> {
+/// The purse's new total, as the bags' money line reads it.
+pub(super) fn money_event(copper: u32) -> SessionEvent {
+    SessionEvent::ObjectValues {
+        guid: PLAYER_GUID,
+        fields: ObjectFields::from_pairs(&[(f::COINAGE, copper)]),
+    }
+}
+
+pub(super) fn change_events(change: &Change, b: &Belongings, zone: &Zone) -> Vec<SessionEvent> {
     let mut out: Vec<SessionEvent> = change
         .created
         .iter()
@@ -398,6 +411,7 @@ pub(super) fn serve(
     mut quests: ResMut<Quests>,
     mut paid: Local<Option<(u32, std::collections::BTreeSet<String>)>>,
     mut chronicle: ResMut<Chronicle>,
+    mut loot: ResMut<super::loot::LootRequests>,
 ) {
     let Some(link) = link else {
         return;
@@ -446,6 +460,13 @@ pub(super) fn serve(
                     gender: u32::from(GENDER),
                     class: u32::from(CLASS),
                 });
+                continue;
+            }
+            ClientCommand::Loot { .. }
+            | ClientCommand::AutostoreLootItem { .. }
+            | ClientCommand::LootMoney
+            | ClientCommand::LootRelease { .. } => {
+                loot.0.push(cmd.clone());
                 continue;
             }
             _ => {}

@@ -28,3 +28,43 @@ pub use crate::loading_screen::LoadingScreen;
 pub use crate::player::state::Player;
 pub use crate::run_mode::CaptureMode;
 pub use crate::target::Hovered;
+
+// A stand-in server's hold on the client's own object index, for local units it hands to the
+// client's windows: what a server's create and destroy would have written.
+
+/// Lists a local unit in the client's object index under `guid`, as a streamed one would be, so
+/// the client's windows (the loot window) can find it. Applied with the frame's commands.
+pub fn index_local(
+    commands: &mut bevy::prelude::Commands,
+    guid: u64,
+    entity: bevy::prelude::Entity,
+) {
+    commands.queue(move |world: &mut bevy::prelude::World| {
+        world
+            .resource_mut::<crate::net::GuidIndex>()
+            .0
+            .insert(guid, entity);
+    });
+}
+
+/// Takes a local unit back out of the client's object index, if `guid` still names `entity`.
+pub fn forget_local(
+    commands: &mut bevy::prelude::Commands,
+    guid: u64,
+    entity: bevy::prelude::Entity,
+) {
+    commands.queue(move |world: &mut bevy::prelude::World| {
+        let mut index = world.resource_mut::<crate::net::GuidIndex>();
+        if index.0.get(&guid) == Some(&entity) {
+            index.0.remove(&guid);
+        }
+    });
+}
+
+/// Arms the client's loot latch on `guid`, as its own `CMSG_LOOT` would, so a stand-in server's
+/// `SMSG_LOOT_RESPONSE` for a corpse it opened (a click the game handled itself) is admitted.
+pub fn arm_loot(commands: &mut bevy::prelude::Commands, guid: u64) {
+    commands.queue(move |world: &mut bevy::prelude::World| {
+        world.resource_mut::<crate::ui_loot::LootLatch>().0 = Some(guid);
+    });
+}

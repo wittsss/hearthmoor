@@ -26,6 +26,8 @@ type Migration = fn(&mut toml::Table);
 const MIGRATIONS: &[Migration] = &[
     // 0 -> 1: the format as it was before saves were versioned; only the stamp is new.
     |_| {},
+    // 1 -> 2: the purse. A save from before it has none, which reads as 0.
+    |_| {},
 ];
 
 /// The version this build writes.
@@ -39,6 +41,9 @@ pub(super) struct SaveFile {
     /// The hero's name; "Recruit" when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) name: Option<String>,
+    /// Copper in the purse.
+    #[serde(default)]
+    pub(super) money: u32,
     /// XP by skill key.
     #[serde(default)]
     pub(super) xp: BTreeMap<String, u64>,
@@ -197,6 +202,7 @@ fn snapshot(skills: &Skills, quests: &Quests, b: &Belongings) -> SaveFile {
     skills.write_save(&mut save);
     quests.write_save(&mut save);
     save.name = Some(b.name.clone());
+    save.money = b.money;
     save.items = Some(
         b.inv
             .items()
@@ -247,7 +253,7 @@ pub(super) fn belongings(
             inv
         }
     };
-    Belongings::new(inv, name)
+    Belongings::new(inv, name, save.money)
 }
 
 /// Writes the game when a quest moved, a while after a skill did, and on the way out.

@@ -23,6 +23,25 @@ pub(super) struct ZoneFile {
     pub(super) npc: Vec<NpcDef>,
     #[serde(default)]
     pub(super) item: Vec<ItemDef>,
+    #[serde(default)]
+    pub(super) loot: Vec<LootDef>,
+}
+
+/// One row of a creature's loot table (`creature_loot_template`): rolled on its own at every
+/// death; when it hits, one of `items`, picked evenly, drops in a count within `count`.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub(super) struct LootDef {
+    /// The `creature_template` entry it drops from.
+    pub(super) creature: u32,
+    /// Percent.
+    pub(super) chance: f32,
+    #[serde(default = "one_each")]
+    pub(super) count: [u32; 2],
+    pub(super) items: Vec<u32>,
+}
+
+fn one_each() -> [u32; 2] {
+    [1, 1]
 }
 
 /// An item template, as `item_template` has it: what the client's item query answer carries
@@ -66,8 +85,9 @@ pub(super) struct ItemDef {
     pub(super) block: u32,
     #[serde(default)]
     pub(super) bonding: u32,
+    /// `Material`: -1 for consumables, which the wire carries as the same 32 bits.
     #[serde(default)]
-    pub(super) material: u32,
+    pub(super) material: i32,
     #[serde(default)]
     pub(super) sheath: u32,
     #[serde(default)]
@@ -142,7 +162,7 @@ impl ItemDef {
             page_material: 0,
             start_quest: 0,
             lock_id: 0,
-            material: self.material,
+            material: self.material as u32,
             sheath: self.sheath,
             random_property: 0,
             block: self.block,
@@ -193,6 +213,9 @@ pub(super) struct CreatureDef {
     pub(super) damage: Vec<f32>,
     pub(super) speed_walk: f32,
     pub(super) speed_run: f32,
+    /// Copper dropped, rolled evenly between the two; `[0, 0]` for beasts.
+    #[serde(default)]
+    pub(super) money: [u32; 2],
 }
 
 impl CreatureDef {
@@ -296,6 +319,7 @@ impl Zone {
                     spawn: Vec::new(),
                     npc: Vec::new(),
                     item: Vec::new(),
+                    loot: Vec::new(),
                 })
             }
         }
@@ -307,5 +331,34 @@ impl Zone {
 
     pub(super) fn creature(&self, entry: u32) -> Option<&CreatureDef> {
         self.0.creature.iter().find(|c| c.entry == entry)
+    }
+
+    /// The loot table of a creature entry.
+    pub(super) fn loot(&self, creature: u32) -> impl Iterator<Item = &LootDef> + '_ {
+        self.0.loot.iter().filter(move |l| l.creature == creature)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A zone file that is there must read: a broken one would start the game in an empty world.
+    /// A clone without the exported data skips this.
+    #[test]
+    fn the_exported_zone_file_reads() {
+        match ZoneFile::load() {
+            Ok(z) => {
+                assert!(!z.creature.is_empty() && !z.item.is_empty());
+                for l in &z.loot {
+                    assert!(
+                        z.creature.iter().any(|c| c.entry == l.creature),
+                        "loot for unknown creature {}",
+                        l.creature
+                    );
+                }
+            }
+            Err(e) => assert!(e.starts_with("no zone file"), "{e}"),
+        }
     }
 }

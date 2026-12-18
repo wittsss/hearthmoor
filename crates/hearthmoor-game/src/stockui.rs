@@ -1,5 +1,5 @@
-//! The stock interface, trimmed to what Hearthmoor uses: the bags, the character window, item
-//! tooltips and the popups and error lines they raise. The rest of FrameXML (the action bar,
+//! The stock interface, trimmed to what Hearthmoor uses: the bags, the character window, the loot
+//! window, item tooltips and the popups and error lines they raise. The rest of FrameXML (the action bar,
 //! unit frames, minimap, chat) duplicates Hearthmoor's own panels, so it is hidden once the UI is
 //! up, and the stock key bindings that Hearthmoor's own keys mean something else by are cleared
 //! for the session (never saved).
@@ -38,6 +38,14 @@ end
 -- Offline there is no realm to log out to.
 if GameMenuButtonLogout then
     GameMenuButtonLogout:Disable()
+end
+-- The loot window opens beside the hero, clear of Hearthmoor's skills panel, instead of in the
+-- left panel slot; Escape still closes it.
+if LootFrame then
+    UIPanelWindows["LootFrame"] = nil
+    table.insert(UISpecialFrames, "LootFrame")
+    LootFrame:ClearAllPoints()
+    LootFrame:SetPoint("CENTER", UIParent, "CENTER", -230, 60)
 end
 -- Hearthmoor's own keys: Tab picks a fight, 1 and 2 the abilities.
 for _, key in ipairs({ "TAB", "SHIFT-TAB", "CTRL-TAB", "1", "2", "SHIFT-1", "SHIFT-2" }) do

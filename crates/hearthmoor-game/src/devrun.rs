@@ -13,6 +13,9 @@
 //! - `HEARTHMOOR_MAX_S=<s>` quits after that many real seconds.
 //! - `HEARTHMOOR_OPEN=1` opens the stock bags and character window ten seconds in.
 
+use super::loot::{Loot, LootRequests, Looting};
+use super::realm::Belongings;
+use benilla_app::host::ClientCommand;
 use benilla_world::world_point::WorldPoint;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
@@ -63,6 +66,10 @@ pub(super) fn plugin(app: &mut App) {
     }
 }
 
+/// Corpses with loot on them.
+type Corpses<'w, 's> = Query<'w, 's, (Entity, &'static Transform), (With<Loot>, Without<Hero>)>;
+/// How far the bot goes out of its way for a corpse with loot, yards.
+const BOT_LOOT_RANGE: f32 = 15.0;
 /// Pictures asked for, by name, and when to quit.
 #[derive(Resource, Default)]
 pub(super) struct Shots {
@@ -152,6 +159,8 @@ pub(super) struct Bot {
     resting: bool,
     was_dead: bool,
     done_at: Option<f32>,
+    /// When the open loot window was first seen.
+    loot_window: Option<f32>,
     /// A log line once per decision, not per frame.
     said: String,
 }
@@ -277,17 +286,27 @@ fn autoquest(
     mut chronicle: ResMut<Chronicle>,
     mut state: ResMut<HeroState>,
     mut target: ResMut<Target>,
-    mut talk: ResMut<TalkOrder>,
-    mut order: ResMut<MoveOrder>,
+    (mut talk, mut order): (ResMut<TalkOrder>, ResMut<MoveOrder>),
     hero: Query<(Entity, &Transform), With<Hero>>,
     npcs: Query<(Entity, &Npc), Without<Hero>>,
     creatures: Query<(Entity, &Transform, &Creature), Without<Hero>>,
+    (mut looting, corpses, purse, mut requests): (
+        ResMut<Looting>,
+        Corpses,
+        Res<Belongings>,
+        ResMut<LootRequests>,
+    ),
 ) {
     let now = real.elapsed_secs();
     if quests.all_done() {
         if bot.done_at.is_none() {
             bot.done_at = Some(now);
             info!("bot: every quest is done");
+            info!(
+                "bot: purse {}, pack {} stacks",
+                super::loot::coins(purse.money),
+                purse.inv.items().count()
+            );
             shots.ask(now, 1.5, "done");
             if env_on("HEARTHMOOR_EXIT_WHEN_DONE") {
                 shots.exit_at = Some(now + 4.0);
@@ -412,6 +431,35 @@ fn autoquest(
         .and_then(|e| creatures.get(e).ok())
         .is_some_and(|(_, _, c)| c.alive());
     if fighting {
+        return;
+    }
+
+    // Loot what lies near through the stock loot window: open it, look, then take everything
+    // with the window's own requests and close it.
+    if looting.is_open() {
+        let opened = *bot.loot_window.get_or_insert(now);
+        shots.ask(now, 0.4, "loot_window");
+        if now - opened > 1.0 {
+            requests.0.push(ClientCommand::LootMoney);
+            for slot in 0..16 {
+                requests.0.push(ClientCommand::AutostoreLootItem { slot });
+            }
+            requests.0.push(ClientCommand::LootRelease { guid: 0 });
+            bot.loot_window = None;
+        }
+        return;
+    }
+    bot.loot_window = None;
+    if looting.walk_to.is_some() {
+        return;
+    }
+    let corpse = corpses
+        .iter()
+        .map(|(e, tf)| (e, flat(tf.translation - me.translation).length()))
+        .filter(|(_, d)| *d < BOT_LOOT_RANGE)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((e, _)) = corpse {
+        looting.go(e, false);
         return;
     }
 

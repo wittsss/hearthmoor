@@ -31,6 +31,8 @@ const REGEN_DELAY: f32 = 4.0;
 const REGEN_RATE: f32 = 0.05;
 /// A corpse lingers this long before it is cleared away.
 const CORPSE_S: f32 = 8.0;
+/// How long a corpse with loot on it waits to be looted, seconds.
+const LOOT_CORPSE_S: f32 = 120.0;
 /// The hero lies dead this long before rising at the zone's start.
 const DEATH_S: f32 = 5.0;
 const CRIT_CHANCE: f32 = 0.05;
@@ -469,16 +471,21 @@ pub(super) fn reap(
     mut commands: Commands,
     mut target: ResMut<Target>,
     mut respawns: ResMut<Respawns>,
-    mut creatures: Query<(Entity, &mut Creature)>,
+    mut creatures: Query<(Entity, &mut Creature, Has<super::loot::Loot>)>,
 ) {
     let dt = time.delta_secs();
-    for (e, mut c) in &mut creatures {
+    for (e, mut c, loot) in &mut creatures {
         if c.alive() {
             continue;
         }
         c.dead_t += dt;
-        if c.dead_t >= CORPSE_S {
-            respawns.pending.push((c.spawn, c.respawn_s));
+        let stay = if loot { LOOT_CORPSE_S } else { CORPSE_S };
+        if c.dead_t >= stay {
+            // The respawn counts from when an unlooted corpse would have gone.
+            let waited = c.dead_t - CORPSE_S;
+            respawns
+                .pending
+                .push((c.spawn, (c.respawn_s - waited).max(1.0)));
             commands.entity(e).despawn();
             if target.entity == Some(e) {
                 target.clear();

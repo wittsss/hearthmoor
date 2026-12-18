@@ -15,6 +15,12 @@ impl Default for Rng {
 }
 
 impl Rng {
+    /// A fixed sequence, for tests.
+    #[cfg(test)]
+    pub(super) fn seeded(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
     fn next(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
