@@ -60,7 +60,7 @@ impl Chronicle {
 /// Hands the frame's sounds to the client's `PlaySoundByName` path.
 pub(super) fn play_cues(
     mut chronicle: ResMut<Chronicle>,
-    sounds: Option<Res<crate::sound::MessageSounds>>,
+    sounds: Option<Res<benilla_app::host::MessageSounds>>,
 ) {
     if chronicle.cues.is_empty() {
         return;
@@ -82,7 +82,7 @@ pub(super) struct Blocks;
 pub(super) struct OverUi<'w, 's> {
     nodes: Query<'w, 's, &'static Interaction, With<Blocks>>,
     /// The stock windows (bags, character), as the client's own UI reports the pointer.
-    stock: Option<Res<'w, crate::ui_script::PointerOverUi>>,
+    stock: Option<Res<'w, benilla_app::host::PointerOverUi>>,
 }
 
 impl OverUi<'_, '_> {

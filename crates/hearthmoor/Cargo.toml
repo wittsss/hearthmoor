@@ -3,7 +3,7 @@ name = "hearthmoor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The Hearthmoor launcher: benilla booted server-less into the Hearthmoor top-down RPG"
+description = "The Hearthmoor launcher: a shim carrying the build stamp, so a new commit rebuilds this crate alone; the game is `hearthmoor-game`"
 
 [lints]
 workspace = true
@@ -11,10 +11,11 @@ workspace = true
 [features]
 # As the `benilla` launcher: `--no-default-features` is the player build.
 default = ["dev"]
-dev = ["benilla-app/dev"]
+dev = ["hearthmoor-game/dev"]
 
 [dependencies]
 benilla-app = { path = "../benilla-app", default-features = false }
+hearthmoor-game = { path = "../hearthmoor-game", default-features = false }
 
 [build-dependencies]
 benilla-buildstamp = { path = "../benilla-buildstamp" }

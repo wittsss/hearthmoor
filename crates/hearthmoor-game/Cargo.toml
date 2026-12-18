@@ -1,0 +1,23 @@
+[package]
+name = "hearthmoor-game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hearthmoor, the top-down RPG on the benilla world: the game as a library, reaching the client only through `benilla_app::host`, so a change here rebuilds this crate alone"
+
+[lints]
+workspace = true
+
+[features]
+# As `benilla-app`: `--no-default-features` is the player build.
+default = ["dev"]
+dev = ["benilla-app/dev", "benilla-formats/dev", "benilla-world/dev"]
+
+[dependencies]
+benilla-app = { path = "../benilla-app", default-features = false }
+benilla-formats = { path = "../benilla-formats", default-features = false }
+benilla-protocol = { path = "../benilla-protocol" }
+benilla-world = { path = "../benilla-world", default-features = false }
+bevy.workspace = true
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

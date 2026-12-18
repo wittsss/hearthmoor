@@ -1,11 +1,11 @@
 //! The `hearthmoor` launcher: the benilla client booted with no server into Hearthmoor, the
-//! top-down RPG in `benilla_app`'s `hearthmoor` module. A shim like `benilla`'s, carrying the
+//! top-down RPG in `hearthmoor-game`. A shim like `benilla`'s, carrying the
 //! build stamp.
 
 use benilla_app::BuildId;
 
 fn main() -> benilla_app::AppExit {
-    benilla_app::run_hearthmoor(BuildId {
+    hearthmoor_game::run(BuildId {
         version: env!("CARGO_PKG_VERSION"),
         describe: env!("BENILLA_GIT_DESCRIBE"),
         sha: env!("BENILLA_GIT_SHA"),

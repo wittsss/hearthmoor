@@ -233,7 +233,7 @@ pub(super) fn place_labels(
     skills: Res<Skills>,
     cams: Query<(&Camera, &Transform), With<WorldCamera>>,
     hero: Query<&Transform, (With<Hero>, Without<WorldCamera>)>,
-    npcs: Query<(&Transform, &Npc, &crate::net::NetEntity), Without<WorldCamera>>,
+    npcs: Query<(&Transform, &Npc, &benilla_app::host::NetEntity), Without<WorldCamera>>,
     mut labels: Query<(Entity, &NpcLabel, &mut Node)>,
     mut marks: Query<(&ChildOf, &mut Text, &mut TextColor), With<LabelMark>>,
     mut commands: Commands,

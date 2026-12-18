@@ -63,8 +63,8 @@ mod game_plugins;
 mod glue_session;
 mod go_anim;
 mod go_templates;
-/// Hearthmoor: the server-less top-down RPG the `hearthmoor` launcher boots.
-mod hearthmoor;
+/// The surface a game built on top of the client reaches it through ([`run_offline`]).
+pub mod host;
 #[cfg(feature = "dev")]
 mod hover_log;
 mod item_lane;
@@ -226,12 +226,27 @@ pub fn run_with(build: BuildId, extend: impl FnOnce(&mut App)) -> AppExit {
     launch(build, Some(Box::new(extend)))
 }
 
-/// Hearthmoor: the client booted server-less into the top-down RPG of [`hearthmoor`], called by
-/// the `hearthmoor` launcher.
-pub fn run_hearthmoor(build: BuildId) -> AppExit {
-    hearthmoor::ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-    launch(build, None)
+/// How [`run_offline`] boots: no server, straight into the world.
+pub struct Offline {
+    /// The window's title.
+    pub title: &'static str,
+    /// The `Map.dbc` id the world opens on.
+    pub map: u32,
 }
+
+/// [`run_with`] for a game of its own on the client's world, with no server: the session opens in
+/// the world on `offline.map` with the network off, and the stock UI still loads. `extend` adds the
+/// game's plugins, reaching the client through [`host`].
+pub fn run_offline(build: BuildId, offline: Offline, extend: impl FnOnce(&mut App)) -> AppExit {
+    run_mode::OFFLINE_GAME.store(true, std::sync::atomic::Ordering::Relaxed);
+    // `world_map` reads `$WOW_MAP` at `Startup`.
+    std::env::set_var("WOW_MAP", offline.map.to_string());
+    OFFLINE_TITLE.set(offline.title).ok();
+    launch(build, Some(Box::new(extend)))
+}
+
+/// The window title [`run_offline`] asked for.
+static OFFLINE_TITLE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 /// The state folder, `benilla-config/`, where a crate on top keeps its own files: an addon it ships
 /// goes in its `AddOns/`, where benilla finds addons and their art and fonts. `None` when
@@ -340,11 +355,8 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
     // With `$WOW_CAPTURE` set the app runs a deterministic, server-less capture (net off, so no
     // NPCs stream in) and exits.
     let capturing = run_mode::scenario_active();
-    // Hearthmoor runs server-less too, on its zone's map; `world_map` reads `$WOW_MAP` at `Startup`.
-    let hearthmoor = hearthmoor::active();
-    if hearthmoor {
-        std::env::set_var("WOW_MAP", hearthmoor::start_map().to_string());
-    }
+    // A game on top ([`run_offline`]) runs server-less too, opening in the world.
+    let offline = run_mode::offline_game();
     // Every instrumented run, captures and live probes, opens in the background so it never takes
     // over a person's screen; `WOW_BG` overrides.
     let background = benilla_world::bgwin::background_run();
@@ -375,7 +387,7 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
     // (`embedded://benilla_app/shaders/…`), so no build-machine path reaches the binary.
 
     app.add_plugins(benilla_world::boot::tuned_default_plugins(Window {
-        title: if hearthmoor { "Hearthmoor" } else { "benilla" }.into(),
+        title: OFFLINE_TITLE.get().copied().unwrap_or("benilla").into(),
         // Born in the player's display mode (`gxWindow` read straight off `config.toml`) rather
         // than flipped into it at `Startup`, which would flash on every launch and, under
         // gamescope, spend the first second in the input state fullscreen is meant to end.
@@ -464,16 +476,13 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
     // The game as one group on top of the engine; `game_plugins.rs` has its members, its
     // load-bearing ordering edges and the test that builds it headless.
     .add_plugins(game_plugins::GamePlugins {
-        connect: !capturing && !hearthmoor,
-        start: if hearthmoor {
+        connect: !capturing && !offline,
+        start: if offline {
             client_state::ClientState::InWorld
         } else {
             run_mode::start_state()
         },
     });
-    if hearthmoor {
-        app.add_plugins(hearthmoor::HearthmoorPlugin);
-    }
 
     // benilla-assets' loaders go into the live `AssetServer`, so they register after `AssetPlugin`.
     benilla_assets::register_asset_loaders(&mut app);

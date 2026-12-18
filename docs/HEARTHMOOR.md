@@ -3,8 +3,10 @@
 An offline, top-down RPG built on the benilla engine: click to move, tab-target fights, skills
 that level 1–99 from use, RuneScape-style, and a quest chain per zone. There is no server. The hero,
 the creatures and the people are local units the engine dresses with the player's own 1.12.1 client
-data. The code lives in `crates/benilla-app/src/hearthmoor/`, and the launcher is
-`crates/hearthmoor`.
+data. The game is its own crate, `crates/hearthmoor-game`, and the launcher is `crates/hearthmoor`.
+The game reaches the client only through `benilla_app::host` and starts it with
+`benilla_app::run_offline`, so a change to the game rebuilds that crate alone: test it with
+`cargo test -p hearthmoor-game`.
 
 ## Running it
 
@@ -39,7 +41,7 @@ per point of damage, on the curve `40 · (level − 1)^2.2`. Combat level is
 
 ## Northshire Valley: the tutorial (levels 1–6)
 
-The quests are Hearthmoor's own writing, in `hearthmoor/content/northshire.toml`. Each one
+The quests are Hearthmoor's own writing, in `hearthmoor-game/src/content/northshire.toml`. Each one
 teaches one thing:
 
 | # | Quest | Giver | Teaches | Reward |
@@ -60,15 +62,15 @@ A gold label points the way to the nearest thing the quest log wants: a foe to f
 hand a finished quest to, or, with nothing taken, someone with a quest to give. It sits over the
 goal when the goal is on screen, and on the screen's edge (« » ^ v) when it is not.
 Quest, loot, level-up and talk sounds are the client's own interface sounds, by `SoundEntries`
-name (`hearthmoor/sounds.rs`).
+name (`hearthmoor-game/src/sounds.rs`).
 
 ### Items, the bags and the character window
 
-The hero is a real player to the client. hearthmoor/realm.rs stands in for a server for the hero
+The hero is a real player to the client. `hearthmoor-game/src/realm.rs` stands in for a server for the hero
 and its items only: it creates the hero (a human warrior) and every item it carries, answers the
 client's item and name queries from the zone file's `[[item]]` rows (exported from VMaNGOS'
 `item_template`), and applies what the stock bags and character window ask (wear, take off,
-swap, split, destroy) by the rules in hearthmoor/inventory.rs. So the bags, the paper doll and
+swap, split, destroy) by the rules in `hearthmoor-game/src/inventory.rs`. So the bags, the paper doll and
 the item tooltips are the stock WoW interface, and the body in the world and on the paper doll is
 dressed from what is worn, as the client dresses any player.
 
@@ -78,7 +80,7 @@ will not fit waits until there is room. What is worn counts in the fight: the ma
 average damage adds to each swing, and armor softens blows as 1.12 does,
 `armor / (armor + 400 + 85 x attacker level)`, on top of Defence's 1% per level (capped at 60%).
 
-hearthmoor/stockui.rs hides the parts of the stock interface that Hearthmoor's own panels replace
+`hearthmoor-game/src/stockui.rs` hides the parts of the stock interface that Hearthmoor's own panels replace
 (action bars, unit frames, minimap, chat) and clears the stock bindings on Tab, 1 and 2 for the
 session. A save from before items gets the starting kit and the items of the quests it had done.
 McBride and Llane stand indoors in the database. The content moves them outdoors
@@ -86,7 +88,7 @@ McBride and Llane stand indoors in the database. The content moves them outdoors
 
 ## Test switches
 
-`hearthmoor/devrun.rs` drives unattended runs:
+`hearthmoor-game/src/devrun.rs` drives unattended runs:
 
 - `HEARTHMOOR_AUTOQUEST=1` plays the whole chain: it talks, accepts, fights what each objective
   asks, rests when hurt and hands quests in. It wears each reward, and pictures the bags and the

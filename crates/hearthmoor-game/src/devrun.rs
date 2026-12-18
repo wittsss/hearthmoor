@@ -485,7 +485,7 @@ fn describe(a: &Action) -> String {
 #[allow(clippy::too_many_arguments)]
 fn tour(
     real: Res<Time<Real>>,
-    loading: Res<crate::loading_screen::LoadingScreen>,
+    loading: Res<benilla_app::host::LoadingScreen>,
     world: WorldPoint,
     quests: Res<Quests>,
     mut shots: ResMut<Shots>,

@@ -133,9 +133,9 @@ pub(crate) struct Selection {
 /// reference makes one pick over all CGObjects and switches on type at the end (`0x480df0` →
 /// `0x7089c0`), and a corpse (`CGCorpse_C`) is not a unit, so it never answers as `target`.
 #[derive(Resource, Default, Clone, Copy)]
-pub(crate) struct Hovered {
+pub struct Hovered {
     /// The hovered unit or player, the selectable slot.
-    pub(crate) target: Option<Entity>,
+    pub target: Option<Entity>,
     pub(crate) guid: Option<u64>,
     /// Ray distance to the pick, refused or not; a plate hover is `0.0`, so UI wins any tie.
     pub(crate) distance: f32,

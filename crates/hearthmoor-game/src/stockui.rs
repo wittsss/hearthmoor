@@ -6,7 +6,7 @@
 
 use bevy::prelude::*;
 
-use crate::script_calls::HostedVm;
+use benilla_app::host::HostedVm;
 
 /// Lua to run on the stock UI, queued by Hearthmoor's buttons.
 #[derive(Resource, Default)]
@@ -45,7 +45,7 @@ for _, key in ipairs({ "TAB", "SHIFT-TAB", "CTRL-TAB", "1", "2", "SHIFT-1", "SHI
 end
 "#;
 
-/// Trims the stock UI once it is up (run under [`crate::ui_script::ingame_ui_up`]), then runs
+/// Trims the stock UI once it is up (run under [`benilla_app::host::ingame_ui_up`]), then runs
 /// what Hearthmoor's buttons queue.
 pub(super) fn trim(mut vm: HostedVm, mut calls: ResMut<StockCalls>, mut done: Local<bool>) {
     vm.run(|s| {

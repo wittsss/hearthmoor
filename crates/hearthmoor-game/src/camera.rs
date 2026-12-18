@@ -87,7 +87,7 @@ pub(super) fn place_camera(
     keys: Res<ButtonInput<KeyCode>>,
     motion: Res<AccumulatedMouseMotion>,
     over_ui: super::ui::OverUi,
-    player: Res<crate::player::Player>,
+    player: Res<benilla_app::host::Player>,
     world: WorldPoint,
     hero: Query<&Transform, (With<Hero>, Without<WorldCamera>)>,
     mut cams: Query<&mut Transform, With<WorldCamera>>,

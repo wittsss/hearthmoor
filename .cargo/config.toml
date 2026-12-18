@@ -3,3 +3,8 @@
 # `release`). Env vars still prefix it: `WOW_USER=<account> WOW_PASS=<password> cargo play`.
 [alias]
 play = "run --profile play -p benilla"
+
+# LLVM's linker, shipped with Rust, in place of MSVC's `link.exe`: a binary over the whole client
+# links in seconds rather than over a minute, so a one-file change to a crate on top rebuilds fast.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"

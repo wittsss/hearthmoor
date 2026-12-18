@@ -9,7 +9,7 @@ use super::creatures::Creature;
 use super::data::Zone;
 use super::npcs::{Npc, TalkOrder, TALK_RANGE};
 use super::units::{self, face, flat, wow_to_bevy};
-use crate::creature_anim::{move_flags, MovementState};
+use benilla_app::host::{move_flags, MovementState};
 
 #[derive(Component)]
 pub(super) struct Hero;
@@ -36,7 +36,7 @@ pub(super) fn hero_start(zone: &Zone) -> Vec3 {
 pub(super) fn adopt(
     mut commands: Commands,
     zone: Res<Zone>,
-    player: Query<Entity, (With<crate::net::SelfPlayer>, Without<Hero>)>,
+    player: Query<Entity, (With<benilla_app::host::SelfPlayer>, Without<Hero>)>,
     hero: Query<(), With<Hero>>,
 ) {
     if !hero.is_empty() {
@@ -62,7 +62,7 @@ enum Pick {
 /// The live creature or person the cursor is on: the engine's mesh pick when it has one of ours,
 /// else the nearest body to the cursor's ground point.
 fn under_cursor(
-    hovered: Option<&crate::target::Hovered>,
+    hovered: Option<&benilla_app::host::Hovered>,
     ground: Option<Vec3>,
     creatures: &Query<(Entity, &Transform, &Creature), Without<Hero>>,
     npcs: &Query<(Entity, &Transform), (With<Npc>, Without<Hero>)>,
@@ -106,7 +106,7 @@ pub(super) fn read_input(
     keys: Res<ButtonInput<KeyCode>>,
     over_ui: super::ui::OverUi,
     ground: Res<CursorGround>,
-    hovered: Option<Res<crate::target::Hovered>>,
+    hovered: Option<Res<benilla_app::host::Hovered>>,
     state: Res<HeroState>,
     hero: Query<&Transform, With<Hero>>,
     creatures: Query<(Entity, &Transform, &Creature), Without<Hero>>,
@@ -183,7 +183,7 @@ pub(super) fn drive_hero(
     target: Res<Target>,
     talk: Res<TalkOrder>,
     mut order: ResMut<MoveOrder>,
-    mut player: ResMut<crate::player::Player>,
+    mut player: ResMut<benilla_app::host::Player>,
     mut hero: Query<(&mut Transform, &mut MovementState), With<Hero>>,
     creatures: Query<(&Transform, &Creature), Without<Hero>>,
     npcs: Query<&Transform, (With<Npc>, Without<Hero>)>,

@@ -1,5 +1,5 @@
 //! Hearthmoor's stand-in for a server, for the hero and its items only: it speaks the decoded
-//! protocol over [`crate::net::OfflineLink`], so the client builds, dresses and shows them exactly
+//! protocol over [`benilla_app::host::OfflineLink`], so the client builds, dresses and shows them exactly
 //! as it does a live server's. The hero is created as our own player with its items, the item and
 //! name queries are answered from the zone file, and the stock bags' and character window's
 //! requests are applied by [`super::inventory`]'s rules and streamed back as values blocks, as
@@ -16,7 +16,7 @@ use super::inventory::{
 use super::quests::Quests;
 use super::skills::Skills;
 use super::ui::Chronicle;
-use crate::net::{ClientCommand, OfflineLink};
+use benilla_app::host::{ClientCommand, OfflineLink};
 
 /// Our player's guid: `HIGHGUID_PLAYER` and the first low guid.
 pub(super) const PLAYER_GUID: u64 = 1;
@@ -114,8 +114,8 @@ struct Grant {
 
 /// The roster row the UI's `"player"` is seated from before the descriptor streams in: what a
 /// server's character list would have said of the hero.
-pub(super) fn roster(name: &str) -> crate::glue_session::roster::Roster {
-    let mut r = crate::glue_session::roster::Roster::default();
+pub(super) fn roster(name: &str) -> benilla_app::host::Roster {
+    let mut r = benilla_app::host::Roster::default();
     r.chars = vec![benilla_protocol::Character {
         guid: PLAYER_GUID,
         name: name.to_string(),

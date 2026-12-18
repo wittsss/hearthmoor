@@ -12,7 +12,7 @@ use super::rng::Rng;
 use super::skills::{Skill, Skills};
 use super::ui::Chronicle;
 use super::units::{self, flat, Fx};
-use crate::net::ObjectStore;
+use benilla_app::host::ObjectStore;
 use bevy::ecs::system::SystemParam;
 
 /// Melee reach from the hero's centre to a body's edge, yards.

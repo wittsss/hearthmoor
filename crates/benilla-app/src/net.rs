@@ -201,17 +201,17 @@ fn population_pulse(index: Res<GuidIndex>, time: Res<Time>, mut last: Local<f32>
 
 /// The server guid of a streamed entity.
 #[derive(Component, Clone, Copy)]
-pub(crate) struct Guid(pub(crate) u64);
+pub struct Guid(pub u64);
 
 /// A streamed entity's kind and display id, from which [`crate::entities`] builds its visual.
 #[derive(Component)]
-pub(crate) struct NetEntity {
-    pub(crate) kind: EntityKind,
-    pub(crate) display_id: Option<u32>,
+pub struct NetEntity {
+    pub kind: EntityKind,
+    pub display_id: Option<u32>,
     /// `OBJECT_FIELD_SCALE_X`, the complete render scale: the server already folds in the DBC
     /// scale, so it is never multiplied by ours. A live change eases over 2 s with a cosine
     /// smoothstep (`0x614bbf`), through `entities::live_display`.
-    pub(crate) scale: f32,
+    pub scale: f32,
 }
 
 /// A unit's movement speeds (yd/s) from its `LIVING` movement block. The animation selector runs
@@ -250,7 +250,7 @@ pub(crate) fn current_speed(s: &MoveSpeeds, flags: u32) -> f32 {
 /// A streamed object's descriptor fields, seeded by the create block and merged with each
 /// `Values` delta. Speeds and pose are movement-block data, not here.
 #[derive(Component, Clone, Default)]
-pub(crate) struct ObjectStore(pub(crate) ObjectFields);
+pub struct ObjectStore(pub ObjectFields);
 
 impl ObjectStore {
     /// `UNIT_FIELD_BYTES_0`'s race and class bytes (`+0x78`, `+0x79`), 0 while unstreamed: what
@@ -422,7 +422,7 @@ pub(crate) fn apply_fields_for_test(world: &mut World, entity: Entity, delta: Ob
 /// It carries what its own `ShowHelm` and `ShowCloak` calls left on its model.
 #[derive(Component)]
 #[require(crate::entities::WornPins)]
-pub(crate) struct SelfPlayer;
+pub struct SelfPlayer;
 
 /// The body this client is attached to: the reference's camera anchor (`camera+0x88`), written
 /// only by the constructor and `SetTarget 0x50d0f0`, never by a control update. Normally our own
@@ -525,11 +525,11 @@ impl NetEvents {
 /// The IO thread's ends in a run without one ([`NetOffline`]): what a server-less game on top of
 /// the client (Hearthmoor) answers through, speaking the decoded protocol both ways.
 #[derive(Resource)]
-pub(crate) struct OfflineLink {
+pub struct OfflineLink {
     /// Into the drain, as the read thread's decoded packets come.
-    pub(crate) events: crossbeam_channel::Sender<SessionEvent>,
+    pub events: crossbeam_channel::Sender<SessionEvent>,
     /// What the client sent, as the write thread would take it.
-    pub(crate) commands: Receiver<ClientCommand>,
+    pub commands: Receiver<ClientCommand>,
 }
 
 /// The outbound command channel.
@@ -902,7 +902,7 @@ pub(crate) struct Proficiencies(pub(crate) std::collections::HashMap<u32, u32>);
 /// One self-movement event, each a `MSG_MOVE_*` opcode: the reference sends each axis transition,
 /// a jump, a standing facing change and a heartbeat while moving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MoveKind {
+pub enum MoveKind {
     StartForward,
     StartBackward,
     Stop,
@@ -975,7 +975,7 @@ pub(crate) fn addon_wire_chat_type(distribution: benilla_ui::script::AddonDistri
 /// The `ChatMsg` type of a chat-bar line: the full sendable set (vmangos
 /// `HandleChatMessageOpcode`). `Whisper` and `Channel` name their target in `target`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum ChatKind {
+pub enum ChatKind {
     /// `/say`; GM dot-commands go out this way, parsed after the language gate.
     Say,
     /// `/yell` (`CHAT_MSG_YELL`, `SharedDefines.h:1199`).
@@ -1039,7 +1039,7 @@ pub(crate) static CAST_TRACE: std::sync::LazyLock<bool> =
 
 /// A message to the server through the write thread, carrying any pose it needs.
 #[derive(Debug, Clone)]
-pub(crate) enum ClientCommand {
+pub enum ClientCommand {
     /// A self-movement packet. Each tail is written iff its flag is set (`JUMPING`, `SWIMMING`,
     /// `ON_TRANSPORT`): a flag without its tail desyncs the server's parse.
     Move {

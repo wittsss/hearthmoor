@@ -3785,6 +3785,20 @@ version = "0.3.1"
 dependencies = [
  "benilla-app",
  "benilla-buildstamp",
+ "hearthmoor-game",
+]
+
+[[package]]
+name = "hearthmoor-game"
+version = "0.3.1"
+dependencies = [
+ "benilla-app",
+ "benilla-formats",
+ "benilla-protocol",
+ "benilla-world",
+ "bevy",
+ "serde",
+ "toml",
 ]
 
 [[package]]

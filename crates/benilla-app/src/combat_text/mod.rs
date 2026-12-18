@@ -66,18 +66,18 @@ use benilla_world::view::WorldCamera;
 /// Spawn one floating text over `anchor`. The producer applies Gate A, so a spawn here shows
 /// unless the cap drops it or its word has no string.
 #[derive(Message)]
-pub(crate) struct CombatTextSpawn {
-    pub(crate) anchor: Entity,
-    pub(crate) text: TextBody,
+pub struct CombatTextSpawn {
+    pub anchor: Entity,
+    pub text: TextBody,
     /// Config category 0-5 ([`CATEGORIES`]).
-    pub(crate) category: u8,
+    pub category: u8,
     /// The emitter override ([`damage_color`]); `None` is the row's default.
-    pub(crate) color: Option<u32>,
+    pub color: Option<u32>,
 }
 
 /// What a floating text shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum TextBody {
+pub enum TextBody {
     /// The text itself: a `"%d"` number, the XP line.
     Literal(String),
     /// An outcome word's `GlobalStrings.lua` key, which `0x607140` reads through

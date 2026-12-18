@@ -54,7 +54,7 @@ pub(super) struct QuestSave {
 }
 
 fn save_path() -> Option<std::path::PathBuf> {
-    crate::local_state::home().map(|h| h.join("hearthmoor").join("save.toml"))
+    benilla_app::config_dir().map(|h| h.join("hearthmoor").join("save.toml"))
 }
 
 /// The save on disk, or a fresh game.

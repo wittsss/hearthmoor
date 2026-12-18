@@ -6,9 +6,9 @@ use benilla_protocol::ObjectFields;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
-use crate::combat_text::{CombatTextSpawn, TextBody};
-use crate::creature_anim::{CastEvent, CastEventKind, PlaySeq, SpellGoTargets, SwingMessage};
-use crate::net::{Guid, NetEntity, ObjectStore};
+use benilla_app::host::{CastEvent, CastEventKind, PlaySeq, SpellGoTargets, SwingMessage};
+use benilla_app::host::{CombatTextSpawn, TextBody};
+use benilla_app::host::{Guid, NetEntity, ObjectStore};
 
 /// 1.12.1 `UNIT_FIELD_*` indices this module writes.
 const FIELD_HEALTH: u16 = 22;
@@ -110,7 +110,7 @@ pub(super) fn spawn_unit(commands: &mut Commands, spec: &UnitSpec, pos: Vec3, ya
                 scale: spec.scale,
             },
             ObjectStore(ObjectFields::from_pairs(&pairs)),
-            crate::creature_anim::MovementState::default(),
+            benilla_app::host::MovementState::default(),
             Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(yaw)),
             Visibility::default(),
             HmEntity,

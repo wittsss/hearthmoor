@@ -55,7 +55,7 @@ pub(crate) use greeting::NpcGreetingRequest;
 /// Named by the schedule tests' class table (`game_plugins::schedule_tests::Classes`).
 #[cfg(test)]
 pub(crate) use kit::SoundKits;
-pub(crate) use message::MessageSounds;
+pub use message::MessageSounds;
 pub(crate) use mixer::Mixer;
 pub(crate) use movie::{MovieAudioReports, MovieAudioRequest};
 #[cfg(test)]

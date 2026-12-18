@@ -9,8 +9,8 @@ use super::data::Zone;
 use super::hero::{Hero, RUN_SPEED};
 use super::rng::Rng;
 use super::units::{self, face, flat, wow_to_bevy, UnitSpec};
-use crate::creature_anim::{move_flags, MovementState};
-use crate::net::ObjectStore;
+use benilla_app::host::ObjectStore;
+use benilla_app::host::{move_flags, MovementState};
 
 /// How near the hero walks before a creature of its own level notices it, yards. As in 1.12 the
 /// radius shrinks a yard per level the hero has over the creature (grows per level under), within

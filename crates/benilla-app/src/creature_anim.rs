@@ -703,10 +703,12 @@ pub(crate) struct Casting {
 /// animation-bearing message carries a stamp (the wire in packet order, scene-time emitters when
 /// they fire), and the driver resolves a same-frame collision by the highest.
 #[derive(Resource, Default)]
-pub(crate) struct PlaySeq(u64);
+pub struct PlaySeq(u64);
 
 impl PlaySeq {
-    pub(crate) fn next(&mut self) -> u64 {
+    // A stamp counter, not an iterator: it never ends.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> u64 {
         self.0 += 1;
         self.0
     }
@@ -714,20 +716,20 @@ impl PlaySeq {
 
 /// A cast lifecycle edge on a streamed unit, off the wire.
 #[derive(Message, Clone, Copy)]
-pub(crate) struct CastEvent {
-    pub(crate) entity: Entity,
-    pub(crate) spell_id: u32,
-    pub(crate) kind: CastEventKind,
+pub struct CastEvent {
+    pub entity: Entity,
+    pub spell_id: u32,
+    pub kind: CastEventKind,
     /// `PlaySeq` stamp, carried to the kit's `EmoteAnim`.
-    pub(crate) seq: u64,
+    pub seq: u64,
     /// The cast packet's place among what the packets queue ([`crate::lanes::stamp`]); `None` for
     /// an edge the frame raised (a missile's arrival, a probe line), after every packet.
-    pub(crate) at: Option<crate::lanes::Stamp>,
+    pub at: Option<crate::lanes::Stamp>,
 }
 
 /// Which cast edge fired.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum CastEventKind {
+pub enum CastEventKind {
     /// `SMSG_SPELL_START`: the precast kit persists from here.
     Start,
     /// `SMSG_SPELL_GO`: reaps the precast, plays the cast kit.
@@ -797,23 +799,23 @@ pub(crate) const HAND_GRIP_WEIGHT: f32 = 8.0;
 /// off-hand, `0x10000` suppresses the animation, `0x20` is an absorb (`0x6243e0`); the net bridge
 /// rewrites a full block's `victim_state` first.
 #[derive(Message, Clone, Copy)]
-pub(crate) struct SwingMessage {
-    pub(crate) attacker: Entity,
+pub struct SwingMessage {
+    pub attacker: Entity,
     /// The swing's target, when streamed.
-    pub(crate) victim: Option<Entity>,
-    pub(crate) hit_info: u32,
+    pub victim: Option<Entity>,
+    pub hit_info: u32,
     /// vmangos `VictimState`: 1 hit, 2 dodge, 3 parry, 4 interrupt, 5 block, 6 evade, 7 immune,
     /// 8 deflect.
-    pub(crate) victim_state: u32,
-    pub(crate) damage: u32,
+    pub victim_state: u32,
+    pub damage: u32,
     /// The first sub-damage block's school (`rec+0x18`, read at `0x625cb1`), 0 physical.
-    pub(crate) school: u32,
+    pub school: u32,
     /// `0x625e40`'s display verdict: it gates the floating number and the victim's `UNIT_COMBAT`
     /// (`0x62440d`, returning past both at `0x624414`); animation, flinch, blood, sounds and
     /// timers run regardless.
-    pub(crate) displayed: bool,
+    pub displayed: bool,
     /// `PlaySeq` stamp, in packet order.
-    pub(crate) seq: u64,
+    pub seq: u64,
 }
 
 /// A one-shot anim emote over the gait; its clip's WeaponFlags (`0x10`) stow a drawn weapon, and
@@ -885,29 +887,29 @@ pub(crate) struct WoundAnim {
 /// One `SMSG_SPELL_GO`'s target lists: impacts inline for `Spell.dbc` Speed 0, else missiles (the
 /// reference's `0x6e8bf0` and `0x6e8a50`).
 #[derive(Message, Clone)]
-pub(crate) struct SpellGoTargets {
+pub struct SpellGoTargets {
     /// The caster unit, `None` for a caster that is no unit we hold.
-    pub(crate) caster: Option<Entity>,
-    pub(crate) spell_id: u32,
+    pub caster: Option<Entity>,
+    pub spell_id: u32,
     /// Units the spell landed on; each gets the impact hand-off.
-    pub(crate) hits: Vec<Entity>,
+    pub hits: Vec<Entity>,
     /// Missed units with `SpellMissInfo` and the byte a reflect (11) carries after it
     /// (`0x6e8279`), the outcome its turned-back flight takes at the caster (`0x61e17b`).
-    pub(crate) misses: Vec<(Entity, u8, u8)>,
+    pub misses: Vec<(Entity, u8, u8)>,
     /// The GO's SOURCE_LOCATION point (mask 0x20), in bevy coords.
-    pub(crate) source: Option<Vec3>,
+    pub source: Option<Vec3>,
     /// A dest-targeted cast's ground point (mask 0x40), in bevy coords.
-    pub(crate) dest: Option<Vec3>,
+    pub dest: Option<Vec3>,
     /// The GO target block's mask (`0x7e4ed0`), which the missile launcher gates on.
-    pub(crate) target_mask: u16,
+    pub target_mask: u16,
     /// The GO's ammo block (`castFlags & 0x20`): the ammo's `ItemDisplayInfo` id, the missile model
     /// when the visual chain has none (`0x479f40`).
-    pub(crate) ammo_display_id: Option<u32>,
+    pub ammo_display_id: Option<u32>,
     /// `PlaySeq` stamp, the GO's `CastEvent`'s.
-    pub(crate) seq: u64,
+    pub seq: u64,
     /// The GO packet's place, its `CastEvent`'s, which its impact kits carry; `None` for a GO the
     /// frame raised, after every packet.
-    pub(crate) at: Option<crate::lanes::Stamp>,
+    pub at: Option<crate::lanes::Stamp>,
 }
 
 /// The sheath policy: requests, ceremony overlays, the `AnimationData.dbc` table.

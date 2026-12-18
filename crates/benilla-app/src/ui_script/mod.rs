@@ -60,7 +60,7 @@ pub(crate) use reference_ui::{boot_client_locale, client_locale, client_region};
 /// Whether the pointer is over any UI (the egui dev overlay or a player-UI frame), combined by
 /// [`arbitrate_pointer_over_ui`]; gameplay reads it, so it is not the dev plugin's.
 #[derive(Resource, Default)]
-pub(crate) struct PointerOverUi(pub(crate) bool);
+pub struct PointerOverUi(pub bool);
 
 /// A synthetic pointer owns the mouse this frame (the drag probe's gesture), so
 /// [`input::feed_ui_input`] skips its mouse half and never feeds the real cursor.
@@ -699,7 +699,7 @@ fn arbitrate_pointer_over_ui(
 }
 
 /// The session lifecycle: the VM's birth, identity, death and reload.
-mod lifecycle;
+pub(crate) mod lifecycle;
 pub(crate) use lifecycle::{
     ingame_ui_up, ingame_ui_up_in, run_pending_reload, setup_script, strings_vm, AddOnIdentity,
     PendingEntryUiLoad, ReloadUiPending, SessionEnd,
