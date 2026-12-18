@@ -597,7 +597,7 @@ pub(super) fn hero_vitals(
             state.calm_t = REGEN_DELAY;
             tf.translation = hero_start(&zone);
             chronicle.say("You rise again at the abbey.", 0xA8C8F0);
-            units::set_health(&mut store, state.hp, state.max_hp);
+            units::signal_revive(link.as_deref(), guid.0, &mut store, state.hp, state.max_hp);
         }
     } else if state.hp <= 0.0 {
         state.hp = 0.0;

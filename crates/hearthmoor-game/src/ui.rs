@@ -456,7 +456,7 @@ pub(super) fn refresh_bar(
         n.width = Val::Percent(share * 100.0);
     }
     for mut t in &mut hp_text {
-        t.0 = if state.dead() {
+        let now = if state.dead() {
             "Dead".into()
         } else {
             format!(
@@ -465,6 +465,7 @@ pub(super) fn refresh_bar(
                 state.max_hp as u32
             )
         };
+        set_text(&mut t, now);
     }
     for (mut border, b) in &mut buttons {
         let a = &state.abilities[b.0];
@@ -489,23 +490,31 @@ pub(super) fn refresh_bar(
     }
     for (mut t, s) in &mut cd_texts {
         let a = &state.abilities[s.0];
-        if a.unlocked && a.left > 0.0 {
-            t.0 = if a.left < 2.0 {
-                format!("{:.1}", a.left)
-            } else {
-                format!("{}", a.left.ceil() as u32)
-            };
+        let now = if !(a.unlocked && a.left > 0.0) {
+            String::new()
+        } else if a.left < 2.0 {
+            format!("{:.1}", a.left)
         } else {
-            t.0.clear();
-        }
+            format!("{}", a.left.ceil() as u32)
+        };
+        set_text(&mut t, now);
     }
     for (mut t, s) in &mut levels {
         let a = &state.abilities[s.0];
-        t.0 = if a.unlocked {
+        let now = if a.unlocked {
             format!("Lv {}", skills.level(a.skill))
         } else {
             "Not yet learned".into()
         };
+        set_text(&mut t, now);
+    }
+}
+
+/// Writes `now` into `t` only when it differs, so an unchanged label is not flagged `Changed`
+/// and re-shaped every frame.
+fn set_text(t: &mut Mut<Text>, now: String) {
+    if t.0 != now {
+        t.0 = now;
     }
 }
 

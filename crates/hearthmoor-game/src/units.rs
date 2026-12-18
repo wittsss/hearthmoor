@@ -167,6 +167,32 @@ pub(super) fn signal_death(
     set_health(store, 0.0, max);
 }
 
+/// Brings a dead unit back. Over [`OfflineLink`] it sends `ObjectValues` with the new health so
+/// `benilla-app` sees the `old == 0 -> new > 0` edge and runs its revive arm (`PLAYER_ALIVE`, the
+/// item unlock), the mirror of [`signal_death`]; without a link it writes health directly.
+pub(super) fn signal_revive(
+    link: Option<&OfflineLink>,
+    guid: u64,
+    store: &mut ObjectStore,
+    hp: f32,
+    max: f32,
+) {
+    if let Some(link) = link {
+        if store.0.unit_health().unwrap_or(0) == 0 {
+            let _ = link.events.send(SessionEvent::ObjectValues {
+                guid,
+                fields: ObjectFields::from_pairs(&[
+                    (FIELD_HEALTH, hp.ceil().max(1.0) as u32),
+                    (FIELD_MAX_HEALTH, max.max(1.0) as u32),
+                ]),
+            });
+            let _ = link.events.send(SessionEvent::ObjectUpdateEnd);
+            return;
+        }
+    }
+    set_health(store, hp, max);
+}
+
 /// The messages that make a local swing or cast look like a server's.
 #[derive(SystemParam)]
 pub(super) struct Fx<'w> {
@@ -245,7 +271,7 @@ impl Fx<'_> {
             victim: Some(victim),
             hit_info,
             victim_state: 1,
-            damage: damage.max(0.0) as u32,
+            damage: damage.max(0.0).round() as u32,
             school: 0,
             displayed: false,
             seq,
