@@ -1,25 +1,120 @@
-//! Switches for a run nobody plays, to check the game from its log and a picture:
+//! Switches for a run nobody plays, to check the game from its log and its pictures:
 //!
-//! - `HEARTHMOOR_AUTOFIGHT=1` presses Tab whenever the hero stands idle, so the run fights.
-//! - `HEARTHMOOR_SHOT=<png>` writes one frame at `HEARTHMOOR_SHOT_AT` seconds (default 30) and
-//!   exits two seconds later.
+//! - `HEARTHMOOR_AUTOFIGHT=1` engages the nearest creature whenever the hero stands idle.
+//! - `HEARTHMOOR_AUTOQUEST=1` plays the quests: talks, accepts, fights what each objective asks,
+//!   rests when hurt, hands in. `HEARTHMOOR_EXIT_WHEN_DONE=1` quits once every quest is done.
+//! - `HEARTHMOOR_TOUR=1` stands the hero beside each quest person in turn, logs whether they stand
+//!   indoors, and takes a picture of each, then quits.
+//! - `HEARTHMOOR_SPEED=<x>` runs game time `x` times as fast.
+//! - `HEARTHMOOR_SHOTS=<dir>` writes pictures there: the first offer, the first hand-in, every
+//!   `HEARTHMOOR_SHOT_EVERY` seconds (default 90) and the end.
+//! - `HEARTHMOOR_SHOT=<png>` writes one picture at `HEARTHMOOR_SHOT_AT` seconds (default 30) and
+//!   quits two seconds later.
+//! - `HEARTHMOOR_MAX_S=<s>` quits after that many real seconds.
 
+use benilla_world::world_point::WorldPoint;
 use bevy::prelude::*;
+use bevy::render::view::screenshot::{save_to_disk, Screenshot};
 
 use super::combat::{HeroState, Target};
-use super::creatures::Creature;
+use super::creatures::{Creature, Mode};
+use super::data::Zone;
+use super::dialog::{self, Action, Dialog, Page};
 use super::hero::{Hero, MoveOrder};
-use super::units::flat;
+use super::npcs::{Npc, TalkOrder};
+use super::quests::{Objective, Quests};
+use super::skills::{Skill, Skills};
+use super::ui::Chronicle;
+use super::units::{flat, Fx};
+
+fn env_on(key: &str) -> bool {
+    std::env::var(key).as_deref() == Ok("1")
+}
+
+fn env_f32(key: &str) -> Option<f32> {
+    std::env::var(key).ok().and_then(|v| v.parse().ok())
+}
 
 pub(super) fn plugin(app: &mut App) {
-    if std::env::var("HEARTHMOOR_AUTOFIGHT").as_deref() == Ok("1") {
-        app.add_systems(
-            Update,
-            autofight.after(benilla_world::schedule::WorldStage::Input),
-        );
+    let after_input = benilla_world::schedule::WorldStage::Input;
+    if env_on("HEARTHMOOR_AUTOFIGHT") {
+        app.add_systems(Update, autofight.after(after_input));
     }
+    if env_on("HEARTHMOOR_AUTOQUEST") {
+        app.init_resource::<Bot>()
+            .add_systems(Update, autoquest.after(after_input));
+    }
+    if env_on("HEARTHMOOR_TOUR") {
+        app.add_systems(Update, tour.after(after_input));
+    }
+    if let Some(speed) = env_f32("HEARTHMOOR_SPEED") {
+        app.add_systems(Startup, move |mut t: ResMut<Time<Virtual>>| {
+            t.set_relative_speed(speed.clamp(0.1, 8.0));
+        });
+    }
+    app.init_resource::<Shots>()
+        .add_systems(PostUpdate, (take_shots, deadline));
     if std::env::var("HEARTHMOOR_SHOT").is_ok() {
         app.add_systems(Update, shoot_and_exit);
+    }
+}
+
+/// Pictures asked for, by name, and when to quit.
+#[derive(Resource, Default)]
+pub(super) struct Shots {
+    queue: Vec<(f32, String)>,
+    taken: std::collections::HashSet<String>,
+    exit_at: Option<f32>,
+}
+
+impl Shots {
+    /// One picture called `name` (once per name), `delay` seconds from `now`.
+    fn ask(&mut self, now: f32, delay: f32, name: &str) {
+        if self.taken.insert(name.to_string()) {
+            self.queue.push((now + delay, name.to_string()));
+        }
+    }
+}
+
+fn take_shots(
+    time: Res<Time<Real>>,
+    mut shots: ResMut<Shots>,
+    mut commands: Commands,
+    mut exit: MessageWriter<AppExit>,
+    mut last_periodic: Local<f32>,
+) {
+    let now = time.elapsed_secs();
+    if let Ok(dir) = std::env::var("HEARTHMOOR_SHOTS") {
+        let every = env_f32("HEARTHMOOR_SHOT_EVERY").unwrap_or(90.0);
+        if now - *last_periodic >= every {
+            *last_periodic = now;
+            let name = format!("t{:04}", now as u32);
+            shots.ask(now, 0.0, &name);
+        }
+        let due: Vec<String> = shots
+            .queue
+            .iter()
+            .filter(|(t, _)| now >= *t)
+            .map(|(_, n)| n.clone())
+            .collect();
+        shots.queue.retain(|(t, _)| now < *t);
+        for name in due {
+            let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+            info!("hearthmoor: picture {}", path.display());
+            commands
+                .spawn(Screenshot::primary_window())
+                .observe(save_to_disk(path));
+        }
+    }
+    if shots.exit_at.is_some_and(|t| now >= t) {
+        exit.write(AppExit::Success);
+    }
+}
+
+fn deadline(time: Res<Time<Real>>, mut exit: MessageWriter<AppExit>) {
+    if env_f32("HEARTHMOOR_MAX_S").is_some_and(|m| time.elapsed_secs() >= m) {
+        info!("hearthmoor: time limit reached");
+        exit.write(AppExit::Success);
     }
 }
 
@@ -46,23 +141,338 @@ fn autofight(
     }
 }
 
+#[derive(Resource, Default)]
+pub(super) struct Bot {
+    /// Seconds the open window has been read for; the bot "reads" before it clicks.
+    reading: f32,
+    resting: bool,
+    was_dead: bool,
+    done_at: Option<f32>,
+    /// A log line once per decision, not per frame.
+    said: String,
+}
+
+impl Bot {
+    fn say(&mut self, what: String) {
+        if self.said != what {
+            info!("bot: {what}");
+            self.said = what;
+        }
+    }
+}
+
+/// The open crowd objective's foe count, if the hero is working on one.
+fn crowd_goal(quests: &Quests, skills: &Skills) -> Option<u32> {
+    quests.active().find_map(|q| {
+        q.objective.iter().enumerate().find_map(|(i, o)| match o {
+            Objective::Use {
+                skill, min_targets, ..
+            } if Skill::from_key(skill) == Some(Skill::ThunderClap)
+                && *min_targets > 1
+                && quests.have(q, i, skills) < o.need() =>
+            {
+                Some(*min_targets)
+            }
+            _ => None,
+        })
+    })
+}
+
+/// Plays the quest chain.
+#[allow(clippy::too_many_arguments)]
+fn autoquest(
+    real: Res<Time<Real>>,
+    zone: Res<Zone>,
+    mut bot: ResMut<Bot>,
+    mut shots: ResMut<Shots>,
+    mut dialog: ResMut<Dialog>,
+    mut quests: ResMut<Quests>,
+    mut skills: ResMut<Skills>,
+    mut fx: Fx,
+    mut chronicle: ResMut<Chronicle>,
+    mut state: ResMut<HeroState>,
+    mut target: ResMut<Target>,
+    mut talk: ResMut<TalkOrder>,
+    mut order: ResMut<MoveOrder>,
+    hero: Query<(Entity, &Transform), With<Hero>>,
+    npcs: Query<(Entity, &Npc), Without<Hero>>,
+    creatures: Query<(Entity, &Transform, &Creature), Without<Hero>>,
+) {
+    let now = real.elapsed_secs();
+    if quests.all_done() {
+        if bot.done_at.is_none() {
+            bot.done_at = Some(now);
+            info!("bot: every quest is done");
+            shots.ask(now, 1.5, "done");
+            if env_on("HEARTHMOOR_EXIT_WHEN_DONE") {
+                shots.exit_at = Some(now + 4.0);
+            }
+        }
+        if dialog.open.is_some() {
+            dialog.close();
+        }
+        return;
+    }
+    let Ok((hero_e, me)) = hero.single() else {
+        return;
+    };
+    if state.dead() {
+        if !bot.was_dead {
+            bot.was_dead = true;
+            let on: Vec<String> = creatures
+                .iter()
+                .filter(|(_, _, c)| c.mode == Mode::Chase)
+                .map(|(_, _, c)| format!("{} {}", c.name, c.level))
+                .collect();
+            info!("bot: slain with {} on it: {}", on.len(), on.join(", "));
+        }
+        bot.resting = false;
+        return;
+    }
+    bot.was_dead = false;
+
+    // A window open: read it, then press what a player would.
+    if let Some(open) = &dialog.open {
+        bot.reading += real.delta_secs();
+        if bot.reading < 1.2 {
+            return;
+        }
+        bot.reading = 0.0;
+        let action = match &open.page {
+            Page::Menu => dialog::options(&quests, &skills, open.entry)
+                .into_iter()
+                .find(|p| !matches!(p, Page::Progress(_)))
+                .map_or(Action::Close, Action::Show),
+            Page::Offer(id) => {
+                shots.ask(now, 0.0, "offer");
+                Action::Accept(id.clone())
+            }
+            Page::Complete(id) => {
+                shots.ask(now, 0.0, "complete");
+                Action::Complete(id.clone())
+            }
+            Page::Progress(_) => Action::Close,
+        };
+        bot.say(format!("presses {}", describe(&action)));
+        dialog::run(
+            action,
+            &zone,
+            &mut dialog,
+            &mut quests,
+            &mut skills,
+            &mut fx,
+            &mut chronicle,
+            Some(hero_e),
+        );
+        return;
+    }
+    bot.reading = 0.0;
+
+    // Abilities: everything learned fires on its own, except a crowd clap, which waits for the
+    // crowd.
+    let crowd = crowd_goal(&quests, &skills);
+    let near = creatures
+        .iter()
+        .filter(|(_, tf, c)| c.alive() && flat(tf.translation - me.translation).length() < 7.5)
+        .count() as u32;
+    for a in &mut state.abilities {
+        if !a.unlocked {
+            continue;
+        }
+        match (a.skill, crowd) {
+            (Skill::ThunderClap, Some(n)) => {
+                a.autocast = false;
+                if near >= n && a.left <= 0.0 {
+                    a.pressed = true;
+                }
+            }
+            _ => a.autocast = true,
+        }
+    }
+
+    // Rest when hurt and nothing is on the hero.
+    let hunted = creatures.iter().any(|(_, _, c)| c.mode == Mode::Chase);
+    if !hunted && state.hp < state.max_hp * 0.5 {
+        bot.resting = true;
+    }
+    if bot.resting {
+        if hunted || state.hp >= state.max_hp * 0.95 {
+            bot.resting = false;
+        } else {
+            bot.say("rests".into());
+            target.attacking = false;
+            order.0 = None;
+            return;
+        }
+    }
+
+    // Busy: walking to someone, or in a fight.
+    if talk.0.is_some() {
+        return;
+    }
+    let fighting = target
+        .entity
+        .filter(|_| target.attacking)
+        .and_then(|e| creatures.get(e).ok())
+        .is_some_and(|(_, _, c)| c.alive());
+    if fighting {
+        return;
+    }
+
+    let person = |entry: u32| npcs.iter().find(|(_, n)| n.entry == entry).map(|(e, _)| e);
+    // Hand in what is ready.
+    let ready = quests
+        .active()
+        .find(|q| quests.ready(q, &skills))
+        .map(|q| (q.ender, q.title.clone()));
+    if let Some((ender, title)) = ready {
+        if let Some(e) = person(ender) {
+            bot.say(format!("hands in {title}"));
+            talk.0 = Some(e);
+            return;
+        }
+    }
+    // Take what is offered.
+    let offer = quests
+        .book
+        .quest
+        .iter()
+        .find(|q| quests.available(q) && person(q.giver).is_some())
+        .map(|q| (q.giver, q.title.clone()));
+    if let Some((giver, title)) = offer {
+        if let Some(e) = person(giver) {
+            bot.say(format!("goes to take {title}"));
+            talk.0 = Some(e);
+            return;
+        }
+    }
+    // Work on the first objective still open.
+    let mut want: Option<Vec<u32>> = None;
+    let mut doing = String::new();
+    'quests: for q in quests.active() {
+        for (i, o) in q.objective.iter().enumerate() {
+            let have = quests.have(q, i, &skills);
+            if have >= o.need() {
+                continue;
+            }
+            want = Some(o.foes().to_vec());
+            doing = format!("works on {}: {}", q.title, o.describe(have));
+            break 'quests;
+        }
+    }
+    let Some(foes) = want else { return };
+    bot.say(doing);
+    // The nearest fitting foe; for a crowd, one standing among others.
+    let pick = creatures
+        .iter()
+        .filter(|(_, _, c)| c.alive() && (foes.is_empty() || foes.contains(&c.entry)))
+        .map(|(e, tf, _)| {
+            let d = flat(tf.translation - me.translation).length();
+            let company = if crowd.is_some() {
+                creatures
+                    .iter()
+                    .filter(|(_, o, c)| {
+                        c.alive() && flat(o.translation - tf.translation).length() < 9.0
+                    })
+                    .count() as f32
+            } else {
+                0.0
+            };
+            (e, d - company * 25.0)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((e, _)) = pick {
+        target.engage(e);
+        order.0 = None;
+    }
+}
+
+fn describe(a: &Action) -> String {
+    match a {
+        Action::Show(p) => format!("{p:?}"),
+        Action::Accept(id) => format!("Accept {id}"),
+        Action::Complete(id) => format!("Complete {id}"),
+        Action::Close => "Goodbye".into(),
+    }
+}
+
+/// Stands the hero beside each quest person in turn and takes a picture.
+#[allow(clippy::too_many_arguments)]
+fn tour(
+    real: Res<Time<Real>>,
+    loading: Res<crate::loading_screen::LoadingScreen>,
+    world: WorldPoint,
+    quests: Res<Quests>,
+    mut shots: ResMut<Shots>,
+    mut step: Local<Option<(usize, f32)>>,
+    mut hero: Query<&mut Transform, With<Hero>>,
+    npcs: Query<(&Transform, &Npc), Without<Hero>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if loading.covering() {
+        return;
+    }
+    let now = real.elapsed_secs();
+    let mut people: Vec<u32> = quests.book.quest_npcs().collect();
+    people.sort_unstable();
+    people.dedup();
+    let (i, since) = step.get_or_insert((0, now + 4.0));
+    if now < *since {
+        return;
+    }
+    let Some(&entry) = people.get(*i) else {
+        exit.write(AppExit::Success);
+        return;
+    };
+    let Some((tf, npc)) = npcs.iter().find(|(_, n)| n.entry == entry) else {
+        if now > *since + 8.0 {
+            warn!("tour: {entry} not spawned");
+            *i += 1;
+            *since = now;
+        }
+        return;
+    };
+    let Ok(mut me) = hero.single_mut() else {
+        return;
+    };
+    let spot = tf.translation + Vec3::new(3.0, 0.0, 3.0);
+    if flat(me.translation - spot).length() > 0.5 {
+        me.translation = spot;
+        *since = now;
+        return;
+    }
+    if now - *since < 4.0 {
+        return;
+    }
+    let feet = tf.translation;
+    info!(
+        "tour: {} ({entry}) at wow [{:.1}, {:.1}, {:.2}]: indoors={} terrain={:?}",
+        npc.name,
+        -feet.z,
+        -feet.x,
+        feet.y,
+        world.indoors_at(feet),
+        world.terrain_height_under(feet),
+    );
+    shots.ask(now, 0.0, &format!("tour-{entry}"));
+    *i += 1;
+    *since = now + 1.0;
+}
+
 fn shoot_and_exit(
     time: Res<Time<Real>>,
     mut commands: Commands,
     mut fired_at: Local<Option<f32>>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let at = std::env::var("HEARTHMOOR_SHOT_AT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30.0);
+    let at = env_f32("HEARTHMOOR_SHOT_AT").unwrap_or(30.0);
     match *fired_at {
         None if time.elapsed_secs() >= at => {
             let path = std::env::var("HEARTHMOOR_SHOT").unwrap_or_default();
             info!("hearthmoor: writing {path}");
             commands
-                .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
-                .observe(bevy::render::view::screenshot::save_to_disk(path));
+                .spawn(Screenshot::primary_window())
+                .observe(save_to_disk(path));
             *fired_at = Some(time.elapsed_secs());
         }
         Some(t) if time.elapsed_secs() >= t + 2.0 => {

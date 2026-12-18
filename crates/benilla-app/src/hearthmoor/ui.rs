@@ -12,16 +12,16 @@ use super::skills::{Skill, Skills};
 const PANEL: u32 = 0x18110B;
 const PANEL_ALPHA: f32 = 0.86;
 const EDGE: u32 = 0x8A6A3A;
-const GOLD: u32 = 0xF2CF6B;
-const TEXT: u32 = 0xE8DFCF;
-const DIM: u32 = 0x9A8F80;
+pub(super) const GOLD: u32 = 0xF2CF6B;
+pub(super) const TEXT: u32 = 0xE8DFCF;
+pub(super) const DIM: u32 = 0x9A8F80;
 const BAR_BG: u32 = 0x0B0806;
 const HEALTH: u32 = 0x3FB04A;
 const ENEMY_HEALTH: u32 = 0xC8382E;
 /// Lines the chronicle keeps on screen.
-const CHRONICLE_LINES: usize = 9;
+const CHRONICLE_LINES: usize = 10;
 
-fn rgb(hex: u32) -> Color {
+pub(super) fn rgb(hex: u32) -> Color {
     Color::srgb_u8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
@@ -95,7 +95,12 @@ pub(super) struct TargetHp;
 #[derive(Component)]
 pub(super) struct ChronicleLine(usize);
 
-fn text(font: &Handle<Font>, s: impl Into<String>, size: f32, color: u32) -> impl Bundle {
+pub(super) fn text(
+    font: &Handle<Font>,
+    s: impl Into<String>,
+    size: f32,
+    color: u32,
+) -> impl Bundle {
     (
         Text::new(s),
         TextFont {
@@ -111,7 +116,7 @@ fn text(font: &Handle<Font>, s: impl Into<String>, size: f32, color: u32) -> imp
     )
 }
 
-fn panel(node: Node) -> impl Bundle {
+pub(super) fn panel(node: Node) -> impl Bundle {
     (
         Node {
             border: UiRect::all(Val::Px(1.0)),
@@ -209,7 +214,7 @@ pub(super) fn setup(
         }
         p.spawn(text(
             f,
-            "Click: walk / fight   Tab: next foe\n1, 2: abilities   Shift+1/2: auto-cast\nWheel: zoom   Q/E or middle-drag: turn",
+            "Click: walk / fight / talk   Tab: next foe\n1, 2: abilities   Shift+1/2: auto-cast\nWheel: zoom   Q/E or middle-drag: turn",
             11.0,
             DIM,
         ));
@@ -349,7 +354,7 @@ pub(super) fn action_clicks(
         match interaction {
             Interaction::Pressed if mouse.just_pressed(MouseButton::Left) => a.pressed = true,
             Interaction::Hovered | Interaction::Pressed
-                if mouse.just_pressed(MouseButton::Right) =>
+                if mouse.just_pressed(MouseButton::Right) && a.unlocked =>
             {
                 a.autocast = !a.autocast;
             }
@@ -442,11 +447,21 @@ pub(super) fn refresh_bar(
     }
     for (mut n, s) in &mut sweeps {
         let a = &state.abilities[s.0];
-        n.height = Val::Percent((a.left / a.cooldown).clamp(0.0, 1.0) * 100.0);
+        // A locked slot stays shaded over.
+        let share = if a.unlocked {
+            (a.left / a.cooldown).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        n.height = Val::Percent(share * 100.0);
     }
     for (mut t, s) in &mut levels {
-        let skill = state.abilities[s.0].skill;
-        t.0 = format!("Lv {}", skills.level(skill));
+        let a = &state.abilities[s.0];
+        t.0 = if a.unlocked {
+            format!("Lv {}", skills.level(a.skill))
+        } else {
+            "Not yet learned".into()
+        };
     }
     for (mut t, s) in &mut autos {
         t.0 = if state.abilities[s.0].autocast {

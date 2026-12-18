@@ -5,7 +5,9 @@ use bevy::prelude::*;
 
 use super::creatures::{Creature, Mode, Respawns};
 use super::data::Zone;
+use super::gear;
 use super::hero::{hero_start, Hero, MoveOrder};
+use super::quests::{AbilityLanded, Killed, Quests};
 use super::rng::Rng;
 use super::skills::{Skill, Skills};
 use super::ui::Chronicle;
@@ -16,10 +18,13 @@ use crate::net::ObjectStore;
 pub(super) const MELEE_REACH: f32 = 2.6;
 /// The hero's swing timer, seconds.
 const HERO_SWING_S: f32 = 2.0;
-/// XP per point of damage, RuneScape's 4.
-const XP_PER_DAMAGE: f32 = 4.0;
+/// XP per point of damage dealt or taken. One keeps Northshire's skills near level 6-8 by the
+/// end of its quests, the zone's 1-6 range.
+const XP_PER_DAMAGE: f32 = 1.0;
+/// The most of a blow Defence and a shield together turn aside.
+const MITIGATION_CAP: f32 = 0.6;
 /// Seconds out of combat before health comes back, and how fast (share of max per second).
-const REGEN_DELAY: f32 = 5.0;
+const REGEN_DELAY: f32 = 4.0;
 const REGEN_RATE: f32 = 0.05;
 /// A corpse lingers this long before it is cleared away.
 const CORPSE_S: f32 = 8.0;
@@ -60,6 +65,8 @@ pub(super) struct Ability {
     pub(super) autocast: bool,
     /// Pressed this frame, waiting for [`cast_abilities`].
     pub(super) pressed: bool,
+    /// Learned from a quest ([`sync_unlocks`]).
+    pub(super) unlocked: bool,
 }
 
 #[derive(Resource)]
@@ -91,6 +98,7 @@ impl Default for HeroState {
                     left: 0.0,
                     autocast: false,
                     pressed: false,
+                    unlocked: false,
                 },
                 Ability {
                     skill: Skill::ThunderClap,
@@ -101,6 +109,7 @@ impl Default for HeroState {
                     left: 0.0,
                     autocast: false,
                     pressed: false,
+                    unlocked: false,
                 },
             ],
         }
@@ -115,19 +124,20 @@ impl HeroState {
 
 const THUNDER_CLAP_RADIUS: f32 = 8.0;
 
-/// Health grows with Defence.
+/// Health grows with Defence. Enough at the start to take on two or three of Northshire's
+/// kobolds at once, as their crowded fields ask.
 fn max_hp(defence: u32) -> f32 {
-    80.0 + 12.0 * defence as f32
+    100.0 + 14.0 * defence as f32
 }
 
-/// An auto-attack swing grows with Melee.
-fn swing_damage(melee: u32) -> f32 {
-    6.0 + 2.2 * melee as f32
+/// An auto-attack swing grows with Melee and the weapon.
+fn swing_damage(melee: u32, gear: &gear::GearTier) -> f32 {
+    6.0 + 2.2 * melee as f32 + gear.damage
 }
 
-/// Blows land softer with Defence: 1 % per level, at most half.
-fn mitigation(defence: u32) -> f32 {
-    (defence as f32 * 0.01).min(0.5)
+/// Blows land softer with Defence, 1 % per level, and the shield.
+fn mitigation(defence: u32, gear: &gear::GearTier) -> f32 {
+    (defence as f32 * 0.01 + gear.block).min(MITIGATION_CAP)
 }
 
 /// Trains `skill`, announcing a level reached.
@@ -175,12 +185,37 @@ pub(super) fn ability_keys(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<He
     for a in &mut state.abilities {
         if keys.just_pressed(a.key) {
             if shift {
-                a.autocast = !a.autocast;
+                a.autocast = !a.autocast && a.unlocked;
             } else {
                 a.pressed = true;
             }
         }
     }
+}
+
+/// An ability is usable once a quest taught it.
+pub(super) fn sync_unlocks(quests: Res<Quests>, mut state: ResMut<HeroState>) {
+    if !quests.is_changed() && !state.is_added() {
+        return;
+    }
+    for a in &mut state.abilities {
+        let unlocked = quests.unlocked(a.skill);
+        if a.unlocked != unlocked {
+            a.unlocked = unlocked;
+            if !unlocked {
+                a.autocast = false;
+            }
+        }
+    }
+}
+
+/// Tells the quests a creature died, and the chronicle.
+fn defeated(c: &Creature, chronicle: &mut Chronicle, kills: &mut MessageWriter<Killed>) {
+    chronicle.say(
+        format!("You defeated {} (level {}).", c.name, c.level),
+        0xD8D0C0,
+    );
+    kills.write(Killed { entry: c.entry });
 }
 
 /// The hero swings at its target while it is in reach.
@@ -192,6 +227,8 @@ pub(super) fn hero_attacks(
     mut skills: ResMut<Skills>,
     mut fx: Fx,
     mut chronicle: ResMut<Chronicle>,
+    mut kills: MessageWriter<Killed>,
+    quests: Res<Quests>,
     hero: Query<(Entity, &Transform), With<Hero>>,
     mut creatures: Query<(&Transform, &mut Creature, &mut ObjectStore), Without<Hero>>,
 ) {
@@ -216,17 +253,15 @@ pub(super) fn hero_attacks(
     if gap > MELEE_REACH || state.swing_t > 0.0 {
         return;
     }
-    let (dmg, crit) = roll(&mut rng, swing_damage(skills.level(Skill::Melee)));
+    let gear = gear::worn(quests.gear_tier());
+    let (dmg, crit) = roll(&mut rng, swing_damage(skills.level(Skill::Melee), gear));
     state.swing_t = HERO_SWING_S;
     state.calm_t = 0.0;
     fx.swing(hero_e, e, dmg);
     fx.number(e, dmg, crit, units::COLOR_MELEE);
     let landed = dmg.min(c.hp);
     if strike(&mut c, &mut store, dmg) {
-        chronicle.say(
-            format!("You defeated {} (level {}).", c.name, c.level),
-            0xD8D0C0,
-        );
+        defeated(&c, &mut chronicle, &mut kills);
         target.attacking = false;
     }
     train(
@@ -248,6 +283,9 @@ pub(super) fn cast_abilities(
     mut skills: ResMut<Skills>,
     mut fx: Fx,
     mut chronicle: ResMut<Chronicle>,
+    mut kills: MessageWriter<Killed>,
+    mut landed: MessageWriter<AbilityLanded>,
+    quests: Res<Quests>,
     hero: Query<(Entity, &Transform), With<Hero>>,
     mut creatures: Query<(Entity, &Transform, &mut Creature, &mut ObjectStore), Without<Hero>>,
 ) {
@@ -259,12 +297,24 @@ pub(super) fn cast_abilities(
         return;
     };
     let dead = state.dead();
+    let gear = gear::worn(quests.gear_tier());
     for i in 0..state.abilities.len() {
-        let (skill, spell, pressed, auto, left, cooldown) = {
+        let (skill, spell, pressed, auto, left, cooldown, unlocked) = {
             let a = &state.abilities[i];
-            (a.skill, a.spell, a.pressed, a.autocast, a.left, a.cooldown)
+            (
+                a.skill, a.spell, a.pressed, a.autocast, a.left, a.cooldown, a.unlocked,
+            )
         };
         state.abilities[i].pressed = false;
+        if !unlocked {
+            if pressed {
+                chronicle.say(
+                    format!("You haven't learned {} yet.", skill.name()),
+                    0x9A8F80,
+                );
+            }
+            continue;
+        }
         if dead || left > 0.0 || !(pressed || (auto && target.attacking)) {
             continue;
         }
@@ -303,8 +353,12 @@ pub(super) fn cast_abilities(
         fx.cast(hero_e, spell, &hits);
         let base = match skill {
             Skill::ThunderClap => 5.0 + 2.5 * level as f32,
-            _ => swing_damage(skills.level(Skill::Melee)) * 1.4 + 4.0 * level as f32,
+            _ => swing_damage(skills.level(Skill::Melee), gear) * 1.4 + 4.0 * level as f32,
         };
+        landed.write(AbilityLanded {
+            skill,
+            targets: hits.len() as u32,
+        });
         let mut trained = 0.0;
         for e in hits {
             let Ok((_, _, mut c, mut store)) = creatures.get_mut(e) else {
@@ -314,10 +368,7 @@ pub(super) fn cast_abilities(
             fx.number(e, dmg, crit, units::COLOR_SPELL);
             trained += dmg.min(c.hp);
             if strike(&mut c, &mut store, dmg) {
-                chronicle.say(
-                    format!("You defeated {} (level {}).", c.name, c.level),
-                    0xD8D0C0,
-                );
+                defeated(&c, &mut chronicle, &mut kills);
                 if target.entity == Some(e) {
                     target.attacking = false;
                 }
@@ -346,6 +397,7 @@ pub(super) fn creature_attacks(
     mut skills: ResMut<Skills>,
     mut fx: Fx,
     mut chronicle: ResMut<Chronicle>,
+    quests: Res<Quests>,
     hero: Query<(Entity, &Transform), With<Hero>>,
     mut creatures: Query<(Entity, &Transform, &mut Creature), Without<Hero>>,
 ) {
@@ -356,7 +408,7 @@ pub(super) fn creature_attacks(
     if state.dead() {
         return;
     }
-    let mitig = mitigation(skills.level(Skill::Defence));
+    let mitig = mitigation(skills.level(Skill::Defence), gear::worn(quests.gear_tier()));
     for (e, tf, mut c) in &mut creatures {
         if c.mode != Mode::Chase {
             continue;

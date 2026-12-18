@@ -1,14 +1,12 @@
 //! Skills that level 1–99 by use, RuneScape-style: every hit trains the skill that landed it. The
-//! curve is Hearthmoor's, `40 · (level − 1)^2.2` XP to reach a level. Saved every few seconds to
-//! `benilla-config/hearthmoor/save.toml`.
+//! curve is Hearthmoor's, `40 · (level − 1)^2.2` XP to reach a level. Saved with the rest of the
+//! game by [`super::save`].
 
 use bevy::prelude::*;
-use serde::{Deserialize, Serialize};
+
+use super::save::SaveFile;
 
 pub(super) const MAX_LEVEL: u32 = 99;
-
-/// Seconds between saves.
-const SAVE_EVERY: f32 = 10.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Skill {
@@ -39,14 +37,18 @@ impl Skill {
         }
     }
 
-    /// The save file's key.
-    fn key(self) -> &'static str {
+    /// The key the save file and the quest content name it by.
+    pub(super) fn key(self) -> &'static str {
         match self {
             Skill::Melee => "melee",
             Skill::Defence => "defence",
             Skill::HeroicStrike => "heroic_strike",
             Skill::ThunderClap => "thunder_clap",
         }
+    }
+
+    pub(super) fn from_key(key: &str) -> Option<Skill> {
+        Self::ALL.into_iter().find(|s| s.key() == key)
     }
 
     /// The bar colour, 0xRRGGBB.
@@ -83,14 +85,8 @@ pub(super) fn level_for_xp(xp: u64) -> u32 {
 #[derive(Resource)]
 pub(super) struct Skills {
     xp: [u64; 4],
-    dirty: bool,
-    since_save: f32,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-struct SaveFile {
-    #[serde(default)]
-    xp: std::collections::BTreeMap<String, u64>,
+    /// Changed since the last save.
+    pub(super) dirty: bool,
 }
 
 impl Skills {
@@ -148,72 +144,44 @@ impl Skills {
         (after > before).then_some(after)
     }
 
-    pub(super) fn load() -> Self {
-        let mut skills = Self {
-            xp: [0; 4],
-            dirty: false,
-            since_save: 0.0,
-        };
-        let Some(path) = save_path() else {
-            return skills;
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return skills;
-        };
-        match toml::from_str::<SaveFile>(&text) {
-            Ok(save) => {
-                for s in Skill::ALL {
-                    skills.xp[s.index()] = save.xp.get(s.key()).copied().unwrap_or(0);
-                }
-                info!("hearthmoor: loaded {}", path.display());
-            }
-            Err(e) => warn!(
-                "hearthmoor: {} unreadable, starting fresh: {e}",
-                path.display()
-            ),
+    pub(super) fn from_save(save: &SaveFile) -> Self {
+        let mut xp = [0; 4];
+        for s in Skill::ALL {
+            xp[s.index()] = save.xp.get(s.key()).copied().unwrap_or(0);
         }
-        skills
+        Self { xp, dirty: false }
     }
 
-    fn save(&self) {
-        let Some(path) = save_path() else { return };
-        let save = SaveFile {
-            xp: Skill::ALL
-                .iter()
-                .map(|s| (s.key().to_string(), self.xp(*s)))
-                .collect(),
-        };
-        let Ok(text) = toml::to_string(&save) else {
-            return;
-        };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // Written beside, then renamed over, so a crash mid-write never leaves half a save.
-        let tmp = path.with_extension("toml.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
-    }
-}
-
-fn save_path() -> Option<std::path::PathBuf> {
-    crate::local_state::home().map(|h| h.join("hearthmoor").join("save.toml"))
-}
-
-/// Saves the skills every [`SAVE_EVERY`] seconds while they changed.
-pub(super) fn autosave(time: Res<Time<Real>>, mut skills: ResMut<Skills>) {
-    skills.since_save += time.delta_secs();
-    if skills.dirty && skills.since_save >= SAVE_EVERY {
-        skills.save();
-        skills.dirty = false;
-        skills.since_save = 0.0;
+    pub(super) fn write_save(&self, save: &mut SaveFile) {
+        save.xp = Skill::ALL
+            .iter()
+            .map(|s| (s.key().to_string(), self.xp(*s)))
+            .collect();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_round_trip() {
+        for s in Skill::ALL {
+            assert_eq!(Skill::from_key(s.key()), Some(s));
+        }
+        assert_eq!(Skill::from_key("fishing"), None);
+    }
+
+    #[test]
+    fn xp_survives_the_save_file() {
+        let mut a = Skills::from_save(&SaveFile::default());
+        a.add(Skill::Defence, 500.0);
+        let mut save = SaveFile::default();
+        a.write_save(&mut save);
+        let b = Skills::from_save(&save);
+        assert_eq!(b.xp(Skill::Defence), 500);
+        assert_eq!(b.xp(Skill::Melee), 0);
+    }
 
     #[test]
     fn the_curve_starts_at_one_and_caps_at_ninety_nine() {
@@ -232,7 +200,6 @@ mod tests {
         let mut s = Skills {
             xp: [0; 4],
             dirty: false,
-            since_save: 0.0,
         };
         assert_eq!(s.add(Skill::Melee, 10.0), None);
         assert_eq!(s.add(Skill::Melee, xp_for_level(3) as f32), Some(3));

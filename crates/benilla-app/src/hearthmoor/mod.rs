@@ -3,16 +3,22 @@
 //! animation and spell-visual systems a streamed unit gets, with the player controller and FrameXML
 //! off ([`crate::run_mode::CaptureMode`]).
 //!
-//! Click the ground to walk, click a creature (or Tab) to fight it until it falls, 1 and 2 for the
-//! abilities. Every skill levels 1–99 by use, RuneScape-style ([`skills`]).
+//! Click the ground to walk, click a creature (or Tab) to fight it until it falls, click a person
+//! to talk, 1 and 2 for the abilities once a trainer teaches them. Every skill levels 1–99 by use,
+//! RuneScape-style ([`skills`]); Northshire's quests ([`quests`]) are the tutorial.
 
 mod camera;
 mod combat;
 mod creatures;
 mod data;
 mod devrun;
+mod dialog;
+mod gear;
 mod hero;
+mod npcs;
+mod quests;
 mod rng;
+mod save;
 mod skills;
 mod ui;
 mod units;
@@ -41,6 +47,7 @@ pub(crate) struct HearthmoorPlugin;
 impl Plugin for HearthmoorPlugin {
     fn build(&self, app: &mut App) {
         let zone = data::Zone::load_or_empty();
+        let save = save::read();
         // Present before `OnEnter(InWorld)`, where the UI lifecycle decides not to load FrameXML.
         app.insert_resource(crate::run_mode::CaptureMode)
             .insert_resource(zone)
@@ -48,18 +55,29 @@ impl Plugin for HearthmoorPlugin {
             .init_resource::<camera::CamRig>()
             .init_resource::<camera::CursorGround>()
             .init_resource::<hero::MoveOrder>()
+            .init_resource::<npcs::TalkOrder>()
+            .init_resource::<dialog::Dialog>()
             .init_resource::<combat::Target>()
             .init_resource::<combat::HeroState>()
             .init_resource::<creatures::Respawns>()
             .init_resource::<ui::Chronicle>()
-            .insert_resource(skills::Skills::load())
+            .insert_resource(skills::Skills::from_save(&save))
+            .insert_resource(quests::Quests::new(quests::Book::northshire(), &save))
+            .add_message::<quests::Killed>()
+            .add_message::<quests::AbilityLanded>()
             .add_plugins(devrun::plugin)
-            .add_systems(Startup, (ui::setup, hero::spawn_hero))
+            .add_systems(
+                Startup,
+                (ui::setup, dialog::setup, hero::spawn_hero).chain(),
+            )
             .add_systems(Update, daylight)
+            // Last, so it sees an exit asked for anywhere in the frame.
+            .add_systems(Last, save::autosave)
             .add_systems(
                 Update,
                 (
                     camera::cursor_ground,
+                    npcs::label_clicks,
                     hero::read_input,
                     combat::ability_keys,
                     hero::drive_hero,
@@ -72,13 +90,19 @@ impl Plugin for HearthmoorPlugin {
                 Update,
                 (
                     creatures::spawn_zone,
+                    npcs::spawn_npcs,
                     creatures::respawn,
                     creatures::think,
+                    npcs::settle,
+                    npcs::reach_talk,
+                    combat::sync_unlocks,
                     combat::hero_attacks,
                     combat::cast_abilities,
                     combat::creature_attacks,
                     combat::reap,
                     combat::hero_vitals,
+                    dialog::track,
+                    hero::dress,
                 )
                     .chain()
                     .after(WorldStage::Input)
@@ -87,12 +111,15 @@ impl Plugin for HearthmoorPlugin {
             .add_systems(
                 Update,
                 (
-                    skills::autosave,
                     ui::action_clicks,
+                    dialog::dialog_actions,
                     ui::refresh_skills,
                     ui::refresh_bar,
                     ui::refresh_target,
                     ui::refresh_chronicle,
+                    dialog::draw_dialog,
+                    dialog::draw_tracker,
+                    npcs::place_labels,
                 )
                     .after(WorldStage::Input),
             );

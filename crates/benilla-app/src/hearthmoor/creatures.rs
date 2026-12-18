@@ -12,12 +12,24 @@ use super::units::{self, face, flat, wow_to_bevy, UnitSpec};
 use crate::creature_anim::{move_flags, MovementState};
 use crate::net::ObjectStore;
 
-/// How near the hero walks before a creature notices it, yards.
+/// How near the hero walks before a creature of its own level notices it, yards. As in 1.12 the
+/// radius shrinks a yard per level the hero has over the creature (grows per level under), within
+/// [`AGGRO_MIN`, `AGGRO_MAX`]; the hero's level here is its combat level.
 const AGGRO_RADIUS: f32 = 7.5;
+const AGGRO_MIN: f32 = 3.0;
+const AGGRO_MAX: f32 = 12.0;
+
+fn aggro_radius(hero_level: u32, creature_level: u8) -> f32 {
+    let gap = hero_level as f32 - f32::from(creature_level);
+    (AGGRO_RADIUS - gap).clamp(AGGRO_MIN, AGGRO_MAX)
+}
 /// How far from its spot a chase may run before the creature gives up and goes home.
 const LEASH: f32 = 38.0;
 /// A walking creature's pace, yards per second at speed 1.
 const WALK_SPEED: f32 = 2.5;
+/// A spawn this far under the terrain stands in a tunnel: the camera, above ground, cannot see
+/// it, so it is left out.
+const BURIED: f32 = 4.0;
 /// The longest a corpse waits to come back, whatever the database says; Northshire's 3 minutes
 /// is long for a single hero.
 const RESPAWN_CAP_S: f32 = 45.0;
@@ -34,6 +46,8 @@ pub(super) enum Mode {
 pub(super) struct Creature {
     /// Its row in the zone's spawn list, for the respawn.
     pub(super) spawn: usize,
+    /// Its `creature_template` entry, which quests count by.
+    pub(super) entry: u32,
     pub(super) name: String,
     pub(super) level: u8,
     pub(super) hp: f32,
@@ -55,6 +69,8 @@ pub(super) struct Creature {
     /// Seconds since death.
     pub(super) dead_t: f32,
     pub(super) respawn_s: f32,
+    /// Its spot was checked against the terrain (`think`).
+    grounded: bool,
 }
 
 impl Creature {
@@ -122,6 +138,7 @@ fn spawn_creature(
     );
     commands.entity(e).insert(Creature {
         spawn: index,
+        entry: spawn.entry,
         name: def.name.clone(),
         level,
         hp,
@@ -139,6 +156,7 @@ fn spawn_creature(
         idle_t: rng.range(0.5, 6.0),
         dead_t: 0.0,
         respawn_s: (spawn.respawn_s as f32).min(RESPAWN_CAP_S),
+        grounded: false,
     });
 }
 
@@ -164,13 +182,7 @@ pub(super) fn spawn_zone(
             0xFF6A5A,
         );
     } else {
-        chronicle.say(
-            format!(
-                "You arrive in {}. Click a creature to fight it.",
-                zone.0.name
-            ),
-            0xF2CF6B,
-        );
+        chronicle.say(format!("You arrive in {}.", zone.0.name), 0xF2CF6B);
     }
 }
 
@@ -203,10 +215,13 @@ pub(super) fn think(
     time: Res<Time>,
     world: WorldPoint,
     state: Res<HeroState>,
+    skills: Res<super::skills::Skills>,
     mut rng: ResMut<Rng>,
+    mut commands: Commands,
     hero: Query<&Transform, With<Hero>>,
     mut creatures: Query<
         (
+            Entity,
             &mut Transform,
             &mut MovementState,
             &mut Creature,
@@ -216,12 +231,26 @@ pub(super) fn think(
     >,
 ) {
     let dt = time.delta_secs();
+    let hero_level = skills.combat_level();
     let hero_pos = hero
         .single()
         .ok()
         .map(|t| t.translation)
         .filter(|_| !state.dead());
-    for (mut tf, mut mv, mut c, mut store) in &mut creatures {
+    for (e, mut tf, mut mv, mut c, mut store) in &mut creatures {
+        if !c.grounded {
+            if let Some(h) = world.terrain_height_under(c.home) {
+                c.grounded = true;
+                if h > c.home.y + BURIED {
+                    debug!(
+                        "hearthmoor: {} spawn {} is underground; left out",
+                        c.name, c.spawn
+                    );
+                    commands.entity(e).despawn();
+                    continue;
+                }
+            }
+        }
         if !c.alive() {
             if mv.speed != 0.0 || mv.flags != 0 {
                 mv.speed = 0.0;
@@ -233,7 +262,7 @@ pub(super) fn think(
         // Notice the hero.
         if c.mode == Mode::Idle {
             if let Some(h) = hero_pos {
-                if flat(h - pos).length() < AGGRO_RADIUS {
+                if flat(h - pos).length() < aggro_radius(hero_level, c.level) {
                     c.provoke();
                 }
             }
@@ -310,5 +339,19 @@ pub(super) fn think(
         if tf.translation != new_pos {
             tf.translation = new_pos;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggro_shrinks_as_the_hero_outlevels() {
+        assert_eq!(aggro_radius(3, 3), AGGRO_RADIUS);
+        assert!(aggro_radius(5, 2) < aggro_radius(3, 2));
+        assert!(aggro_radius(1, 5) > AGGRO_RADIUS);
+        assert_eq!(aggro_radius(40, 1), AGGRO_MIN);
+        assert_eq!(aggro_radius(1, 60), AGGRO_MAX);
     }
 }

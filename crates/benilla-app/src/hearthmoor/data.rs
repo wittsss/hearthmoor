@@ -19,6 +19,28 @@ pub(super) struct ZoneFile {
     pub(super) creature: Vec<CreatureDef>,
     #[serde(default)]
     pub(super) spawn: Vec<SpawnDef>,
+    #[serde(default)]
+    pub(super) npc: Vec<NpcDef>,
+}
+
+/// A friendly person of the zone: quest givers, trainers, guards and townsfolk.
+#[derive(Deserialize, Clone)]
+pub(super) struct NpcDef {
+    pub(super) entry: u32,
+    pub(super) name: String,
+    /// The title under the name, such as "Warrior Trainer"; empty when none.
+    #[serde(default)]
+    pub(super) subname: String,
+    pub(super) display: u32,
+    /// The template's display scale; `0` keeps the model's own.
+    #[serde(default)]
+    pub(super) scale: f32,
+    /// WoW coordinates.
+    pub(super) pos: [f32; 3],
+    pub(super) facing: f32,
+    /// Held items: slot, `ItemDisplayInfo`, class, subclass, material, inventory type, sheath.
+    #[serde(default)]
+    pub(super) weapons: Vec<[u32; 7]>,
 }
 
 /// A creature template: what every spawn of `entry` looks like and fights with.
@@ -124,10 +146,11 @@ impl Zone {
         match ZoneFile::load() {
             Ok(z) => {
                 info!(
-                    "hearthmoor: zone {} — {} creature types, {} spawns",
+                    "hearthmoor: zone {} — {} creature types, {} spawns, {} people",
                     z.name,
                     z.creature.len(),
-                    z.spawn.len()
+                    z.spawn.len(),
+                    z.npc.len()
                 );
                 Self(z)
             }
@@ -139,6 +162,7 @@ impl Zone {
                     start: [-8949.95, -132.49, 83.53],
                     creature: Vec::new(),
                     spawn: Vec::new(),
+                    npc: Vec::new(),
                 })
             }
         }
