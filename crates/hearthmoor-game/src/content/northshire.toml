@@ -9,10 +9,12 @@
 # `level` is the recommended combat level. Objectives are one of:
 #   { kind = "kill",    entry, count, label }
 #   { kind = "collect", item, count, from = [entries], chance }   (drops straight into the pack)
-#   { kind = "use",     skill, count, min_targets, label }        (landed ability uses)
-#   { kind = "level",   skill, level }
-# Rewards: `xp` by skill key, `unlock` an ability's skill key, `items` a list of item_template
-# entries given into the pack (named from the zone file's [[item]] rows). The hero starts in a human
+#   { kind = "use",     ability, count, min_targets, label }      (landed ability uses; the key
+#                                                                 is abilities.toml's)
+#   { kind = "level",   skill, level }                            (attack, strength or defence)
+# Rewards: `xp` by skill key (attack, strength, defence), `unlock` the ability a trainer teaches, by
+# its abilities.toml key (it also needs its skill level), `items` a list of item_template entries
+# given into the pack (named from the zone file's [[item]] rows). The hero starts in a human
 # warrior's kit; each quest adds a piece, which the player puts on from the bags.
 
 zone_done = "Northshire Valley is safe. The road south to Goldshire and Elwynn Forest opens, coming soon."
@@ -67,7 +69,7 @@ progress = ""
 complete = "Willem sent you? Good. We have more trouble in this valley than hands to meet it, and I won't turn away anyone who can hold a blade."
 hint = "Click Marshal McBride to walk over and talk."
 objective = []
-reward = { xp = { melee = 40 } }
+reward = { xp = { attack = 40 } }
 
 # --- 2. Fighting -------------------------------------------------------------------------------
 
@@ -86,12 +88,12 @@ Click a wolf to attack it. You'll close in and keep swinging on your own until i
 Watch the green bar at the bottom. If your health runs low, step away from the fight. Out of combat, it comes back on its own."""
 progress = "The wolves still prowl. Six of them, recruit."
 complete = """
-Six fewer mouths at our gate. You handle yourself well. Every swing you take sharpens your Melee, and every blow you weather hardens your Defence.
+Six fewer mouths at our gate. You handle yourself well. Every blow you land trains a skill (Attack, in the stance you start in), and every blow you weather hardens your Defence.
 
 Take these bracers, too. Wolfskin, they'll turn a bite. Press B to open your pack, then right-click them to put them on. Press C to see everything you're wearing."""
 hint = "Young Wolves roam the meadow north of the abbey. Click one, or press Tab."
 objective = [{ kind = "kill", entry = 299, count = 6, label = "Young Wolf slain" }]
-reward = { xp = { melee = 120, defence = 80 }, items = [6070] }
+reward = { xp = { attack = 120, defence = 80 }, items = [6070] }
 
 # --- 3. Abilities ------------------------------------------------------------------------------
 
@@ -110,7 +112,7 @@ McBride's recruit, is it? Show me your stance... Hm. Raw, but there's something 
 Let me show you Heroic Strike: your whole weight behind a single blow. It's yours now. Press 1, or click its button, when a foe is in reach."""
 hint = "Llane Beshere drills recruits on the lawn beside the abbey."
 objective = []
-reward = { xp = { melee = 40 }, unlock = "heroic_strike" }
+reward = { xp = { attack = 40 }, unlock = "heroic_strike" }
 
 [[quest]]
 id = "discipline"
@@ -124,10 +126,10 @@ A technique you've used once is a technique you don't know. Land Heroic Strike o
 
 Heroic Strike needs a moment to recover after each use. The shade sweeping across its button shows how long. Your sword arm swings on its own; a technique never does. Press 1 the moment it's ready."""
 progress = "Six strikes, landed true. I'll know if you're counting the misses."
-complete = "Better. Every strike you land trains the technique itself. It grows stronger the more you use it, just as your sword arm does. Here, a pair of gloves. A good grip makes a good strike."
+complete = "Better. A strike hits harder the stronger the arm behind it, and techniques open up as your skills rise. Here, a pair of gloves. A good grip makes a good strike."
 hint = "Fight anything and press 1 when Heroic Strike is ready."
-objective = [{ kind = "use", skill = "heroic_strike", count = 6, min_targets = 1, label = "Heroic Strikes landed" }]
-reward = { xp = { heroic_strike = 120, melee = 60 }, items = [11192] }
+objective = [{ kind = "use", ability = "heroic_strike", count = 6, min_targets = 1, label = "Heroic Strikes landed" }]
+reward = { xp = { attack = 180 }, items = [11192] }
 
 # --- 4. Drops ----------------------------------------------------------------------------------
 
@@ -165,7 +167,7 @@ progress = "Six pieces of copper. The vermin hoard it like treasure."
 complete = "Copper, tin, a bit of slag... it'll do. Here: a militia shortsword. Better steel means harder hits. Put it in your hand and you'll feel it right away. And armor? Every piece you wear softens the blows you take."
 hint = "Kobold Vermin scurry through the fields north-east of the abbey."
 objective = [{ kind = "collect", item = "Copper Scrap", count = 6, from = [6], chance = 0.55 }]
-reward = { xp = { melee = 60 }, items = [1161] }
+reward = { xp = { attack = 60 }, items = [1161] }
 
 # --- 6. Skill levels ---------------------------------------------------------------------------
 
@@ -177,13 +179,13 @@ ender = 911
 requires = ["discipline"]
 level = 3
 text = """
-The next lesson isn't one I can simply hand you. Thunder Clap means striking the earth so hard that every foe around you reels, and it needs a seasoned sword arm. Train your Melee to level 5, then come back to me.
+The next lesson isn't one I can simply hand you. Thunder Clap means striking the earth so hard that every foe around you reels, and it needs a strong arm. Train your Strength to level 5, then come back to me.
 
-Your skills are listed on the left. Each one levels from use alone: fight, and they grow."""
+Your skills are listed on the left. Each one levels from use alone, and the three buttons above your abilities pick which one your blows train: Accurate trains Attack, Aggressive trains Strength, Defensive trains Defence. Fight Aggressive."""
 progress = "Not yet. I can see it in your grip. Fight some more."
 complete = "There it is. I can see it in how you hold the blade. Plant your feet and strike the ground: Thunder Clap hits every foe around you at once. Press 2. And get out of those recruit's trousers. Take these."
-hint = "Fight anything to raise your Melee skill."
-objective = [{ kind = "level", skill = "melee", level = 5 }]
+hint = "Press Aggressive above your abilities, then fight anything to raise your Strength."
+objective = [{ kind = "level", skill = "strength", level = 5 }]
 reward = { xp = { defence = 60 }, unlock = "thunder_clap", items = [6076] }
 
 # --- 7. Crowds ---------------------------------------------------------------------------------
@@ -202,8 +204,8 @@ Walk near a pack and they'll come for you. Watch your health while they do."""
 progress = "Three claps, two foes or more each. Let them crowd you."
 complete = "That's the sound of a warrior who's ready for real work. Wear this cloak with pride, then go and see the Marshal. He'll have more for you."
 hint = "Get two or more foes on you, then press 2."
-objective = [{ kind = "use", skill = "thunder_clap", count = 3, min_targets = 2, label = "Thunder Claps on 2+ foes" }]
-reward = { xp = { thunder_clap = 150, defence = 80 }, items = [3070] }
+objective = [{ kind = "use", ability = "thunder_clap", count = 3, min_targets = 2, label = "Thunder Claps on 2+ foes" }]
+reward = { xp = { strength = 150, defence = 80 }, items = [3070] }
 
 # --- 8-10. The valley's troubles ---------------------------------------------------------------
 
@@ -222,7 +224,7 @@ progress = "The kobolds are still digging. Eight workers, recruit."
 complete = "That'll teach them to keep to their tunnels. You're becoming quite the defender of Northshire. Here, an outfitter's belt from our stores."
 hint = "Kobold Workers dig in the hills east of the abbey, toward Echo Ridge Mine."
 objective = [{ kind = "kill", entry = 257, count = 8, label = "Kobold Worker slain" }]
-reward = { xp = { melee = 150, defence = 150 }, items = [2186] }
+reward = { xp = { attack = 150, defence = 150 }, items = [2186] }
 
 [[quest]]
 id = "defias"
@@ -239,7 +241,7 @@ progress = "The vineyard's still crawling with red masks."
 complete = "Eight fewer cutthroats. But they have a leader, and as long as he stands they'll keep coming. You'll want this tunic before you face him."
 hint = "The Defias hold the vineyard south of the abbey."
 objective = [{ kind = "kill", entry = 38, count = 8, label = "Defias Thug slain" }]
-reward = { xp = { melee = 150, defence = 150, heroic_strike = 60, thunder_clap = 60 }, items = [60] }
+reward = { xp = { attack = 210, strength = 60, defence = 150 }, items = [60] }
 
 [[quest]]
 id = "padfoot"
@@ -259,4 +261,4 @@ It's done, then. Northshire breathes easier tonight because of you.
 Take this pikeman's shield. It's turned more blades than I can count, and you've earned it. The road south to Goldshire and Elwynn Forest is open to you now."""
 hint = "Garrick Padfoot hides at the south end of the vineyard."
 objective = [{ kind = "kill", entry = 103, count = 1, label = "Garrick Padfoot slain" }]
-reward = { xp = { melee = 200, defence = 200 }, items = [6078] }
+reward = { xp = { attack = 200, defence = 200 }, items = [6078] }

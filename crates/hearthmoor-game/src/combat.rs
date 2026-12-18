@@ -1,16 +1,18 @@
 //! The fight: the hero's auto-attack on its target (the white swings, the only thing that fires on
-//! its own), the abilities the player presses, the creatures' swings back, deaths, and the XP every
-//! blow trains.
+//! its own), the abilities the player presses, the creatures' swings back, dodges and blocks, the
+//! effects that run on, deaths, and the XP every blow trains.
 
 use bevy::prelude::*;
 
+use super::abilities::{self, AbilityDef, Kit};
 use super::creatures::{Creature, Mode, Respawns};
 use super::data::Zone;
+use super::effects::{Afflictions, Effect, Effects};
 use super::hero::{hero_start, Hero, MoveOrder};
 use super::quests::{AbilityLanded, Killed, Quests};
 use super::realm::Belongings;
 use super::rng::Rng;
-use super::skills::{Skill, Skills};
+use super::skills::{CombatStyle, Skill, Skills};
 use super::ui::Chronicle;
 use super::units::{self, flat, Fx};
 use benilla_app::host::{Guid, ObjectStore, OfflineLink};
@@ -21,9 +23,6 @@ pub(super) const MELEE_REACH: f32 = 2.6;
 /// The hero's swing timer, seconds, and as the character window's attack time.
 const HERO_SWING_S: f32 = 2.0;
 pub(super) const SWING_MS: u32 = 2000;
-/// XP per point of damage dealt or taken. One keeps Northshire's skills near level 6-8 by the
-/// end of its quests, the zone's 1-6 range.
-const XP_PER_DAMAGE: f32 = 1.0;
 /// The most of a blow Defence and a shield together turn aside.
 const MITIGATION_CAP: f32 = 0.6;
 /// Seconds out of combat before health comes back, and how fast (share of max per second).
@@ -38,6 +37,14 @@ pub(super) const INPUT_BUFFER_S: f32 = 0.2;
 /// The hero lies dead this long before rising at the zone's start.
 const DEATH_S: f32 = 5.0;
 const CRIT_CHANCE: f32 = 0.05;
+/// A creature dodges this share of the hero's white swings and abilities.
+const DODGE_CHANCE: f32 = 0.05;
+/// The hero blocks this share of creature hits while a shield is worn.
+const BLOCK_CHANCE: f32 = 0.05;
+/// `InventoryType` of a shield.
+const INV_SHIELD: u32 = 14;
+/// Seconds before a refused press may say so again.
+const REFUSAL_QUIET_S: f32 = 1.0;
 
 /// The hero's selection, and whether it is swinging at it.
 #[derive(Resource, Default)]
@@ -58,25 +65,35 @@ impl Target {
     }
 }
 
-/// One action-bar ability.
+/// One action-bar slot: an ability's data and its timers.
 pub(super) struct Ability {
-    pub(super) skill: Skill,
-    /// The `Spell.dbc` id whose visuals it plays.
-    pub(super) spell: u32,
+    pub(super) def: &'static AbilityDef,
     pub(super) key: KeyCode,
-    pub(super) key_label: &'static str,
-    pub(super) cooldown: f32,
     /// Seconds until it is ready.
     pub(super) left: f32,
     /// Pressed this frame, waiting for [`cast_abilities`].
     pub(super) pressed: bool,
     /// Seconds left on a buffered press (up to [`INPUT_BUFFER_S`]).
     buffer_t: f32,
-    /// Learned from a quest ([`sync_unlocks`]).
+    /// Seconds before a refusal may be told again.
+    quiet_t: f32,
+    /// The skill level and the quest that teaches it are both there ([`sync_unlocks`]).
     pub(super) unlocked: bool,
 }
 
 impl Ability {
+    pub(super) fn new(def: &'static AbilityDef) -> Self {
+        Self {
+            def,
+            key: slot_key(def.slot),
+            left: 0.0,
+            pressed: false,
+            buffer_t: 0.0,
+            quiet_t: 0.0,
+            unlocked: false,
+        }
+    }
+
     /// Records a player press (key or button click), latching it for [`INPUT_BUFFER_S`] seconds.
     pub(super) fn press(&mut self) {
         self.pressed = true;
@@ -90,6 +107,7 @@ impl Ability {
     pub(super) fn step(&mut self, dt: f32, dead: bool) -> (bool, bool) {
         const EPS: f32 = 1e-5;
         let was_pressed = std::mem::take(&mut self.pressed);
+        self.quiet_t = (self.quiet_t - dt).max(0.0);
         if was_pressed && self.unlocked {
             self.buffer_t = INPUT_BUFFER_S;
         }
@@ -121,6 +139,24 @@ impl Ability {
     pub(super) fn is_buffered(&self) -> bool {
         self.unlocked && self.left > 0.0 && self.buffer_t > 0.0
     }
+
+    /// Tells the chronicle why a press did nothing, once a second at most.
+    fn refuse(&mut self, chronicle: &mut Chronicle, why: String) {
+        if self.quiet_t <= 0.0 {
+            self.quiet_t = REFUSAL_QUIET_S;
+            chronicle.say(why, 0x9A8F80);
+        }
+    }
+}
+
+/// Slots 1 to 4 are the number keys.
+fn slot_key(slot: u8) -> KeyCode {
+    match slot {
+        2 => KeyCode::Digit2,
+        3 => KeyCode::Digit3,
+        4 => KeyCode::Digit4,
+        _ => KeyCode::Digit1,
+    }
 }
 
 #[derive(Resource)]
@@ -131,7 +167,13 @@ pub(super) struct HeroState {
     /// Seconds since the hero last struck or was struck.
     calm_t: f32,
     dead_t: Option<f32>,
-    pub(super) abilities: [Ability; 2],
+    /// What the hero's class spends, and how much it has: rage for a warrior.
+    pub(super) kit: &'static Kit,
+    pub(super) resource: f32,
+    /// What is on the hero: the Opening a dodge or a block makes.
+    pub(super) effects: Effects,
+    /// The action bar, in slot order.
+    pub(super) abilities: Vec<Ability>,
 }
 
 impl Default for HeroState {
@@ -142,30 +184,14 @@ impl Default for HeroState {
             swing_t: 0.0,
             calm_t: REGEN_DELAY,
             dead_t: None,
-            abilities: [
-                Ability {
-                    skill: Skill::HeroicStrike,
-                    spell: 78,
-                    key: KeyCode::Digit1,
-                    key_label: "1",
-                    cooldown: 6.0,
-                    left: 0.0,
-                    pressed: false,
-                    buffer_t: 0.0,
-                    unlocked: false,
-                },
-                Ability {
-                    skill: Skill::ThunderClap,
-                    spell: 6343,
-                    key: KeyCode::Digit2,
-                    key_label: "2",
-                    cooldown: 10.0,
-                    left: 0.0,
-                    pressed: false,
-                    buffer_t: 0.0,
-                    unlocked: false,
-                },
-            ],
+            kit: abilities::hero_kit(),
+            resource: 0.0,
+            effects: Effects::default(),
+            abilities: abilities::book()
+                .abilities_of(abilities::HERO_KIT)
+                .into_iter()
+                .map(Ability::new)
+                .collect(),
         }
     }
 }
@@ -174,9 +200,17 @@ impl HeroState {
     pub(super) fn dead(&self) -> bool {
         self.dead_t.is_some()
     }
-}
 
-const THUNDER_CLAP_RADIUS: f32 = 8.0;
+    /// The hero's blow landed `damage`: the kit's resource builds.
+    fn dealt(&mut self, damage: f32) {
+        self.resource = self.kit.after_dealt(self.resource, damage);
+    }
+
+    /// The hero took `damage`.
+    fn took(&mut self, damage: f32) {
+        self.resource = self.kit.after_taken(self.resource, damage);
+    }
+}
 
 /// Health grows with Defence. Enough at the start to take on two or three of Northshire's
 /// kobolds at once, as their crowded fields ask.
@@ -188,14 +222,15 @@ fn max_hp(defence: u32) -> f32 {
 /// starting blade adds nothing and a better one adds its difference.
 const BASE_WEAPON: f32 = 2.0;
 
-/// An auto-attack swing grows with Melee and the main-hand weapon's average damage.
-fn swing_damage(melee: u32, weapon: f32) -> f32 {
-    (6.0 + 2.2 * melee as f32 + weapon - BASE_WEAPON).max(1.0)
+/// An auto-attack swing grows with Strength, the max hit, and the main-hand weapon's average
+/// damage.
+fn swing_damage(strength: u32, weapon: f32) -> f32 {
+    (6.0 + 2.2 * strength as f32 + weapon - BASE_WEAPON).max(1.0)
 }
 
 /// A swing's spread around its middle, for the character window's damage line.
 pub(super) fn swing_range(skills: &Skills, weapon: f32) -> (f32, f32) {
-    let mid = swing_damage(skills.level(Skill::Melee), weapon);
+    let mid = swing_damage(skills.level(Skill::Strength), weapon);
     (mid * 0.8, mid * 1.2)
 }
 
@@ -222,18 +257,25 @@ impl Worn<'_> {
     fn armor(&self) -> u32 {
         self.belongings.inv.armor(&self.zone.0.item)
     }
+
+    /// Whether a shield is worn and whole.
+    fn shield(&self) -> bool {
+        self.belongings.inv.equipped().any(|(_, s)| {
+            self.zone
+                .item(s.entry)
+                .is_some_and(|d| d.inventory_type == INV_SHIELD && !super::inventory::broken(&s, d))
+        })
+    }
 }
 
-/// Trains `skill`, announcing a level reached.
-fn train(
-    skills: &mut Skills,
+/// Announces a level a skill reached.
+fn announce_level(
+    reached: Option<(Skill, u32)>,
     fx: &mut Fx,
     chronicle: &mut Chronicle,
     hero: Entity,
-    skill: Skill,
-    damage: f32,
 ) {
-    if let Some(level) = skills.add(skill, damage * XP_PER_DAMAGE) {
+    if let Some((skill, level)) = reached {
         fx.word(
             hero,
             format!("{} {level}!", skill.name()),
@@ -242,6 +284,24 @@ fn train(
         chronicle.say(format!("{} reached level {level}!", skill.name()), 0xF2CF6B);
         chronicle.cue(super::sounds::LEVEL_UP);
     }
+}
+
+/// Rolls a creature's dodge against a blow of the hero's; a dodge opens the hero's window to answer.
+fn creature_dodges(roll: f32, hero: &mut Effects) -> bool {
+    let dodged = roll < DODGE_CHANCE;
+    if dodged {
+        hero.apply(Effect::Opening, 0.0);
+    }
+    dodged
+}
+
+/// Rolls the hero's block of a creature's hit, with a shield worn; a block opens the window too.
+fn hero_blocks(roll: f32, shield: bool, hero: &mut Effects) -> bool {
+    let blocked = shield && roll < BLOCK_CHANCE;
+    if blocked {
+        hero.apply(Effect::Opening, 0.0);
+    }
+    blocked
 }
 
 /// Lands `damage` on a creature; true when it dies of it.
@@ -271,7 +331,7 @@ fn roll(rng: &mut Rng, base: f32) -> (f32, bool) {
     (d.max(1.0), crit)
 }
 
-/// 1 and 2 press the abilities. Nothing but the white swing fires on its own.
+/// 1 to 4 press the abilities. Nothing but the white swing fires on its own.
 pub(super) fn ability_keys(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<HeroState>) {
     for a in &mut state.abilities {
         if keys.just_pressed(a.key) {
@@ -280,14 +340,34 @@ pub(super) fn ability_keys(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<He
     }
 }
 
-/// An ability is usable once a quest taught it.
-pub(super) fn sync_unlocks(quests: Res<Quests>, mut state: ResMut<HeroState>) {
-    if !quests.is_changed() && !state.is_added() {
+/// An ability is usable once its skill has the level and any quest that teaches it is done.
+pub(super) fn sync_unlocks(
+    quests: Res<Quests>,
+    skills: Res<Skills>,
+    mut state: ResMut<HeroState>,
+    mut chronicle: ResMut<Chronicle>,
+    mut synced: Local<bool>,
+) {
+    if !quests.is_changed() && !skills.is_changed() && !state.is_added() {
         return;
     }
+    // A trainer's quest tells of the ability it teaches; a skill level tells of its own here.
+    let tell = *synced && !quests.is_changed();
     for a in &mut state.abilities {
-        a.unlocked = quests.unlocked(a.skill);
+        let def = a.def;
+        let now = def.unlocked_at(skills.level(def.unlock.skill)) && quests.unlocked(&def.key);
+        if now && !a.unlocked && tell {
+            chronicle.say(
+                format!("You can now use {} (press {})!", def.name, def.slot),
+                0xA8C8F0,
+            );
+            chronicle.cue(super::sounds::LEVEL_UP);
+        }
+        if a.unlocked != now {
+            a.unlocked = now;
+        }
     }
+    *synced = true;
 }
 
 /// Tells the quests a creature died, and the chronicle.
@@ -308,6 +388,7 @@ pub(super) fn hero_attacks(
     mut state: ResMut<HeroState>,
     mut target: ResMut<Target>,
     mut skills: ResMut<Skills>,
+    style: Res<CombatStyle>,
     mut fx: Fx,
     mut chronicle: ResMut<Chronicle>,
     mut kills: MessageWriter<Killed>,
@@ -336,13 +417,18 @@ pub(super) fn hero_attacks(
     if gap > MELEE_REACH || state.swing_t > 0.0 {
         return;
     }
-    let (dmg, crit) = roll(
-        &mut rng,
-        swing_damage(skills.level(Skill::Melee), worn.weapon()),
-    );
     state.swing_t = HERO_SWING_S;
     state.calm_t = 0.0;
     benilla_app::host::index_local(&mut commands, c_guid.0, e);
+    if creature_dodges(rng.unit(), &mut state.effects) {
+        fx.avoid(e, "Dodge");
+        c.provoke();
+        return;
+    }
+    let (dmg, crit) = roll(
+        &mut rng,
+        swing_damage(skills.level(Skill::Strength), worn.weapon()),
+    );
     fx.melee_swing(hero_e, hero_guid.0, e, c_guid.0, dmg, crit);
     fx.damage(e, dmg, crit);
     let landed = dmg.min(c.hp);
@@ -350,14 +436,9 @@ pub(super) fn hero_attacks(
         defeated(&c, &mut chronicle, &mut kills);
         target.attacking = false;
     }
-    train(
-        &mut skills,
-        &mut fx,
-        &mut chronicle,
-        hero_e,
-        Skill::Melee,
-        landed,
-    );
+    state.dealt(landed);
+    let reached = skills.train_dealt(*style, landed);
+    announce_level(reached, &mut fx, &mut chronicle, hero_e);
 }
 
 /// Fires the abilities that were pressed (including presses buffered up to [`INPUT_BUFFER_S`]).
@@ -369,6 +450,8 @@ pub(super) fn cast_abilities(
     mut state: ResMut<HeroState>,
     mut target: ResMut<Target>,
     mut skills: ResMut<Skills>,
+    style: Res<CombatStyle>,
+    mut afflictions: ResMut<Afflictions>,
     mut fx: Fx,
     mut chronicle: ResMut<Chronicle>,
     mut kills: MessageWriter<Killed>,
@@ -386,16 +469,15 @@ pub(super) fn cast_abilities(
     let hero_info = hero.single().ok().map(|(e, tf)| (e, tf.translation));
     for i in 0..state.abilities.len() {
         let (should_fire, was_pressed) = state.abilities[i].step(dt, dead);
-        let (skill, spell, cooldown, unlocked) = {
-            let a = &state.abilities[i];
-            (a.skill, a.spell, a.cooldown, a.unlocked)
-        };
-        if !unlocked {
+        let def = state.abilities[i].def;
+        if !state.abilities[i].unlocked {
             if was_pressed {
-                chronicle.say(
-                    format!("You haven't learned {} yet.", skill.name()),
-                    0x9A8F80,
-                );
+                let why = if def.unlocked_at(skills.level(def.unlock.skill)) {
+                    format!("You haven't learned {} yet.", def.name)
+                } else {
+                    format!("{} needs {}.", def.name, def.needs())
+                };
+                state.abilities[i].refuse(&mut chronicle, why);
             }
             continue;
         }
@@ -405,60 +487,75 @@ pub(super) fn cast_abilities(
         let Some((hero_e, me_pos)) = hero_info else {
             continue;
         };
-        let level = skills.level(skill);
-        // Who it lands on.
-        let hits: Vec<Entity> = match skill {
-            Skill::ThunderClap => creatures
-                .iter()
-                .filter(|(_, _, tf, c, _)| {
-                    c.alive()
-                        && flat(tf.translation - me_pos).length() - c.radius <= THUNDER_CLAP_RADIUS
-                })
-                .map(|(e, ..)| e)
-                .collect(),
-            _ => target
-                .entity
-                .filter(|e| {
-                    creatures.get(*e).is_ok_and(|(_, _, tf, c, _)| {
-                        c.alive()
-                            && flat(tf.translation - me_pos).length() - c.radius <= MELEE_REACH
-                    })
-                })
-                .into_iter()
-                .collect(),
-        };
-        if hits.is_empty() {
-            chronicle.say(format!("{}: nothing in reach.", skill.name()), 0x9A8F80);
+        if let Some(need) = def.missing(&state.effects) {
+            let why = format!("{}: needs an {}.", def.name, need.name());
+            state.abilities[i].refuse(&mut chronicle, why);
             continue;
         }
-        state.abilities[i].left = cooldown;
+        if state.resource < def.cost {
+            let why = format!("{}: not enough {}.", def.name, state.kit.resource.name());
+            state.abilities[i].refuse(&mut chronicle, why);
+            continue;
+        }
+        // Who it lands on.
+        let foes: Vec<(Entity, f32)> = creatures
+            .iter()
+            .filter(|(_, _, _, c, _)| c.alive())
+            .map(|(e, _, tf, c, _)| (e, flat(tf.translation - me_pos).length() - c.radius))
+            .collect();
+        let hits = def.pick(&foes, target.entity, MELEE_REACH);
+        if hits.is_empty() {
+            let why = format!("{}: nothing in reach.", def.name);
+            state.abilities[i].refuse(&mut chronicle, why);
+            continue;
+        }
+        state.abilities[i].left = def.cooldown;
+        state.resource = (state.resource - def.cost).max(0.0);
         state.calm_t = 0.0;
-        fx.cast(hero_e, spell, &hits);
-        let base = match skill {
-            Skill::ThunderClap => 5.0 + 2.5 * level as f32,
-            _ => swing_damage(skills.level(Skill::Melee), weapon) * 1.4 + 4.0 * level as f32,
-        };
-        landed.write(AbilityLanded {
-            skill,
-            targets: hits.len() as u32,
-        });
-        let mut trained = 0.0;
+        fx.cast(hero_e, def.spell, &hits);
+        let swing = swing_damage(skills.level(Skill::Strength), weapon);
+        let level = skills.levels();
+        let mut dealt = 0.0;
+        let mut connected = 0;
         for e in hits {
             let Ok((_, c_guid, _, mut c, mut store)) = creatures.get_mut(e) else {
                 continue;
             };
-            let (dmg, crit) = roll(&mut rng, base);
-            fx.damage(e, dmg, crit);
-            trained += dmg.min(c.hp);
             benilla_app::host::index_local(&mut commands, c_guid.0, e);
-            if strike(&mut c, c_guid.0, &mut store, fx.link(), dmg) {
-                defeated(&c, &mut chronicle, &mut kills);
-                if target.entity == Some(e) {
-                    target.attacking = false;
+            if creature_dodges(rng.unit(), &mut state.effects) {
+                fx.avoid(e, "Dodge");
+                c.provoke();
+                continue;
+            }
+            connected += 1;
+            // The bonus reads the target as it stands, before this ability sets anything on it.
+            let mult = def.damage_mult(afflictions.on(e));
+            let result = def.land(afflictions.on(e), swing, level);
+            for effect in result.applied.iter().chain(&result.extended) {
+                fx.word(e, effect.name().to_string(), units::COLOR_EFFECT);
+            }
+            match def.hit_damage(swing, level) {
+                Some(base) => {
+                    let (dmg, crit) = roll(&mut rng, base * mult);
+                    fx.damage(e, dmg, crit);
+                    dealt += dmg.min(c.hp);
+                    if strike(&mut c, c_guid.0, &mut store, fx.link(), dmg) {
+                        defeated(&c, &mut chronicle, &mut kills);
+                        if target.entity == Some(e) {
+                            target.attacking = false;
+                        }
+                    }
                 }
+                None => c.provoke(),
             }
         }
-        // A clap with nothing selected picks a fight with what it hit.
+        if connected > 0 {
+            landed.write(AbilityLanded {
+                ability: def.key.clone(),
+                targets: connected,
+            });
+        }
+        // An ability with nothing selected picks a fight with what it hit.
         if target.entity.is_none() {
             if let Some((e, ..)) = creatures
                 .iter()
@@ -467,7 +564,46 @@ pub(super) fn cast_abilities(
                 target.engage(e);
             }
         }
-        train(&mut skills, &mut fx, &mut chronicle, hero_e, skill, trained);
+        state.dealt(dealt);
+        let reached = skills.train_dealt(*style, dealt);
+        announce_level(reached, &mut fx, &mut chronicle, hero_e);
+    }
+}
+
+/// Runs the effects on: the hero's, and the creatures' bleeds, whose damage is the hero's.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn tick_effects(
+    time: Res<Time>,
+    mut state: ResMut<HeroState>,
+    mut target: ResMut<Target>,
+    mut skills: ResMut<Skills>,
+    style: Res<CombatStyle>,
+    mut afflictions: ResMut<Afflictions>,
+    mut fx: Fx,
+    mut chronicle: ResMut<Chronicle>,
+    mut kills: MessageWriter<Killed>,
+    hero: Query<Entity, With<Hero>>,
+    mut creatures: Query<(&Guid, &mut Creature, &mut ObjectStore), Without<Hero>>,
+) {
+    let dt = time.delta_secs();
+    state.effects.tick(dt);
+    afflictions.retain(|e| creatures.get(e).is_ok_and(|(_, c, _)| c.alive()));
+    let Ok(hero_e) = hero.single() else { return };
+    for (e, dmg) in afflictions.tick(dt) {
+        let Ok((c_guid, mut c, mut store)) = creatures.get_mut(e) else {
+            continue;
+        };
+        let landed = dmg.min(c.hp);
+        fx.number(e, dmg, false, units::COLOR_BLEED);
+        if strike(&mut c, c_guid.0, &mut store, fx.link(), dmg) {
+            defeated(&c, &mut chronicle, &mut kills);
+            if target.entity == Some(e) {
+                target.attacking = false;
+            }
+        }
+        state.dealt(landed);
+        let reached = skills.train_dealt(*style, landed);
+        announce_level(reached, &mut fx, &mut chronicle, hero_e);
     }
 }
 
@@ -494,7 +630,7 @@ pub(super) fn creature_attacks(
     if state.dead() {
         return;
     }
-    let (defence, armor) = (skills.level(Skill::Defence), worn.armor());
+    let (defence, armor, shield) = (skills.level(Skill::Defence), worn.armor(), worn.shield());
     for (e, c_guid, tf, mut c) in &mut creatures {
         if c.mode != Mode::Chase {
             continue;
@@ -505,26 +641,26 @@ pub(super) fn creature_attacks(
             continue;
         }
         c.swing_t = c.attack_s;
-        let (raw, crit) = roll(&mut rng, c.damage);
-        let dmg = (raw * (1.0 - mitigation(defence, armor, c.level))).max(1.0);
-        state.hp -= dmg;
         state.calm_t = 0.0;
         benilla_app::host::index_local(&mut commands, c_guid.0, e);
-        fx.melee_swing(e, c_guid.0, hero_e, hero_guid.0, dmg, crit);
-        fx.number(hero_e, dmg, crit, units::COLOR_HURT);
+        let blocked = hero_blocks(rng.unit(), shield, &mut state.effects);
+        if blocked {
+            fx.avoid(hero_e, "Block");
+        } else {
+            let (raw, crit) = roll(&mut rng, c.damage);
+            let dmg = (raw * (1.0 - mitigation(defence, armor, c.level))).max(1.0);
+            state.hp -= dmg;
+            fx.melee_swing(e, c_guid.0, hero_e, hero_guid.0, dmg, crit);
+            fx.number(hero_e, dmg, crit, units::COLOR_HURT);
+            state.took(dmg);
+            let reached = skills.train_taken(dmg);
+            announce_level(reached, &mut fx, &mut chronicle, hero_e);
+        }
         // Auto-retaliate: with nothing to fight and nowhere to go, fight back.
         if target.entity.is_none() || (!target.attacking && order.0.is_none()) {
             target.engage(e);
             order.0 = None;
         }
-        train(
-            &mut skills,
-            &mut fx,
-            &mut chronicle,
-            hero_e,
-            Skill::Defence,
-            dmg,
-        );
         if state.hp <= 0.0 {
             break;
         }
@@ -602,12 +738,16 @@ pub(super) fn hero_vitals(
     } else if state.hp <= 0.0 {
         state.hp = 0.0;
         state.dead_t = Some(0.0);
+        state.resource = 0.0;
+        state.effects.clear();
         target.clear();
         order.0 = None;
         chronicle.say("You have been slain.", 0xFF6A5A);
         units::signal_death(link.as_deref(), guid.0, &mut store, state.max_hp);
     } else {
         state.calm_t += dt;
+        let (kit, calm) = (state.kit, state.calm_t >= REGEN_DELAY);
+        state.resource = kit.after_time(state.resource, dt, calm);
         if state.calm_t >= REGEN_DELAY && state.hp < state.max_hp {
             state.hp = (state.hp + state.max_hp * REGEN_RATE * dt).min(state.max_hp);
         }
@@ -619,23 +759,32 @@ pub(super) fn hero_vitals(
 mod tests {
     use super::*;
 
-    fn unlocked_ability(cooldown: f32, left: f32) -> Ability {
-        Ability {
-            skill: Skill::HeroicStrike,
-            spell: 78,
-            key: KeyCode::Digit1,
-            key_label: "1",
-            cooldown,
-            left,
-            pressed: false,
-            buffer_t: 0.0,
-            unlocked: true,
-        }
+    fn unlocked_ability(left: f32) -> Ability {
+        let mut a = Ability::new(abilities::book().ability("heroic_strike").unwrap());
+        a.left = left;
+        a.unlocked = true;
+        a
+    }
+
+    #[test]
+    fn the_bar_holds_four_abilities_on_keys_one_to_four() {
+        let state = HeroState::default();
+        let keys: Vec<_> = state.abilities.iter().map(|a| a.key).collect();
+        assert_eq!(
+            keys,
+            [
+                KeyCode::Digit1,
+                KeyCode::Digit2,
+                KeyCode::Digit3,
+                KeyCode::Digit4
+            ]
+        );
+        assert!(state.abilities.iter().all(|a| !a.unlocked && a.left == 0.0));
     }
 
     #[test]
     fn ready_ability_fires_immediately_on_press() {
-        let mut a = unlocked_ability(6.0, 0.0);
+        let mut a = unlocked_ability(0.0);
         a.press();
         assert_eq!(a.step(0.016, false), (true, true));
         assert!(!a.is_buffered());
@@ -643,7 +792,7 @@ mod tests {
 
     #[test]
     fn buffered_press_within_window_fires_when_cooldown_ends() {
-        let mut a = unlocked_ability(6.0, 0.15);
+        let mut a = unlocked_ability(0.15);
         a.press();
         assert_eq!(a.step(0.05, false), (false, true));
         assert!(a.is_buffered());
@@ -655,7 +804,7 @@ mod tests {
 
     #[test]
     fn buffered_press_at_exact_boundary_fires_when_cooldown_ends() {
-        let mut a = unlocked_ability(6.0, INPUT_BUFFER_S);
+        let mut a = unlocked_ability(INPUT_BUFFER_S);
         a.press();
         assert_eq!(a.step(0.05, false), (false, true));
         assert_eq!(a.step(0.05, false), (false, false));
@@ -665,7 +814,7 @@ mod tests {
 
     #[test]
     fn press_before_buffer_window_expires_without_firing() {
-        let mut a = unlocked_ability(6.0, 0.25);
+        let mut a = unlocked_ability(0.25);
         a.press();
         for _ in 0..4 {
             let (fire, _) = a.step(0.05, false);
@@ -677,14 +826,18 @@ mod tests {
 
     #[test]
     fn hitch_frame_fires_buffered_press_when_crossing_zero() {
-        let mut a = unlocked_ability(6.0, 0.18);
+        let mut a = unlocked_ability(0.18);
         a.press();
         assert_eq!(a.step(0.25, false), (true, true));
     }
 
     #[test]
     fn unpressed_ability_never_fires_on_its_own() {
-        let mut a = unlocked_ability(6.0, 0.1);
+        let mut a = unlocked_ability(0.1);
+        for _ in 0..10 {
+            assert_eq!(a.step(0.05, false), (false, false));
+        }
+        // Not even a ready one: only a press fires an ability.
         for _ in 0..10 {
             assert_eq!(a.step(0.05, false), (false, false));
         }
@@ -692,16 +845,74 @@ mod tests {
 
     #[test]
     fn locked_or_dead_clears_buffer_without_firing() {
-        let mut locked = unlocked_ability(6.0, 0.05);
+        let mut locked = unlocked_ability(0.05);
         locked.unlocked = false;
         locked.press();
         assert_eq!(locked.step(0.05, false), (false, true));
         assert!(!locked.is_buffered());
 
-        let mut dying = unlocked_ability(6.0, 0.1);
+        let mut dying = unlocked_ability(0.1);
         dying.press();
         assert_eq!(dying.step(0.05, true), (false, true));
         assert!(!dying.is_buffered());
         assert_eq!(dying.step(0.05, false), (false, false));
+    }
+
+    #[test]
+    fn a_refusal_is_told_once_a_second() {
+        let mut a = unlocked_ability(0.0);
+        let mut chronicle = Chronicle::default();
+        a.refuse(&mut chronicle, "once".into());
+        a.refuse(&mut chronicle, "twice".into());
+        assert_eq!(a.quiet_t, REFUSAL_QUIET_S);
+        a.step(REFUSAL_QUIET_S + 0.1, false);
+        assert_eq!(a.quiet_t, 0.0);
+    }
+
+    /// A dodge by the creature and a block by the hero each open the window Revenge needs.
+    #[test]
+    fn a_dodge_or_a_block_opens_the_window() {
+        let revenge = abilities::book().ability("revenge").unwrap();
+
+        let mut hero = Effects::default();
+        assert!(!creature_dodges(0.5, &mut hero), "a hit does not");
+        assert_eq!(revenge.missing(&hero), Some(Effect::Opening));
+        assert!(creature_dodges(0.0, &mut hero));
+        assert_eq!(revenge.missing(&hero), None, "the dodge opened it");
+        hero.tick(crate::effects::OPENING_S + 0.1);
+        assert_eq!(
+            revenge.missing(&hero),
+            Some(Effect::Opening),
+            "and it closed"
+        );
+
+        assert!(!hero_blocks(0.0, false, &mut hero), "no shield, no block");
+        assert_eq!(revenge.missing(&hero), Some(Effect::Opening));
+        assert!(!hero_blocks(0.9, true, &mut hero), "a hit gets through");
+        assert!(hero_blocks(0.0, true, &mut hero));
+        assert_eq!(revenge.missing(&hero), None, "the block opened it");
+    }
+
+    #[test]
+    fn dodge_and_block_are_five_percent() {
+        assert_eq!(DODGE_CHANCE, 0.05);
+        assert_eq!(BLOCK_CHANCE, 0.05);
+        let mut rng = Rng::seeded(7);
+        let mut hero = Effects::default();
+        let n = 20_000;
+        let dodges = (0..n)
+            .filter(|_| creature_dodges(rng.unit(), &mut hero))
+            .count();
+        assert!((dodges as f32 / n as f32 - 0.05).abs() < 0.01, "{dodges}");
+    }
+
+    #[test]
+    fn strength_sets_the_swing() {
+        let (low, high) = (swing_damage(1, BASE_WEAPON), swing_damage(10, BASE_WEAPON));
+        assert!(
+            (low - 8.2).abs() < 1e-4,
+            "today's first swing is kept: {low}"
+        );
+        assert!(high > low);
     }
 }

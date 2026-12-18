@@ -1,0 +1,80 @@
+# Hearthmoor's kits and abilities. Abilities do not level: they unlock at a skill level, and each
+# one sets up or pays off an effect an earlier one makes (dazed, bleeding, sundered, opening; see
+# effects.rs). Adding a link is a data edit here, with no code.
+#
+# A kit owns the resource its abilities spend. Rage builds from damage the hero deals and takes and
+# fades out of combat; energy regenerates. `max`, `gain_dealt`, `gain_taken` (per point of damage),
+# `decay` and `regen` (per second) shape it. The hero plays the kit named by HERO_KIT.
+#
+# An ability:
+#   slot            the action-bar slot 1-4, which is also its key
+#   unlock          { skill, level }: usable once that skill reaches that level
+#   cooldown        seconds
+#   cost            in the kit's resource, 0 for none
+#   hit             the blow: swing × the hero's swing + flat + per_level × level of `level_skill`
+#   radius          hits everything within this many yards instead of the target alone
+#   applies         effects it sets; a bleed's `power` is the damage it deals over its 12 s
+#   bonus_vs        hits `mult` times as hard on a target that has `effect`
+#   extends         adds `secs` to `effect` on a target that has it
+#   requires_effect usable only while the hero has this effect
+# The button glows while its payoff is ready: a bonus_vs or extends effect on the target, or its
+# requires_effect on the hero.
+
+[[kit]]
+id = "warrior"
+name = "Warrior"
+resource = "rage"
+max = 100.0
+gain_dealt = 0.2
+gain_taken = 0.5
+decay = 1.0
+
+# Heavy hit. Falls on a dazed foe half again as hard, and lengthens a bleed.
+[[ability]]
+key = "heroic_strike"
+name = "Heroic Strike"
+kit = "warrior"
+spell = 78
+slot = 1
+unlock = { skill = "attack", level = 1 }
+cooldown = 6.0
+hit = { swing = 1.4, per_level = 4.0, level_skill = "attack" }
+bonus_vs = [{ effect = "dazed", mult = 1.5 }]
+extends = [{ effect = "bleeding", secs = 3.0 }]
+
+# Strikes the earth: everything within 8 yards is hit and dazed.
+[[ability]]
+key = "thunder_clap"
+name = "Thunder Clap"
+kit = "warrior"
+spell = 6343
+slot = 2
+unlock = { skill = "strength", level = 5 }
+cooldown = 10.0
+hit = { flat = 5.0, per_level = 2.5, level_skill = "strength" }
+radius = 8.0
+applies = [{ effect = "dazed" }]
+
+# Opens a wound: no blow of its own, but 12 s of bleeding.
+[[ability]]
+key = "rend"
+name = "Rend"
+kit = "warrior"
+spell = 772
+slot = 3
+unlock = { skill = "attack", level = 10 }
+cooldown = 8.0
+applies = [{ effect = "bleeding", power = { swing = 1.2, per_level = 3.0, level_skill = "attack" } }]
+
+# The answer to a dodge or a block: only in an Opening, and it hits harder than Heroic Strike.
+[[ability]]
+key = "revenge"
+name = "Revenge"
+kit = "warrior"
+spell = 6572
+slot = 4
+unlock = { skill = "defence", level = 10 }
+cooldown = 5.0
+hit = { swing = 1.6, per_level = 4.0, level_skill = "defence" }
+applies = [{ effect = "dazed" }]
+requires_effect = "opening"

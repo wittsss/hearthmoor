@@ -1,49 +1,49 @@
-//! Skills that level 1–99 by use, RuneScape-style: every hit trains the skill that landed it. The
-//! curve is Hearthmoor's, `40 · (level − 1)^2.2` XP to reach a level. Saved with the rest of the
-//! game by [`super::save`].
+//! Combat skills that level 1–99 by use, RuneScape-style: Attack, Strength and Defence, on
+//! RuneScape's XP curve. Abilities do not level; they unlock at skill levels ([`super::abilities`]).
+//! Saved with the rest of the game by [`super::save`].
+
+use std::sync::LazyLock;
 
 use bevy::prelude::*;
+use serde::Deserialize;
 
 use super::save::SaveFile;
 
 pub(super) const MAX_LEVEL: u32 = 99;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// XP per point of damage, dealt or taken.
+pub(super) const XP_PER_DAMAGE: f32 = 4.0;
+
+/// Room for Ranged and Magic: a new variant goes in [`Skill::ALL`], with its key, name and colour;
+/// the XP array, the save and the skills window follow the list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Skill {
-    /// Auto-attack swings.
-    Melee,
-    /// Blows taken.
+    /// Accuracy; later, weapon unlocks.
+    Attack,
+    /// Maximum hit.
+    Strength,
+    /// Damage taken; later, armour unlocks.
     Defence,
-    /// The Heroic Strike ability.
-    HeroicStrike,
-    /// The Thunder Clap ability.
-    ThunderClap,
 }
 
 impl Skill {
-    pub(super) const ALL: [Skill; 4] = [
-        Skill::Melee,
-        Skill::Defence,
-        Skill::HeroicStrike,
-        Skill::ThunderClap,
-    ];
+    pub(super) const ALL: [Skill; 3] = [Skill::Attack, Skill::Strength, Skill::Defence];
 
     pub(super) fn name(self) -> &'static str {
         match self {
-            Skill::Melee => "Melee",
+            Skill::Attack => "Attack",
+            Skill::Strength => "Strength",
             Skill::Defence => "Defence",
-            Skill::HeroicStrike => "Heroic Strike",
-            Skill::ThunderClap => "Thunder Clap",
         }
     }
 
-    /// The key the save file and the quest content name it by.
+    /// The key the save file, the quest content and the ability data name it by.
     pub(super) fn key(self) -> &'static str {
         match self {
-            Skill::Melee => "melee",
+            Skill::Attack => "attack",
+            Skill::Strength => "strength",
             Skill::Defence => "defence",
-            Skill::HeroicStrike => "heroic_strike",
-            Skill::ThunderClap => "thunder_clap",
         }
     }
 
@@ -54,10 +54,9 @@ impl Skill {
     /// The bar colour, 0xRRGGBB.
     pub(super) fn color(self) -> u32 {
         match self {
-            Skill::Melee => 0xE05A4C,
+            Skill::Attack => 0xE05A4C,
+            Skill::Strength => 0xF2A53A,
             Skill::Defence => 0x5C9BE0,
-            Skill::HeroicStrike => 0xF2A53A,
-            Skill::ThunderClap => 0x9C7CF0,
         }
     }
 
@@ -66,25 +65,66 @@ impl Skill {
     }
 }
 
+/// The stance the hero fights in, which decides the skill that damage dealt trains.
+#[derive(Resource, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum CombatStyle {
+    #[default]
+    Accurate,
+    Aggressive,
+    Defensive,
+}
+
+impl CombatStyle {
+    pub(super) const ALL: [CombatStyle; 3] = [
+        CombatStyle::Accurate,
+        CombatStyle::Aggressive,
+        CombatStyle::Defensive,
+    ];
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            CombatStyle::Accurate => "Accurate",
+            CombatStyle::Aggressive => "Aggressive",
+            CombatStyle::Defensive => "Defensive",
+        }
+    }
+
+    /// The skill damage dealt in this style trains.
+    pub(super) fn skill(self) -> Skill {
+        match self {
+            CombatStyle::Accurate => Skill::Attack,
+            CombatStyle::Aggressive => Skill::Strength,
+            CombatStyle::Defensive => Skill::Defence,
+        }
+    }
+}
+
+/// `xp_for_level(l)`: RuneScape's table. `points(L) = Σ floor(l + 300 · 2^(l/7))` for `l < L`, and
+/// the XP for level `L` is `floor(points / 4)`: 83 for level 2, 1,154 for 10, 13,034,431 for 99.
+static XP_TABLE: LazyLock<[u64; MAX_LEVEL as usize]> = LazyLock::new(|| {
+    let mut table = [0; MAX_LEVEL as usize];
+    let mut points = 0.0_f64;
+    for level in 1..MAX_LEVEL {
+        let l = f64::from(level);
+        points += (l + 300.0 * (l / 7.0).exp2()).floor();
+        table[level as usize] = (points / 4.0).floor() as u64;
+    }
+    table
+});
+
 /// XP needed to reach `level`.
 pub(super) fn xp_for_level(level: u32) -> u64 {
-    if level <= 1 {
-        return 0;
-    }
-    (40.0 * f64::from(level - 1).powf(2.2)).round() as u64
+    XP_TABLE[level.clamp(1, MAX_LEVEL) as usize - 1]
 }
 
 pub(super) fn level_for_xp(xp: u64) -> u32 {
-    let mut l = 1;
-    while l < MAX_LEVEL && xp >= xp_for_level(l + 1) {
-        l += 1;
-    }
-    l
+    // The table's first entry is 0, so there is always a level.
+    XP_TABLE.partition_point(|&needed| needed <= xp) as u32
 }
 
 #[derive(Resource)]
 pub(super) struct Skills {
-    xp: [u64; 4],
+    xp: [u64; Skill::ALL.len()],
     /// Changed since the last save.
     pub(super) dirty: bool,
 }
@@ -118,20 +158,24 @@ impl Skills {
         xp_for_level(l + 1).saturating_sub(self.xp(s))
     }
 
+    /// The levels now, to read while the skills are trained.
+    pub(super) fn levels(&self) -> impl Fn(Skill) -> u32 + Copy + use<> {
+        let at = Skill::ALL.map(|s| self.level(s));
+        move |s| at[s.index()]
+    }
+
     pub(super) fn total_level(&self) -> u32 {
         Skill::ALL.iter().map(|s| self.level(*s)).sum()
     }
 
-    /// The hero's combat level: a weighted mix of the skills, as RuneScape's is.
+    /// The hero's combat level: the mean of the combat skills, which starts at 1 and tracks the
+    /// creatures' levels as the zone's do.
     pub(super) fn combat_level(&self) -> u32 {
-        let m = self.level(Skill::Melee) as f32;
-        let d = self.level(Skill::Defence) as f32;
-        let a = (self.level(Skill::HeroicStrike) + self.level(Skill::ThunderClap)) as f32;
-        ((m + d) * 0.4 + a * 0.1).floor().max(1.0) as u32
+        (self.total_level() / Skill::ALL.len() as u32).max(1)
     }
 
     /// Adds XP; the new level when it crossed one.
-    pub(super) fn add(&mut self, s: Skill, amount: f32) -> Option<u32> {
+    pub(super) fn add(&mut self, s: Skill, amount: f32) -> Option<(Skill, u32)> {
         let amount = amount.round().max(0.0) as u64;
         if amount == 0 {
             return None;
@@ -141,11 +185,21 @@ impl Skills {
         self.xp[i] = self.xp[i].saturating_add(amount);
         self.dirty = true;
         let after = self.level(s);
-        (after > before).then_some(after)
+        (after > before).then_some((s, after))
+    }
+
+    /// Damage the hero dealt trains the style's skill.
+    pub(super) fn train_dealt(&mut self, style: CombatStyle, damage: f32) -> Option<(Skill, u32)> {
+        self.add(style.skill(), damage * XP_PER_DAMAGE)
+    }
+
+    /// Damage the hero took trains Defence.
+    pub(super) fn train_taken(&mut self, damage: f32) -> Option<(Skill, u32)> {
+        self.add(Skill::Defence, damage * XP_PER_DAMAGE)
     }
 
     pub(super) fn from_save(save: &SaveFile) -> Self {
-        let mut xp = [0; 4];
+        let mut xp = [0; Skill::ALL.len()];
         for s in Skill::ALL {
             xp[s.index()] = save.xp.get(s.key()).copied().unwrap_or(0);
         }
@@ -164,12 +218,20 @@ impl Skills {
 mod tests {
     use super::*;
 
+    fn blank() -> Skills {
+        Skills {
+            xp: [0; Skill::ALL.len()],
+            dirty: false,
+        }
+    }
+
     #[test]
     fn keys_round_trip() {
         for s in Skill::ALL {
             assert_eq!(Skill::from_key(s.key()), Some(s));
         }
         assert_eq!(Skill::from_key("fishing"), None);
+        assert_eq!(Skill::from_key("melee"), None, "the old key is gone");
     }
 
     #[test]
@@ -180,14 +242,28 @@ mod tests {
         a.write_save(&mut save);
         let b = Skills::from_save(&save);
         assert_eq!(b.xp(Skill::Defence), 500);
-        assert_eq!(b.xp(Skill::Melee), 0);
+        assert_eq!(b.xp(Skill::Attack), 0);
+    }
+
+    /// RuneScape's table: the known values.
+    #[test]
+    fn the_xp_table_is_runescapes() {
+        assert_eq!(xp_for_level(1), 0);
+        assert_eq!(xp_for_level(2), 83);
+        assert_eq!(xp_for_level(3), 174);
+        assert_eq!(xp_for_level(5), 388);
+        assert_eq!(xp_for_level(10), 1_154);
+        assert_eq!(xp_for_level(50), 101_333);
+        assert_eq!(xp_for_level(99), 13_034_431);
     }
 
     #[test]
     fn the_curve_starts_at_one_and_caps_at_ninety_nine() {
         assert_eq!(level_for_xp(0), 1);
-        assert_eq!(level_for_xp(xp_for_level(2) - 1), 1);
-        assert_eq!(level_for_xp(xp_for_level(2)), 2);
+        assert_eq!(level_for_xp(82), 1);
+        assert_eq!(level_for_xp(83), 2);
+        assert_eq!(level_for_xp(13_034_430), 98);
+        assert_eq!(level_for_xp(13_034_431), 99);
         assert_eq!(level_for_xp(u64::MAX / 2), MAX_LEVEL);
         // Strictly increasing, so every level is reachable.
         for l in 2..=MAX_LEVEL {
@@ -197,13 +273,50 @@ mod tests {
 
     #[test]
     fn adding_xp_reports_a_level_up_once() {
-        let mut s = Skills {
-            xp: [0; 4],
-            dirty: false,
-        };
-        assert_eq!(s.add(Skill::Melee, 10.0), None);
-        assert_eq!(s.add(Skill::Melee, xp_for_level(3) as f32), Some(3));
+        let mut s = blank();
+        assert_eq!(s.add(Skill::Attack, 10.0), None);
+        assert_eq!(
+            s.add(Skill::Attack, xp_for_level(3) as f32),
+            Some((Skill::Attack, 3))
+        );
         assert_eq!(s.level(Skill::Defence), 1, "other skills untouched");
         assert!(s.dirty);
+    }
+
+    /// Each style sends the damage it deals, 4 XP a point, to its own skill and no other.
+    #[test]
+    fn a_style_routes_damage_xp_to_its_skill() {
+        for (style, skill) in [
+            (CombatStyle::Accurate, Skill::Attack),
+            (CombatStyle::Aggressive, Skill::Strength),
+            (CombatStyle::Defensive, Skill::Defence),
+        ] {
+            assert_eq!(style.skill(), skill);
+            let mut s = blank();
+            s.train_dealt(style, 10.0);
+            for other in Skill::ALL {
+                let want = if other == skill { 40 } else { 0 };
+                assert_eq!(s.xp(other), want, "{style:?} -> {other:?}");
+            }
+        }
+        assert_eq!(CombatStyle::default(), CombatStyle::Accurate);
+    }
+
+    #[test]
+    fn damage_taken_trains_defence_whatever_the_style() {
+        let mut s = blank();
+        s.train_taken(5.0);
+        assert_eq!(s.xp(Skill::Defence), 20);
+        assert_eq!(s.xp(Skill::Attack) + s.xp(Skill::Strength), 0);
+    }
+
+    #[test]
+    fn combat_level_starts_at_one() {
+        let mut s = blank();
+        assert_eq!(s.combat_level(), 1);
+        for skill in Skill::ALL {
+            s.add(skill, xp_for_level(6) as f32);
+        }
+        assert_eq!(s.combat_level(), 6);
     }
 }
