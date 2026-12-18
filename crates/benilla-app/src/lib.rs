@@ -63,6 +63,8 @@ mod game_plugins;
 mod glue_session;
 mod go_anim;
 mod go_templates;
+/// Hearthmoor: the server-less top-down RPG the `hearthmoor` launcher boots.
+mod hearthmoor;
 #[cfg(feature = "dev")]
 mod hover_log;
 mod item_lane;
@@ -224,6 +226,13 @@ pub fn run_with(build: BuildId, extend: impl FnOnce(&mut App)) -> AppExit {
     launch(build, Some(Box::new(extend)))
 }
 
+/// Hearthmoor: the client booted server-less into the top-down RPG of [`hearthmoor`], called by
+/// the `hearthmoor` launcher.
+pub fn run_hearthmoor(build: BuildId) -> AppExit {
+    hearthmoor::ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+    launch(build, None)
+}
+
 /// The state folder, `benilla-config/`, where a crate on top keeps its own files: an addon it ships
 /// goes in its `AddOns/`, where benilla finds addons and their art and fonts. `None` when
 /// persistence is off (a capture run, or no executable path), and it may not exist yet. A dev
@@ -331,6 +340,11 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
     // With `$WOW_CAPTURE` set the app runs a deterministic, server-less capture (net off, so no
     // NPCs stream in) and exits.
     let capturing = run_mode::scenario_active();
+    // Hearthmoor runs server-less too, on its zone's map; `world_map` reads `$WOW_MAP` at `Startup`.
+    let hearthmoor = hearthmoor::active();
+    if hearthmoor {
+        std::env::set_var("WOW_MAP", hearthmoor::start_map().to_string());
+    }
     // Every instrumented run, captures and live probes, opens in the background so it never takes
     // over a person's screen; `WOW_BG` overrides.
     let background = benilla_world::bgwin::background_run();
@@ -361,7 +375,7 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
     // (`embedded://benilla_app/shaders/…`), so no build-machine path reaches the binary.
 
     app.add_plugins(benilla_world::boot::tuned_default_plugins(Window {
-        title: "benilla".into(),
+        title: if hearthmoor { "Hearthmoor" } else { "benilla" }.into(),
         // Born in the player's display mode (`gxWindow` read straight off `config.toml`) rather
         // than flipped into it at `Startup`, which would flash on every launch and, under
         // gamescope, spend the first second in the input state fullscreen is meant to end.
@@ -450,9 +464,16 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
     // The game as one group on top of the engine; `game_plugins.rs` has its members, its
     // load-bearing ordering edges and the test that builds it headless.
     .add_plugins(game_plugins::GamePlugins {
-        connect: !capturing,
-        start: run_mode::start_state(),
+        connect: !capturing && !hearthmoor,
+        start: if hearthmoor {
+            client_state::ClientState::InWorld
+        } else {
+            run_mode::start_state()
+        },
     });
+    if hearthmoor {
+        app.add_plugins(hearthmoor::HearthmoorPlugin);
+    }
 
     // benilla-assets' loaders go into the live `AssetServer`, so they register after `AssetPlugin`.
     benilla_assets::register_asset_loaders(&mut app);

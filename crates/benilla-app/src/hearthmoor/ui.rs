@@ -1,0 +1,520 @@
+//! The interface, in Hearthmoor's dark-and-gold style and the client's own font: the skills
+//! panel, the hero's health and action bar, the target frame and the chronicle.
+
+use bevy::ecs::system::SystemParam;
+use bevy::prelude::*;
+
+use super::combat::{HeroState, Target};
+use super::creatures::Creature;
+use super::data::Zone;
+use super::skills::{Skill, Skills};
+
+const PANEL: u32 = 0x18110B;
+const PANEL_ALPHA: f32 = 0.86;
+const EDGE: u32 = 0x8A6A3A;
+const GOLD: u32 = 0xF2CF6B;
+const TEXT: u32 = 0xE8DFCF;
+const DIM: u32 = 0x9A8F80;
+const BAR_BG: u32 = 0x0B0806;
+const HEALTH: u32 = 0x3FB04A;
+const ENEMY_HEALTH: u32 = 0xC8382E;
+/// Lines the chronicle keeps on screen.
+const CHRONICLE_LINES: usize = 9;
+
+fn rgb(hex: u32) -> Color {
+    Color::srgb_u8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+fn panel_color() -> Color {
+    rgb(PANEL).with_alpha(PANEL_ALPHA)
+}
+
+/// The running log on the right: kills, level-ups, deaths.
+#[derive(Resource, Default)]
+pub(super) struct Chronicle {
+    lines: std::collections::VecDeque<(String, u32)>,
+    changed: bool,
+}
+
+impl Chronicle {
+    pub(super) fn say(&mut self, text: impl Into<String>, color: u32) {
+        let text = text.into();
+        info!("chronicle: {text}");
+        self.lines.push_back((text, color));
+        while self.lines.len() > CHRONICLE_LINES {
+            self.lines.pop_front();
+        }
+        self.changed = true;
+    }
+}
+
+/// A node the world must not take clicks through.
+#[derive(Component)]
+pub(super) struct Blocks;
+
+/// Is the pointer over the interface? Clicks and the wheel there are the UI's, not the world's.
+#[derive(SystemParam)]
+pub(super) struct OverUi<'w, 's> {
+    nodes: Query<'w, 's, &'static Interaction, With<Blocks>>,
+}
+
+impl OverUi<'_, '_> {
+    pub(super) fn any(&self) -> bool {
+        self.nodes.iter().any(|i| *i != Interaction::None)
+    }
+}
+
+#[derive(Component)]
+pub(super) struct HeaderText;
+#[derive(Component)]
+pub(super) struct SkillLevel(usize);
+#[derive(Component)]
+pub(super) struct SkillFill(usize);
+#[derive(Component)]
+pub(super) struct SkillXp(usize);
+#[derive(Component)]
+pub(super) struct HpFill;
+#[derive(Component)]
+pub(super) struct HpText;
+#[derive(Component)]
+pub(super) struct SlotButton(usize);
+#[derive(Component)]
+pub(super) struct SlotCooldown(usize);
+#[derive(Component)]
+pub(super) struct SlotLevel(usize);
+#[derive(Component)]
+pub(super) struct SlotAuto(usize);
+#[derive(Component)]
+pub(super) struct TargetRoot;
+#[derive(Component)]
+pub(super) struct TargetName;
+#[derive(Component)]
+pub(super) struct TargetFill;
+#[derive(Component)]
+pub(super) struct TargetHp;
+#[derive(Component)]
+pub(super) struct ChronicleLine(usize);
+
+fn text(font: &Handle<Font>, s: impl Into<String>, size: f32, color: u32) -> impl Bundle {
+    (
+        Text::new(s),
+        TextFont {
+            font: font.clone(),
+            font_size: size,
+            ..default()
+        },
+        TextColor(rgb(color)),
+        TextShadow {
+            offset: Vec2::splat(1.0),
+            color: Color::BLACK,
+        },
+    )
+}
+
+fn panel(node: Node) -> impl Bundle {
+    (
+        Node {
+            border: UiRect::all(Val::Px(1.0)),
+            ..node
+        },
+        BackgroundColor(panel_color()),
+        BorderColor::all(rgb(EDGE)),
+        Interaction::default(),
+        Blocks,
+    )
+}
+
+/// A bar: a dark track holding a fill whose width is the share.
+fn bar(height: f32, fill: u32, marker: impl Bundle) -> impl Bundle {
+    (
+        Node {
+            width: Val::Percent(100.0),
+            height: Val::Px(height),
+            border: UiRect::all(Val::Px(1.0)),
+            ..default()
+        },
+        BackgroundColor(rgb(BAR_BG)),
+        BorderColor::all(rgb(EDGE).with_alpha(0.6)),
+        children![(
+            Node {
+                width: Val::Percent(0.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+            BackgroundColor(rgb(fill)),
+            marker,
+        )],
+    )
+}
+
+pub(super) fn setup(
+    mut commands: Commands,
+    assets: Res<AssetServer>,
+    zone: Res<Zone>,
+    state: Res<HeroState>,
+) {
+    let font: Handle<Font> = assets.load("mpq://Fonts/FRIZQT__.TTF");
+    let f = &font;
+
+    // Header, top left.
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(16.0),
+            top: Val::Px(10.0),
+            flex_direction: FlexDirection::Column,
+            ..default()
+        },
+        GlobalZIndex(300),
+        children![
+            text(f, "HEARTHMOOR", 28.0, GOLD),
+            (text(f, zone.0.name.clone(), 15.0, DIM), HeaderText),
+        ],
+    ));
+
+    // Skills panel, left.
+    let mut skills_panel = commands.spawn((
+        panel(Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(14.0),
+            top: Val::Px(74.0),
+            width: Val::Px(250.0),
+            padding: UiRect::all(Val::Px(12.0)),
+            row_gap: Val::Px(10.0),
+            flex_direction: FlexDirection::Column,
+            ..default()
+        }),
+        GlobalZIndex(300),
+    ));
+    skills_panel.with_children(|p| {
+        p.spawn(text(f, "SKILLS", 18.0, GOLD));
+        for (i, skill) in Skill::ALL.iter().enumerate() {
+            p.spawn(Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(3.0),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn(Node {
+                    justify_content: JustifyContent::SpaceBetween,
+                    ..default()
+                })
+                .with_children(|line| {
+                    line.spawn(text(f, skill.name(), 15.0, TEXT));
+                    line.spawn((text(f, "Lv 1", 15.0, GOLD), SkillLevel(i)));
+                });
+                row.spawn(bar(7.0, skill.color(), SkillFill(i)));
+                row.spawn((text(f, "", 11.0, DIM), SkillXp(i)));
+            });
+        }
+        p.spawn(text(
+            f,
+            "Click: walk / fight   Tab: next foe\n1, 2: abilities   Shift+1/2: auto-cast\nWheel: zoom   Q/E or middle-drag: turn",
+            11.0,
+            DIM,
+        ));
+    });
+
+    // Health and action bar, bottom centre.
+    let mut bottom = commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: Val::Px(18.0),
+            left: Val::Percent(50.0),
+            margin: UiRect::left(Val::Px(-170.0)),
+            width: Val::Px(340.0),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            row_gap: Val::Px(8.0),
+            ..default()
+        },
+        GlobalZIndex(300),
+    ));
+    bottom.with_children(|p| {
+        p.spawn(panel(Node {
+            width: Val::Percent(100.0),
+            padding: UiRect::all(Val::Px(6.0)),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(3.0),
+            ..default()
+        }))
+        .with_children(|hp| {
+            hp.spawn(bar(14.0, HEALTH, HpFill));
+            hp.spawn((text(f, "", 12.0, TEXT), HpText));
+        });
+        p.spawn(Node {
+            column_gap: Val::Px(10.0),
+            ..default()
+        })
+        .with_children(|slots| {
+            for (i, a) in state.abilities.iter().enumerate() {
+                slots
+                    .spawn((
+                        Button,
+                        panel(Node {
+                            width: Val::Px(150.0),
+                            height: Val::Px(58.0),
+                            padding: UiRect::all(Val::Px(6.0)),
+                            flex_direction: FlexDirection::Column,
+                            justify_content: JustifyContent::SpaceBetween,
+                            overflow: Overflow::clip(),
+                            ..default()
+                        }),
+                        SlotButton(i),
+                    ))
+                    .with_children(|s| {
+                        // The cooldown sweep: a shade that drains from the top.
+                        s.spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: Val::Px(0.0),
+                                right: Val::Px(0.0),
+                                bottom: Val::Px(0.0),
+                                height: Val::Percent(0.0),
+                                ..default()
+                            },
+                            BackgroundColor(Color::BLACK.with_alpha(0.62)),
+                            SlotCooldown(i),
+                        ));
+                        s.spawn(Node {
+                            justify_content: JustifyContent::SpaceBetween,
+                            ..default()
+                        })
+                        .with_children(|l| {
+                            l.spawn(text(f, format!("[{}]", a.key_label), 13.0, DIM));
+                            l.spawn((text(f, "", 11.0, GOLD), SlotAuto(i)));
+                        });
+                        s.spawn(text(f, a.skill.name(), 15.0, TEXT));
+                        s.spawn((text(f, "Lv 1", 12.0, GOLD), SlotLevel(i)));
+                    });
+            }
+        });
+    });
+
+    // Target frame, top centre.
+    commands.spawn((
+        panel(Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(14.0),
+            left: Val::Percent(50.0),
+            margin: UiRect::left(Val::Px(-150.0)),
+            width: Val::Px(300.0),
+            padding: UiRect::all(Val::Px(8.0)),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(4.0),
+            display: Display::None,
+            ..default()
+        }),
+        GlobalZIndex(300),
+        TargetRoot,
+        children![
+            (text(f, "", 16.0, GOLD), TargetName),
+            bar(12.0, ENEMY_HEALTH, TargetFill),
+            (text(f, "", 12.0, TEXT), TargetHp),
+        ],
+    ));
+
+    // Chronicle, right.
+    let mut log = commands.spawn((
+        panel(Node {
+            position_type: PositionType::Absolute,
+            right: Val::Px(14.0),
+            bottom: Val::Px(18.0),
+            width: Val::Px(320.0),
+            padding: UiRect::all(Val::Px(12.0)),
+            row_gap: Val::Px(4.0),
+            flex_direction: FlexDirection::Column,
+            ..default()
+        }),
+        GlobalZIndex(300),
+    ));
+    log.with_children(|p| {
+        p.spawn(text(f, "CHRONICLE", 18.0, GOLD));
+        for i in 0..CHRONICLE_LINES {
+            p.spawn((text(f, "", 13.0, TEXT), ChronicleLine(i)));
+        }
+    });
+}
+
+/// A left click presses an ability slot; a right click flips its auto-cast.
+pub(super) fn action_clicks(
+    mouse: Res<ButtonInput<MouseButton>>,
+    slots: Query<(&Interaction, &SlotButton)>,
+    mut state: ResMut<HeroState>,
+) {
+    for (interaction, slot) in &slots {
+        let Some(a) = state.abilities.get_mut(slot.0) else {
+            continue;
+        };
+        match interaction {
+            Interaction::Pressed if mouse.just_pressed(MouseButton::Left) => a.pressed = true,
+            Interaction::Hovered | Interaction::Pressed
+                if mouse.just_pressed(MouseButton::Right) =>
+            {
+                a.autocast = !a.autocast;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[allow(clippy::type_complexity)] // one Bevy system's disjoint text queries
+pub(super) fn refresh_skills(
+    skills: Res<Skills>,
+    zone: Res<Zone>,
+    mut header: Query<&mut Text, With<HeaderText>>,
+    mut levels: Query<(&mut Text, &SkillLevel), Without<HeaderText>>,
+    mut xps: Query<(&mut Text, &SkillXp), (Without<HeaderText>, Without<SkillLevel>)>,
+    mut fills: Query<(&mut Node, &SkillFill)>,
+) {
+    if !skills.is_changed() {
+        return;
+    }
+    for mut t in &mut header {
+        t.0 = format!(
+            "{}  ·  Combat level {}  ·  Total level {}",
+            zone.0.name,
+            skills.combat_level(),
+            skills.total_level()
+        );
+    }
+    for (mut t, l) in &mut levels {
+        t.0 = format!("Lv {}", skills.level(Skill::ALL[l.0]));
+    }
+    for (mut t, x) in &mut xps {
+        let s = Skill::ALL[x.0];
+        t.0 = if skills.level(s) >= super::skills::MAX_LEVEL {
+            format!("{} xp · max level", thousands(skills.xp(s)))
+        } else {
+            format!(
+                "{} xp · {} to next",
+                thousands(skills.xp(s)),
+                thousands(skills.to_next(s))
+            )
+        };
+    }
+    for (mut n, fill) in &mut fills {
+        n.width = Val::Percent(skills.progress(Skill::ALL[fill.0]) * 100.0);
+    }
+}
+
+#[allow(clippy::type_complexity)] // one Bevy system's disjoint text queries
+pub(super) fn refresh_bar(
+    state: Res<HeroState>,
+    skills: Res<Skills>,
+    mut hp_fill: Query<&mut Node, With<HpFill>>,
+    mut hp_text: Query<&mut Text, With<HpText>>,
+    mut sweeps: Query<(&mut Node, &SlotCooldown), Without<HpFill>>,
+    mut levels: Query<(&mut Text, &SlotLevel), Without<HpText>>,
+    mut autos: Query<(&mut Text, &SlotAuto), (Without<HpText>, Without<SlotLevel>)>,
+    mut edges: Query<(&mut BorderColor, &SlotButton)>,
+) {
+    let share = if state.max_hp > 0.0 {
+        (state.hp / state.max_hp).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    for mut n in &mut hp_fill {
+        n.width = Val::Percent(share * 100.0);
+    }
+    for mut t in &mut hp_text {
+        t.0 = if state.dead() {
+            "Dead".into()
+        } else {
+            format!(
+                "Health {} / {}",
+                state.hp.ceil() as u32,
+                state.max_hp as u32
+            )
+        };
+    }
+    for (mut n, s) in &mut sweeps {
+        let a = &state.abilities[s.0];
+        n.height = Val::Percent((a.left / a.cooldown).clamp(0.0, 1.0) * 100.0);
+    }
+    for (mut t, s) in &mut levels {
+        let skill = state.abilities[s.0].skill;
+        t.0 = format!("Lv {}", skills.level(skill));
+    }
+    for (mut t, s) in &mut autos {
+        t.0 = if state.abilities[s.0].autocast {
+            "AUTO".into()
+        } else {
+            String::new()
+        };
+    }
+    for (mut edge, s) in &mut edges {
+        let c = if state.abilities[s.0].autocast {
+            rgb(GOLD)
+        } else {
+            rgb(EDGE)
+        };
+        *edge = BorderColor::all(c);
+    }
+}
+
+pub(super) fn refresh_target(
+    target: Res<Target>,
+    creatures: Query<&Creature>,
+    mut root: Query<&mut Node, With<TargetRoot>>,
+    mut name: Query<&mut Text, With<TargetName>>,
+    mut hp: Query<&mut Text, (With<TargetHp>, Without<TargetName>)>,
+    mut fill: Query<&mut Node, (With<TargetFill>, Without<TargetRoot>)>,
+) {
+    let c = target.entity.and_then(|e| creatures.get(e).ok());
+    for mut n in &mut root {
+        let want = if c.is_some() {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if n.display != want {
+            n.display = want;
+        }
+    }
+    let Some(c) = c else { return };
+    for mut t in &mut name {
+        t.0 = format!("{}  ·  Level {}", c.name, c.level);
+    }
+    for mut t in &mut hp {
+        t.0 = if c.alive() {
+            format!("{} / {}", c.hp.ceil() as u32, c.max_hp as u32)
+        } else {
+            "Dead".into()
+        };
+    }
+    for mut n in &mut fill {
+        n.width = Val::Percent((c.hp / c.max_hp.max(1.0)).clamp(0.0, 1.0) * 100.0);
+    }
+}
+
+pub(super) fn refresh_chronicle(
+    mut chronicle: ResMut<Chronicle>,
+    mut lines: Query<(&mut Text, &mut TextColor, &ChronicleLine)>,
+) {
+    if !chronicle.changed {
+        return;
+    }
+    chronicle.changed = false;
+    for (mut t, mut color, line) in &mut lines {
+        match chronicle.lines.get(line.0) {
+            Some((s, c)) => {
+                t.0.clone_from(s);
+                color.0 = rgb(*c);
+            }
+            None => t.0.clear(),
+        }
+    }
+}

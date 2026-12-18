@@ -1,0 +1,25 @@
+[package]
+name = "hearthmoor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The Hearthmoor launcher: benilla booted server-less into the Hearthmoor top-down RPG"
+
+[lints]
+workspace = true
+
+[features]
+# As the `benilla` launcher: `--no-default-features` is the player build.
+default = ["dev"]
+dev = ["benilla-app/dev"]
+
+[dependencies]
+benilla-app = { path = "../benilla-app", default-features = false }
+
+[build-dependencies]
+benilla-buildstamp = { path = "../benilla-buildstamp" }
+
+[[bin]]
+name = "hearthmoor"
+path = "src/main.rs"
+test = false

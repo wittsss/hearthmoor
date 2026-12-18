@@ -1,0 +1,467 @@
+//! The fight: the hero's auto-attack on its target, the two abilities (pressed, or left to
+//! auto-cast), the creatures' swings back, deaths, and the XP every blow trains.
+
+use bevy::prelude::*;
+
+use super::creatures::{Creature, Mode, Respawns};
+use super::data::Zone;
+use super::hero::{hero_start, Hero, MoveOrder};
+use super::rng::Rng;
+use super::skills::{Skill, Skills};
+use super::ui::Chronicle;
+use super::units::{self, flat, Fx};
+use crate::net::ObjectStore;
+
+/// Melee reach from the hero's centre to a body's edge, yards.
+pub(super) const MELEE_REACH: f32 = 2.6;
+/// The hero's swing timer, seconds.
+const HERO_SWING_S: f32 = 2.0;
+/// XP per point of damage, RuneScape's 4.
+const XP_PER_DAMAGE: f32 = 4.0;
+/// Seconds out of combat before health comes back, and how fast (share of max per second).
+const REGEN_DELAY: f32 = 5.0;
+const REGEN_RATE: f32 = 0.05;
+/// A corpse lingers this long before it is cleared away.
+const CORPSE_S: f32 = 8.0;
+/// The hero lies dead this long before rising at the zone's start.
+const DEATH_S: f32 = 5.0;
+const CRIT_CHANCE: f32 = 0.05;
+
+/// The hero's selection, and whether it is swinging at it.
+#[derive(Resource, Default)]
+pub(super) struct Target {
+    pub(super) entity: Option<Entity>,
+    pub(super) attacking: bool,
+}
+
+impl Target {
+    pub(super) fn engage(&mut self, e: Entity) {
+        self.entity = Some(e);
+        self.attacking = true;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entity = None;
+        self.attacking = false;
+    }
+}
+
+/// One action-bar ability.
+pub(super) struct Ability {
+    pub(super) skill: Skill,
+    /// The `Spell.dbc` id whose visuals it plays.
+    pub(super) spell: u32,
+    pub(super) key: KeyCode,
+    pub(super) key_label: &'static str,
+    pub(super) cooldown: f32,
+    /// Seconds until it is ready.
+    pub(super) left: f32,
+    /// Fires on its own whenever it can.
+    pub(super) autocast: bool,
+    /// Pressed this frame, waiting for [`cast_abilities`].
+    pub(super) pressed: bool,
+}
+
+#[derive(Resource)]
+pub(super) struct HeroState {
+    pub(super) hp: f32,
+    pub(super) max_hp: f32,
+    swing_t: f32,
+    /// Seconds since the hero last struck or was struck.
+    calm_t: f32,
+    dead_t: Option<f32>,
+    pub(super) abilities: [Ability; 2],
+}
+
+impl Default for HeroState {
+    fn default() -> Self {
+        Self {
+            hp: max_hp(1),
+            max_hp: max_hp(1),
+            swing_t: 0.0,
+            calm_t: REGEN_DELAY,
+            dead_t: None,
+            abilities: [
+                Ability {
+                    skill: Skill::HeroicStrike,
+                    spell: 78,
+                    key: KeyCode::Digit1,
+                    key_label: "1",
+                    cooldown: 6.0,
+                    left: 0.0,
+                    autocast: false,
+                    pressed: false,
+                },
+                Ability {
+                    skill: Skill::ThunderClap,
+                    spell: 6343,
+                    key: KeyCode::Digit2,
+                    key_label: "2",
+                    cooldown: 10.0,
+                    left: 0.0,
+                    autocast: false,
+                    pressed: false,
+                },
+            ],
+        }
+    }
+}
+
+impl HeroState {
+    pub(super) fn dead(&self) -> bool {
+        self.dead_t.is_some()
+    }
+}
+
+const THUNDER_CLAP_RADIUS: f32 = 8.0;
+
+/// Health grows with Defence.
+fn max_hp(defence: u32) -> f32 {
+    80.0 + 12.0 * defence as f32
+}
+
+/// An auto-attack swing grows with Melee.
+fn swing_damage(melee: u32) -> f32 {
+    6.0 + 2.2 * melee as f32
+}
+
+/// Blows land softer with Defence: 1 % per level, at most half.
+fn mitigation(defence: u32) -> f32 {
+    (defence as f32 * 0.01).min(0.5)
+}
+
+/// Trains `skill`, announcing a level reached.
+fn train(
+    skills: &mut Skills,
+    fx: &mut Fx,
+    chronicle: &mut Chronicle,
+    hero: Entity,
+    skill: Skill,
+    damage: f32,
+) {
+    if let Some(level) = skills.add(skill, damage * XP_PER_DAMAGE) {
+        fx.word(
+            hero,
+            format!("{} {level}!", skill.name()),
+            units::COLOR_LEVEL,
+        );
+        chronicle.say(format!("{} reached level {level}!", skill.name()), 0xF2CF6B);
+    }
+}
+
+/// Lands `damage` on a creature; true when it dies of it.
+fn strike(c: &mut Creature, store: &mut ObjectStore, damage: f32) -> bool {
+    c.hp = (c.hp - damage).max(0.0);
+    c.provoke();
+    units::set_health(store, c.hp, c.max_hp);
+    if c.hp <= 0.0 {
+        c.mode = Mode::Dead;
+        c.dead_t = 0.0;
+        return true;
+    }
+    false
+}
+
+/// A roll around `base`: ±15 %, and a crit doubles it.
+fn roll(rng: &mut Rng, base: f32) -> (f32, bool) {
+    let crit = rng.unit() < CRIT_CHANCE;
+    let d = base * rng.range(0.85, 1.15) * if crit { 2.0 } else { 1.0 };
+    (d.max(1.0), crit)
+}
+
+/// 1 and 2 press the abilities; with Shift they flip auto-cast.
+pub(super) fn ability_keys(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<HeroState>) {
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    for a in &mut state.abilities {
+        if keys.just_pressed(a.key) {
+            if shift {
+                a.autocast = !a.autocast;
+            } else {
+                a.pressed = true;
+            }
+        }
+    }
+}
+
+/// The hero swings at its target while it is in reach.
+pub(super) fn hero_attacks(
+    time: Res<Time>,
+    mut rng: ResMut<Rng>,
+    mut state: ResMut<HeroState>,
+    mut target: ResMut<Target>,
+    mut skills: ResMut<Skills>,
+    mut fx: Fx,
+    mut chronicle: ResMut<Chronicle>,
+    hero: Query<(Entity, &Transform), With<Hero>>,
+    mut creatures: Query<(&Transform, &mut Creature, &mut ObjectStore), Without<Hero>>,
+) {
+    let dt = time.delta_secs();
+    state.swing_t = (state.swing_t - dt).max(0.0);
+    let Ok((hero_e, me)) = hero.single() else {
+        return;
+    };
+    if state.dead() || !target.attacking {
+        return;
+    }
+    let Some(e) = target.entity else { return };
+    let Ok((tf, mut c, mut store)) = creatures.get_mut(e) else {
+        target.clear();
+        return;
+    };
+    if !c.alive() {
+        target.attacking = false;
+        return;
+    }
+    let gap = flat(tf.translation - me.translation).length() - c.radius;
+    if gap > MELEE_REACH || state.swing_t > 0.0 {
+        return;
+    }
+    let (dmg, crit) = roll(&mut rng, swing_damage(skills.level(Skill::Melee)));
+    state.swing_t = HERO_SWING_S;
+    state.calm_t = 0.0;
+    fx.swing(hero_e, e, dmg);
+    fx.number(e, dmg, crit, units::COLOR_MELEE);
+    let landed = dmg.min(c.hp);
+    if strike(&mut c, &mut store, dmg) {
+        chronicle.say(
+            format!("You defeated {} (level {}).", c.name, c.level),
+            0xD8D0C0,
+        );
+        target.attacking = false;
+    }
+    train(
+        &mut skills,
+        &mut fx,
+        &mut chronicle,
+        hero_e,
+        Skill::Melee,
+        landed,
+    );
+}
+
+/// Fires the abilities that were pressed, or that auto-cast and can.
+pub(super) fn cast_abilities(
+    time: Res<Time>,
+    mut rng: ResMut<Rng>,
+    mut state: ResMut<HeroState>,
+    mut target: ResMut<Target>,
+    mut skills: ResMut<Skills>,
+    mut fx: Fx,
+    mut chronicle: ResMut<Chronicle>,
+    hero: Query<(Entity, &Transform), With<Hero>>,
+    mut creatures: Query<(Entity, &Transform, &mut Creature, &mut ObjectStore), Without<Hero>>,
+) {
+    let dt = time.delta_secs();
+    for a in &mut state.abilities {
+        a.left = (a.left - dt).max(0.0);
+    }
+    let Ok((hero_e, me)) = hero.single() else {
+        return;
+    };
+    let dead = state.dead();
+    for i in 0..state.abilities.len() {
+        let (skill, spell, pressed, auto, left, cooldown) = {
+            let a = &state.abilities[i];
+            (a.skill, a.spell, a.pressed, a.autocast, a.left, a.cooldown)
+        };
+        state.abilities[i].pressed = false;
+        if dead || left > 0.0 || !(pressed || (auto && target.attacking)) {
+            continue;
+        }
+        let level = skills.level(skill);
+        // Who it lands on.
+        let hits: Vec<Entity> = match skill {
+            Skill::ThunderClap => creatures
+                .iter()
+                .filter(|(_, tf, c, _)| {
+                    c.alive()
+                        && flat(tf.translation - me.translation).length() - c.radius
+                            <= THUNDER_CLAP_RADIUS
+                })
+                .map(|(e, ..)| e)
+                .collect(),
+            _ => target
+                .entity
+                .filter(|e| {
+                    creatures.get(*e).is_ok_and(|(_, tf, c, _)| {
+                        c.alive()
+                            && flat(tf.translation - me.translation).length() - c.radius
+                                <= MELEE_REACH
+                    })
+                })
+                .into_iter()
+                .collect(),
+        };
+        if hits.is_empty() {
+            if pressed {
+                chronicle.say(format!("{}: nothing in reach.", skill.name()), 0x9A8F80);
+            }
+            continue;
+        }
+        state.abilities[i].left = cooldown;
+        state.calm_t = 0.0;
+        fx.cast(hero_e, spell, &hits);
+        let base = match skill {
+            Skill::ThunderClap => 5.0 + 2.5 * level as f32,
+            _ => swing_damage(skills.level(Skill::Melee)) * 1.4 + 4.0 * level as f32,
+        };
+        let mut trained = 0.0;
+        for e in hits {
+            let Ok((_, _, mut c, mut store)) = creatures.get_mut(e) else {
+                continue;
+            };
+            let (dmg, crit) = roll(&mut rng, base);
+            fx.number(e, dmg, crit, units::COLOR_SPELL);
+            trained += dmg.min(c.hp);
+            if strike(&mut c, &mut store, dmg) {
+                chronicle.say(
+                    format!("You defeated {} (level {}).", c.name, c.level),
+                    0xD8D0C0,
+                );
+                if target.entity == Some(e) {
+                    target.attacking = false;
+                }
+            }
+        }
+        // A clap with nothing selected picks a fight with what it hit.
+        if target.entity.is_none() {
+            if let Some((e, ..)) = creatures
+                .iter()
+                .find(|(_, _, c, _)| c.alive() && c.mode == Mode::Chase)
+            {
+                target.engage(e);
+            }
+        }
+        train(&mut skills, &mut fx, &mut chronicle, hero_e, skill, trained);
+    }
+}
+
+/// The creatures in reach swing back; the hero fights whatever hits it when it has no target.
+pub(super) fn creature_attacks(
+    time: Res<Time>,
+    mut rng: ResMut<Rng>,
+    mut state: ResMut<HeroState>,
+    mut target: ResMut<Target>,
+    mut order: ResMut<MoveOrder>,
+    mut skills: ResMut<Skills>,
+    mut fx: Fx,
+    mut chronicle: ResMut<Chronicle>,
+    hero: Query<(Entity, &Transform), With<Hero>>,
+    mut creatures: Query<(Entity, &Transform, &mut Creature), Without<Hero>>,
+) {
+    let dt = time.delta_secs();
+    let Ok((hero_e, me)) = hero.single() else {
+        return;
+    };
+    if state.dead() {
+        return;
+    }
+    let mitig = mitigation(skills.level(Skill::Defence));
+    for (e, tf, mut c) in &mut creatures {
+        if c.mode != Mode::Chase {
+            continue;
+        }
+        c.swing_t = (c.swing_t - dt).max(0.0);
+        let gap = flat(tf.translation - me.translation).length() - c.radius;
+        if gap > MELEE_REACH || c.swing_t > 0.0 {
+            continue;
+        }
+        c.swing_t = c.attack_s;
+        let (raw, crit) = roll(&mut rng, c.damage);
+        let dmg = (raw * (1.0 - mitig)).max(1.0);
+        state.hp -= dmg;
+        state.calm_t = 0.0;
+        fx.swing(e, hero_e, dmg);
+        fx.number(hero_e, dmg, crit, units::COLOR_HURT);
+        // Auto-retaliate: with nothing to fight and nowhere to go, fight back.
+        if target.entity.is_none() || (!target.attacking && order.0.is_none()) {
+            target.engage(e);
+            order.0 = None;
+        }
+        train(
+            &mut skills,
+            &mut fx,
+            &mut chronicle,
+            hero_e,
+            Skill::Defence,
+            dmg,
+        );
+        if state.hp <= 0.0 {
+            break;
+        }
+    }
+}
+
+/// Clears corpses away and queues their return; drops a target that is gone.
+pub(super) fn reap(
+    time: Res<Time>,
+    mut commands: Commands,
+    mut target: ResMut<Target>,
+    mut respawns: ResMut<Respawns>,
+    mut creatures: Query<(Entity, &mut Creature)>,
+) {
+    let dt = time.delta_secs();
+    for (e, mut c) in &mut creatures {
+        if c.alive() {
+            continue;
+        }
+        c.dead_t += dt;
+        if c.dead_t >= CORPSE_S {
+            respawns.pending.push((c.spawn, c.respawn_s));
+            commands.entity(e).despawn();
+            if target.entity == Some(e) {
+                target.clear();
+            }
+        }
+    }
+    if let Some(e) = target.entity {
+        if creatures.get(e).is_err() {
+            target.clear();
+        }
+    }
+}
+
+/// Health from Defence, regeneration out of combat, death and rising again.
+pub(super) fn hero_vitals(
+    time: Res<Time>,
+    zone: Res<Zone>,
+    skills: Res<Skills>,
+    mut state: ResMut<HeroState>,
+    mut target: ResMut<Target>,
+    mut order: ResMut<MoveOrder>,
+    mut chronicle: ResMut<Chronicle>,
+    mut hero: Query<(&mut Transform, &mut ObjectStore), With<Hero>>,
+) {
+    let dt = time.delta_secs();
+    let max = max_hp(skills.level(Skill::Defence));
+    if (max - state.max_hp).abs() > f32::EPSILON {
+        // A Defence level raises max health and heals the difference.
+        state.hp += (max - state.max_hp).max(0.0);
+        state.max_hp = max;
+    }
+    let Ok((mut tf, mut store)) = hero.single_mut() else {
+        return;
+    };
+    if let Some(t) = state.dead_t.as_mut() {
+        *t += dt;
+        if *t >= DEATH_S {
+            state.dead_t = None;
+            state.hp = state.max_hp;
+            state.calm_t = REGEN_DELAY;
+            tf.translation = hero_start(&zone);
+            chronicle.say("You rise again at the abbey.", 0xA8C8F0);
+        }
+    } else if state.hp <= 0.0 {
+        state.hp = 0.0;
+        state.dead_t = Some(0.0);
+        target.clear();
+        order.0 = None;
+        chronicle.say("You have been slain.", 0xFF6A5A);
+    } else {
+        state.calm_t += dt;
+        if state.calm_t >= REGEN_DELAY && state.hp < state.max_hp {
+            state.hp = (state.hp + state.max_hp * REGEN_RATE * dt).min(state.max_hp);
+        }
+    }
+    units::set_health(&mut store, state.hp, state.max_hp);
+}
