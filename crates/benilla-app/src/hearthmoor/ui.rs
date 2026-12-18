@@ -29,11 +29,13 @@ fn panel_color() -> Color {
     rgb(PANEL).with_alpha(PANEL_ALPHA)
 }
 
-/// The running log on the right: kills, level-ups, deaths.
+/// The running log on the right: kills, level-ups, deaths; and the interface sounds that go with
+/// them ([`play_cues`]).
 #[derive(Resource, Default)]
 pub(super) struct Chronicle {
     lines: std::collections::VecDeque<(String, u32)>,
     changed: bool,
+    cues: Vec<&'static str>,
 }
 
 impl Chronicle {
@@ -45,6 +47,29 @@ impl Chronicle {
             self.lines.pop_front();
         }
         self.changed = true;
+    }
+
+    /// Plays an interface sound, a `SoundEntries` name ([`super::sounds`]).
+    pub(super) fn cue(&mut self, name: &'static str) {
+        if !self.cues.contains(&name) {
+            self.cues.push(name);
+        }
+    }
+}
+
+/// Hands the frame's sounds to the client's `PlaySoundByName` path.
+pub(super) fn play_cues(
+    mut chronicle: ResMut<Chronicle>,
+    sounds: Option<Res<crate::sound::MessageSounds>>,
+) {
+    if chronicle.cues.is_empty() {
+        return;
+    }
+    let cues = std::mem::take(&mut chronicle.cues);
+    if let Some(sounds) = sounds {
+        for c in cues {
+            sounds.push_cue(c);
+        }
     }
 }
 

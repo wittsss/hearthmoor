@@ -8,6 +8,7 @@ use super::hero::Hero;
 use super::npcs::{name_of, Npc};
 use super::quests::{QuestDef, Quests};
 use super::skills::{Skill, Skills};
+use super::sounds;
 use super::ui::{panel, rgb, text, Chronicle, DIM, GOLD, TEXT};
 use super::units::{self, flat, Fx};
 
@@ -352,6 +353,7 @@ fn pay(
                 fx.word(h, format!("{} {level}!", s.name()), units::COLOR_LEVEL);
             }
             chronicle.say(format!("{} reached level {level}!", s.name()), 0xF2CF6B);
+            chronicle.cue(sounds::LEVEL_UP);
         }
     }
     if let Some(s) = q.reward.unlock.as_deref().and_then(Skill::from_key) {
@@ -390,6 +392,7 @@ pub(super) fn dialog_actions(
         _ => true,
     };
     if gone || keys.just_pressed(KeyCode::Escape) {
+        chronicle.cue(sounds::TALK_CLOSE);
         dialog.close();
         return;
     }
@@ -427,10 +430,14 @@ pub(super) fn run(
     };
     match action {
         Action::Show(page) => dialog.show(page),
-        Action::Close => dialog.close(),
+        Action::Close => {
+            chronicle.cue(sounds::TALK_CLOSE);
+            dialog.close();
+        }
         Action::Accept(id) => {
             if quests.accept(&id) {
                 if let Some(q) = quests.book.quest(&id) {
+                    chronicle.cue(sounds::QUEST_ACCEPT);
                     chronicle.say(format!("Quest accepted: {}", q.title), 0xF2CF6B);
                     if q.objective.is_empty() && q.ender != entry {
                         chronicle.say(
@@ -447,6 +454,7 @@ pub(super) fn run(
         Action::Complete(id) => {
             if quests.complete(&id, skills) {
                 if let Some(q) = quests.book.quest(&id) {
+                    chronicle.cue(sounds::QUEST_COMPLETE);
                     chronicle.say(format!("Quest complete: {}", q.title), 0x7CDB6A);
                     if let Some(h) = hero {
                         fx.word(h, "Quest complete!".into(), 0xFF7C_DB6A);
@@ -584,10 +592,12 @@ pub(super) fn track(
                     fx.word(h, shown, 0xFFF2_E6C8);
                 }
                 if item {
+                    chronicle.cue(sounds::LOOT);
                     chronicle.say(format!("Looted: {text}"), 0xC8BEA8);
                 }
             }
             super::quests::Note::Ready { id } => {
+                chronicle.cue(sounds::QUEST_READY);
                 if let Some(q) = quests.book.quest(&id) {
                     chronicle.say(
                         format!("{}: done! Return to {}.", q.title, name_of(&zone, q.ender)),

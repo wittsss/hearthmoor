@@ -52,6 +52,12 @@ teaches one thing:
 | 10 | Brigands in the Vineyard | McBride | Tougher foes | XP |
 | 11 | The Man Behind the Mask | McBride | A boss: Garrick Padfoot | Guardsman's Longsword & Lion-Crest Shield |
 
+A gold label points the way to the nearest thing the quest log wants: a foe to fight, the person to
+hand a finished quest to, or, with nothing taken, someone with a quest to give. It sits over the
+goal when the goal is on screen, and on the screen's edge (« » ^ v) when it is not.
+Quest, loot, level-up and talk sounds are the client's own interface sounds, by `SoundEntries`
+name (`hearthmoor/sounds.rs`).
+
 Gear tiers (`hearthmoor/gear.rs`) add swing damage and block, and change what the hero holds.
 McBride and Llane stand indoors in the database. The content moves them outdoors
 (`npc_place`), because the camera cannot see under the abbey roof.

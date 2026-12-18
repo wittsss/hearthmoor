@@ -330,6 +330,7 @@ pub(super) fn reach_talk(
     mut dialog: ResMut<Dialog>,
     quests: Res<Quests>,
     skills: Res<Skills>,
+    mut chronicle: ResMut<Chronicle>,
     hero: Query<&Transform, With<Hero>>,
     mut npcs: Query<(&mut Transform, &Npc), Without<Hero>>,
 ) {
@@ -344,5 +345,6 @@ pub(super) fn reach_talk(
     talk.0 = None;
     let to_hero = me.translation - tf.translation;
     tf.rotation = Quat::from_rotation_y(units::yaw_toward(to_hero));
+    chronicle.cue(super::sounds::TALK_OPEN);
     dialog.open(e, npc.entry, &npc.name, &quests, &skills);
 }

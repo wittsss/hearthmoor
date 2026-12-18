@@ -165,10 +165,12 @@ pub(super) fn read_input(
     mut target: ResMut<Target>,
     mut order: ResMut<MoveOrder>,
     mut talk: ResMut<TalkOrder>,
+    mut chronicle: ResMut<super::ui::Chronicle>,
 ) {
     if state.dead() {
         return;
     }
+    let before = target.entity;
     let clicked_left = mouse.just_pressed(MouseButton::Left);
     let clicked_right = mouse.just_pressed(MouseButton::Right);
     if (clicked_left || clicked_right) && !over_ui.any() {
@@ -215,6 +217,9 @@ pub(super) fn read_input(
         target.clear();
         order.0 = None;
         talk.0 = None;
+    }
+    if target.entity.is_some() && target.entity != before {
+        chronicle.cue(super::sounds::SELECT_FOE);
     }
 }
 

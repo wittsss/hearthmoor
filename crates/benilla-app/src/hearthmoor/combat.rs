@@ -156,6 +156,7 @@ fn train(
             units::COLOR_LEVEL,
         );
         chronicle.say(format!("{} reached level {level}!", skill.name()), 0xF2CF6B);
+        chronicle.cue(super::sounds::LEVEL_UP);
     }
 }
 

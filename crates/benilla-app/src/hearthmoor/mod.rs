@@ -14,12 +14,14 @@ mod data;
 mod devrun;
 mod dialog;
 mod gear;
+mod guide;
 mod hero;
 mod npcs;
 mod quests;
 mod rng;
 mod save;
 mod skills;
+mod sounds;
 mod ui;
 mod units;
 
@@ -68,11 +70,11 @@ impl Plugin for HearthmoorPlugin {
             .add_plugins(devrun::plugin)
             .add_systems(
                 Startup,
-                (ui::setup, dialog::setup, hero::spawn_hero).chain(),
+                (ui::setup, dialog::setup, guide::setup, hero::spawn_hero).chain(),
             )
             .add_systems(Update, daylight)
             // Last, so it sees an exit asked for anywhere in the frame.
-            .add_systems(Last, save::autosave)
+            .add_systems(Last, (save::autosave, ui::play_cues))
             .add_systems(
                 Update,
                 (
@@ -120,6 +122,7 @@ impl Plugin for HearthmoorPlugin {
                     dialog::draw_dialog,
                     dialog::draw_tracker,
                     npcs::place_labels,
+                    guide::point_the_way,
                 )
                     .after(WorldStage::Input),
             );
