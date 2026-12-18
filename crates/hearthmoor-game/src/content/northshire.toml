@@ -122,7 +122,7 @@ level = 2
 text = """
 A technique you've used once is a technique you don't know. Land Heroic Strike on six foes. Any beast or brigand will do.
 
-Heroic Strike needs a moment to recover after each use. The shade sweeping across its button shows how long. If you'd rather not press it every time, Shift+1 (or right-clicking the button) sets it to strike on its own whenever it's ready."""
+Heroic Strike needs a moment to recover after each use. The shade sweeping across its button shows how long. Your sword arm swings on its own; a technique never does. Press 1 the moment it's ready."""
 progress = "Six strikes, landed true. I'll know if you're counting the misses."
 complete = "Better. Every strike you land trains the technique itself. It grows stronger the more you use it, just as your sword arm does. Here, a pair of gloves. A good grip makes a good strike."
 hint = "Fight anything and press 1 when Heroic Strike is ready."

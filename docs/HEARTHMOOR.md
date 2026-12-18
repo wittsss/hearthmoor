@@ -27,7 +27,6 @@ The save game is `benilla-config/hearthmoor/save.toml`: skill XP and quest progr
 | Left or right click a creature, or Tab | Fight it (auto-attack until it falls) |
 | Left click a person or their name | Walk over and talk |
 | 1, 2 | Heroic Strike, Thunder Clap (once a trainer teaches them) |
-| Shift+1/2, or right-click a slot | Auto-cast on/off |
 | Esc | Stand down / close the talk window |
 | Wheel, Q/E, middle-drag | Zoom, turn the camera |
 | B | The bags (the stock WoW backpack) |
@@ -49,7 +48,7 @@ teaches one thing:
 | 1 | A Watchful Welcome | Deputy Willem | Talking, quest markers | Melee XP |
 | 2 | Wolves at the Treeline | Marshal McBride | Fighting, Tab, health; the bags and wearing gear | Wolfskin Bracers |
 | 3 | Report to the Trainer | McBride → Llane Beshere | Abilities | Heroic Strike |
-| 4 | Steel Discipline | Llane | Cooldowns, auto-cast | Outfitter Gloves |
+| 4 | Steel Discipline | Llane | Cooldowns | Outfitter Gloves |
 | 5 | Pelts for the Tanner | Eagan Peltskinner | Drops | Soft Fur-lined Shoes |
 | 6 | Scrap for the Forge | Janos Hammerknuckle | Weapons and armor | Militia Shortsword |
 | 7 | The Ringing Blow | Llane | Skill levels (Melee 5) | Thunder Clap, Tapered Pants |

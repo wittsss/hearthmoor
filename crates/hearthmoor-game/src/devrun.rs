@@ -17,7 +17,7 @@ use benilla_world::world_point::WorldPoint;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
 
-use super::combat::{HeroState, Target};
+use super::combat::{self, HeroState, Target};
 use super::creatures::{Creature, Mode};
 use super::data::Zone;
 use super::dialog::{self, Action, Dialog, Page};
@@ -353,25 +353,36 @@ fn autoquest(
     }
     bot.reading = 0.0;
 
-    // Abilities: everything learned fires on its own, except a crowd clap, which waits for the
-    // crowd.
+    // Abilities: pressed as a player would, the moment each is ready and a fight is on; a crowd
+    // clap waits for the crowd.
     let crowd = crowd_goal(&quests, &skills);
     let near = creatures
         .iter()
         .filter(|(_, tf, c)| c.alive() && flat(tf.translation - me.translation).length() < 7.5)
         .count() as u32;
+    // A single-target ability waits until the target is in swing reach, as a player's press would.
+    let in_reach = target.attacking
+        && target
+            .entity
+            .and_then(|e| creatures.get(e).ok())
+            .is_some_and(|(_, tf, c)| {
+                flat(tf.translation - me.translation).length() - c.radius <= combat::MELEE_REACH
+            });
     for a in &mut state.abilities {
-        if !a.unlocked {
+        if !a.unlocked || a.left > 0.0 {
             continue;
         }
         match (a.skill, crowd) {
             (Skill::ThunderClap, Some(n)) => {
-                a.autocast = false;
-                if near >= n && a.left <= 0.0 {
+                if near >= n {
                     a.pressed = true;
                 }
             }
-            _ => a.autocast = true,
+            _ => {
+                if in_reach {
+                    a.pressed = true;
+                }
+            }
         }
     }
 

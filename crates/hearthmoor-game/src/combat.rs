@@ -1,5 +1,6 @@
-//! The fight: the hero's auto-attack on its target, the two abilities (pressed, or left to
-//! auto-cast), the creatures' swings back, deaths, and the XP every blow trains.
+//! The fight: the hero's auto-attack on its target (the white swings, the only thing that fires on
+//! its own), the abilities the player presses, the creatures' swings back, deaths, and the XP every
+//! blow trains.
 
 use bevy::prelude::*;
 
@@ -63,8 +64,6 @@ pub(super) struct Ability {
     pub(super) cooldown: f32,
     /// Seconds until it is ready.
     pub(super) left: f32,
-    /// Fires on its own whenever it can.
-    pub(super) autocast: bool,
     /// Pressed this frame, waiting for [`cast_abilities`].
     pub(super) pressed: bool,
     /// Learned from a quest ([`sync_unlocks`]).
@@ -98,7 +97,6 @@ impl Default for HeroState {
                     key_label: "1",
                     cooldown: 6.0,
                     left: 0.0,
-                    autocast: false,
                     pressed: false,
                     unlocked: false,
                 },
@@ -109,7 +107,6 @@ impl Default for HeroState {
                     key_label: "2",
                     cooldown: 10.0,
                     left: 0.0,
-                    autocast: false,
                     pressed: false,
                     unlocked: false,
                 },
@@ -212,16 +209,11 @@ fn roll(rng: &mut Rng, base: f32) -> (f32, bool) {
     (d.max(1.0), crit)
 }
 
-/// 1 and 2 press the abilities; with Shift they flip auto-cast.
+/// 1 and 2 press the abilities. Nothing but the white swing fires on its own.
 pub(super) fn ability_keys(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<HeroState>) {
-    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     for a in &mut state.abilities {
         if keys.just_pressed(a.key) {
-            if shift {
-                a.autocast = !a.autocast && a.unlocked;
-            } else {
-                a.pressed = true;
-            }
+            a.pressed = true;
         }
     }
 }
@@ -232,13 +224,7 @@ pub(super) fn sync_unlocks(quests: Res<Quests>, mut state: ResMut<HeroState>) {
         return;
     }
     for a in &mut state.abilities {
-        let unlocked = quests.unlocked(a.skill);
-        if a.unlocked != unlocked {
-            a.unlocked = unlocked;
-            if !unlocked {
-                a.autocast = false;
-            }
-        }
+        a.unlocked = quests.unlocked(a.skill);
     }
 }
 
@@ -309,7 +295,7 @@ pub(super) fn hero_attacks(
     );
 }
 
-/// Fires the abilities that were pressed, or that auto-cast and can.
+/// Fires the abilities that were pressed.
 pub(super) fn cast_abilities(
     time: Res<Time>,
     mut rng: ResMut<Rng>,
@@ -334,11 +320,9 @@ pub(super) fn cast_abilities(
     let dead = state.dead();
     let weapon = worn.weapon();
     for i in 0..state.abilities.len() {
-        let (skill, spell, pressed, auto, left, cooldown, unlocked) = {
+        let (skill, spell, pressed, left, cooldown, unlocked) = {
             let a = &state.abilities[i];
-            (
-                a.skill, a.spell, a.pressed, a.autocast, a.left, a.cooldown, a.unlocked,
-            )
+            (a.skill, a.spell, a.pressed, a.left, a.cooldown, a.unlocked)
         };
         state.abilities[i].pressed = false;
         if !unlocked {
@@ -350,7 +334,7 @@ pub(super) fn cast_abilities(
             }
             continue;
         }
-        if dead || left > 0.0 || !(pressed || (auto && target.attacking)) {
+        if dead || left > 0.0 || !pressed {
             continue;
         }
         let level = skills.level(skill);

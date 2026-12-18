@@ -39,7 +39,7 @@ end
 if GameMenuButtonLogout then
     GameMenuButtonLogout:Disable()
 end
--- Hearthmoor's own keys: Tab picks a fight, 1 and 2 (and with Shift, auto-cast) the abilities.
+-- Hearthmoor's own keys: Tab picks a fight, 1 and 2 the abilities.
 for _, key in ipairs({ "TAB", "SHIFT-TAB", "CTRL-TAB", "1", "2", "SHIFT-1", "SHIFT-2" }) do
     SetBinding(key)
 end

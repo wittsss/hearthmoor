@@ -111,8 +111,6 @@ pub(super) struct SlotCooldown(usize);
 #[derive(Component)]
 pub(super) struct SlotLevel(usize);
 #[derive(Component)]
-pub(super) struct SlotAuto(usize);
-#[derive(Component)]
 pub(super) struct TargetRoot;
 #[derive(Component)]
 pub(super) struct TargetName;
@@ -242,7 +240,7 @@ pub(super) fn setup(
         }
         p.spawn(text(
             f,
-            "Click: walk / fight / talk   Tab: next foe\n1, 2: abilities   Shift+1/2: auto-cast\nWheel: zoom   Q/E or middle-drag: turn",
+            "Click: walk / fight / talk   Tab: next foe\n1, 2: abilities\nWheel: zoom   Q/E or middle-drag: turn",
             11.0,
             DIM,
         ));
@@ -315,7 +313,6 @@ pub(super) fn setup(
                         })
                         .with_children(|l| {
                             l.spawn(text(f, format!("[{}]", a.key_label), 13.0, DIM));
-                            l.spawn((text(f, "", 11.0, GOLD), SlotAuto(i)));
                         });
                         s.spawn(text(f, a.skill.name(), 15.0, TEXT));
                         s.spawn((text(f, "Lv 1", 12.0, GOLD), SlotLevel(i)));
@@ -369,24 +366,17 @@ pub(super) fn setup(
     });
 }
 
-/// A left click presses an ability slot; a right click flips its auto-cast.
+/// A left click presses an ability slot.
 pub(super) fn action_clicks(
     mouse: Res<ButtonInput<MouseButton>>,
     slots: Query<(&Interaction, &SlotButton)>,
     mut state: ResMut<HeroState>,
 ) {
     for (interaction, slot) in &slots {
-        let Some(a) = state.abilities.get_mut(slot.0) else {
-            continue;
-        };
-        match interaction {
-            Interaction::Pressed if mouse.just_pressed(MouseButton::Left) => a.pressed = true,
-            Interaction::Hovered | Interaction::Pressed
-                if mouse.just_pressed(MouseButton::Right) && a.unlocked =>
-            {
-                a.autocast = !a.autocast;
+        if *interaction == Interaction::Pressed && mouse.just_pressed(MouseButton::Left) {
+            if let Some(a) = state.abilities.get_mut(slot.0) {
+                a.pressed = true;
             }
-            _ => {}
         }
     }
 }
@@ -451,8 +441,6 @@ pub(super) fn refresh_bar(
     mut hp_text: Query<&mut Text, With<HpText>>,
     mut sweeps: Query<(&mut Node, &SlotCooldown), Without<HpFill>>,
     mut levels: Query<(&mut Text, &SlotLevel), Without<HpText>>,
-    mut autos: Query<(&mut Text, &SlotAuto), (Without<HpText>, Without<SlotLevel>)>,
-    mut edges: Query<(&mut BorderColor, &SlotButton)>,
 ) {
     let share = if state.max_hp > 0.0 {
         (state.hp / state.max_hp).clamp(0.0, 1.0)
@@ -490,21 +478,6 @@ pub(super) fn refresh_bar(
         } else {
             "Not yet learned".into()
         };
-    }
-    for (mut t, s) in &mut autos {
-        t.0 = if state.abilities[s.0].autocast {
-            "AUTO".into()
-        } else {
-            String::new()
-        };
-    }
-    for (mut edge, s) in &mut edges {
-        let c = if state.abilities[s.0].autocast {
-            rgb(GOLD)
-        } else {
-            rgb(EDGE)
-        };
-        *edge = BorderColor::all(c);
     }
 }
 
