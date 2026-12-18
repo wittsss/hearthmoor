@@ -64,6 +64,9 @@ impl Plugin for HearthmoorPlugin {
         let zone = data::Zone::load_or_empty();
         let (save, save_lock) = save::read();
         let book = quests::Book::northshire();
+        for missing in zone.unknown_references(&book) {
+            warn!("hearthmoor: quest content: {missing}");
+        }
         let zone_items = data::Zone(zone.0.clone());
         let name = save.name.clone().unwrap_or_else(|| "Recruit".into());
         // Present before `OnEnter(InWorld)`, where the UI lifecycle decides not to load FrameXML.

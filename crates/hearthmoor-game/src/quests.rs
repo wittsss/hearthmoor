@@ -291,6 +291,50 @@ impl Book {
     pub(super) fn quest_npcs(&self) -> impl Iterator<Item = u32> + '_ {
         self.quest.iter().flat_map(|q| [q.giver, q.ender])
     }
+
+    /// Everything the content takes from the zone files: quest givers and turn-ins, greeted and
+    /// placed people, kill targets and drop sources, reward items.
+    pub(super) fn references(&self) -> Vec<Reference> {
+        let mut out = Vec::new();
+        let mut add = |kind, entry, by: String| out.push(Reference { kind, entry, by });
+        for p in &self.npc_place {
+            add(RefKind::Npc, p.entry, format!("npc_place {}", p.entry));
+        }
+        for g in &self.greeting {
+            add(RefKind::Npc, g.entry, format!("greeting {}", g.entry));
+        }
+        for q in &self.quest {
+            add(RefKind::Npc, q.giver, format!("quest {} giver", q.id));
+            add(RefKind::Npc, q.ender, format!("quest {} turn-in", q.id));
+            for foe in q.objective.iter().flat_map(Objective::foes) {
+                add(RefKind::Creature, *foe, format!("quest {} foes", q.id));
+            }
+            for item in &q.reward.items {
+                add(RefKind::Item, *item, format!("quest {} reward", q.id));
+            }
+        }
+        out
+    }
+}
+
+/// A kind of row in the zone files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum RefKind {
+    /// A person (`[[npc]]`), by creature entry.
+    Npc,
+    /// A creature template (`[[creature]]`).
+    Creature,
+    /// An item template (`[[item]]`).
+    Item,
+}
+
+/// One thing the quest content takes from the zone files, and where it says so.
+#[derive(Debug, PartialEq)]
+pub(super) struct Reference {
+    pub(super) kind: RefKind,
+    pub(super) entry: u32,
+    /// "quest welcome giver".
+    pub(super) by: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
