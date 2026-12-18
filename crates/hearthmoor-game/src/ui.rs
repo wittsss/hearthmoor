@@ -109,6 +109,8 @@ pub(super) struct SlotButton(usize);
 #[derive(Component)]
 pub(super) struct SlotCooldown(usize);
 #[derive(Component)]
+pub(super) struct SlotCooldownText(usize);
+#[derive(Component)]
 pub(super) struct SlotLevel(usize);
 #[derive(Component)]
 pub(super) struct TargetRoot;
@@ -313,6 +315,7 @@ pub(super) fn setup(
                         })
                         .with_children(|l| {
                             l.spawn(text(f, format!("[{}]", a.key_label), 13.0, DIM));
+                            l.spawn((text(f, "", 13.0, GOLD), SlotCooldownText(i)));
                         });
                         s.spawn(text(f, a.skill.name(), 15.0, TEXT));
                         s.spawn((text(f, "Lv 1", 12.0, GOLD), SlotLevel(i)));
@@ -375,7 +378,7 @@ pub(super) fn action_clicks(
     for (interaction, slot) in &slots {
         if *interaction == Interaction::Pressed && mouse.just_pressed(MouseButton::Left) {
             if let Some(a) = state.abilities.get_mut(slot.0) {
-                a.pressed = true;
+                a.press();
             }
         }
     }
@@ -439,8 +442,10 @@ pub(super) fn refresh_bar(
     skills: Res<Skills>,
     mut hp_fill: Query<&mut Node, With<HpFill>>,
     mut hp_text: Query<&mut Text, With<HpText>>,
+    mut buttons: Query<(&mut BorderColor, &SlotButton)>,
     mut sweeps: Query<(&mut Node, &SlotCooldown), Without<HpFill>>,
-    mut levels: Query<(&mut Text, &SlotLevel), Without<HpText>>,
+    mut cd_texts: Query<(&mut Text, &SlotCooldownText), Without<HpText>>,
+    mut levels: Query<(&mut Text, &SlotLevel), (Without<HpText>, Without<SlotCooldownText>)>,
 ) {
     let share = if state.max_hp > 0.0 {
         (state.hp / state.max_hp).clamp(0.0, 1.0)
@@ -461,6 +466,17 @@ pub(super) fn refresh_bar(
             )
         };
     }
+    for (mut border, b) in &mut buttons {
+        let a = &state.abilities[b.0];
+        let want = if a.is_buffered() {
+            rgb(GOLD)
+        } else {
+            rgb(EDGE)
+        };
+        if border.top != want {
+            *border = BorderColor::all(want);
+        }
+    }
     for (mut n, s) in &mut sweeps {
         let a = &state.abilities[s.0];
         // A locked slot stays shaded over.
@@ -470,6 +486,18 @@ pub(super) fn refresh_bar(
             1.0
         };
         n.height = Val::Percent(share * 100.0);
+    }
+    for (mut t, s) in &mut cd_texts {
+        let a = &state.abilities[s.0];
+        if a.unlocked && a.left > 0.0 {
+            t.0 = if a.left < 2.0 {
+                format!("{:.1}", a.left)
+            } else {
+                format!("{}", a.left.ceil() as u32)
+            };
+        } else {
+            t.0.clear();
+        }
     }
     for (mut t, s) in &mut levels {
         let a = &state.abilities[s.0];
@@ -481,16 +509,37 @@ pub(super) fn refresh_bar(
     }
 }
 
+/// Duration of the target-frame hit flash, seconds.
+const TARGET_FLASH_S: f32 = 0.12;
+
+#[allow(clippy::type_complexity)] // one Bevy system's disjoint UI queries
 pub(super) fn refresh_target(
+    time: Res<Time>,
     target: Res<Target>,
     creatures: Query<&Creature>,
-    mut root: Query<&mut Node, With<TargetRoot>>,
+    mut root: Query<(&mut Node, &mut BorderColor), With<TargetRoot>>,
     mut name: Query<&mut Text, With<TargetName>>,
     mut hp: Query<&mut Text, (With<TargetHp>, Without<TargetName>)>,
     mut fill: Query<&mut Node, (With<TargetFill>, Without<TargetRoot>)>,
+    mut flash: Local<(Option<Entity>, f32, f32)>,
 ) {
     let c = target.entity.and_then(|e| creatures.get(e).ok());
-    for mut n in &mut root {
+    let hp_now = c.map_or(0.0, |c| c.hp);
+    if flash.0 == target.entity && target.entity.is_some() && hp_now < flash.1 {
+        flash.2 = TARGET_FLASH_S;
+    } else if flash.0 != target.entity {
+        flash.2 = 0.0;
+    } else {
+        flash.2 = (flash.2 - time.delta_secs()).max(0.0);
+    }
+    flash.0 = target.entity;
+    flash.1 = hp_now;
+    let border = if flash.2 > 0.0 {
+        rgb(0xFF6A5A)
+    } else {
+        rgb(EDGE)
+    };
+    for (mut n, mut b) in &mut root {
         let want = if c.is_some() {
             Display::Flex
         } else {
@@ -498,6 +547,9 @@ pub(super) fn refresh_target(
         };
         if n.display != want {
             n.display = want;
+        }
+        if b.top != border {
+            *b = BorderColor::all(border);
         }
     }
     let Some(c) = c else { return };

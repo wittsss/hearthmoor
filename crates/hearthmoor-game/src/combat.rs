@@ -13,7 +13,7 @@ use super::rng::Rng;
 use super::skills::{Skill, Skills};
 use super::ui::Chronicle;
 use super::units::{self, flat, Fx};
-use benilla_app::host::ObjectStore;
+use benilla_app::host::{Guid, ObjectStore, OfflineLink};
 use bevy::ecs::system::SystemParam;
 
 /// Melee reach from the hero's centre to a body's edge, yards.
@@ -33,6 +33,8 @@ const REGEN_RATE: f32 = 0.05;
 const CORPSE_S: f32 = 8.0;
 /// How long a corpse with loot on it waits to be looted, seconds.
 const LOOT_CORPSE_S: f32 = 120.0;
+/// Seconds before an ability cooldown ends that a press is buffered to fire when ready.
+pub(super) const INPUT_BUFFER_S: f32 = 0.2;
 /// The hero lies dead this long before rising at the zone's start.
 const DEATH_S: f32 = 5.0;
 const CRIT_CHANCE: f32 = 0.05;
@@ -68,8 +70,57 @@ pub(super) struct Ability {
     pub(super) left: f32,
     /// Pressed this frame, waiting for [`cast_abilities`].
     pub(super) pressed: bool,
+    /// Seconds left on a buffered press (up to [`INPUT_BUFFER_S`]).
+    buffer_t: f32,
     /// Learned from a quest ([`sync_unlocks`]).
     pub(super) unlocked: bool,
+}
+
+impl Ability {
+    /// Records a player press (key or button click), latching it for [`INPUT_BUFFER_S`] seconds.
+    pub(super) fn press(&mut self) {
+        self.pressed = true;
+        if self.unlocked {
+            self.buffer_t = INPUT_BUFFER_S;
+        }
+    }
+
+    /// Advances cooldown and input buffer by `dt`. Returns `(should_fire, was_pressed_now)`.
+    /// A press up to [`INPUT_BUFFER_S`] seconds before cooldown ends fires on the frame it ends.
+    pub(super) fn step(&mut self, dt: f32, dead: bool) -> (bool, bool) {
+        const EPS: f32 = 1e-5;
+        let was_pressed = std::mem::take(&mut self.pressed);
+        if was_pressed && self.unlocked {
+            self.buffer_t = INPUT_BUFFER_S;
+        }
+        let prev_left = self.left;
+        self.left = (self.left - dt).max(0.0);
+        if self.left <= EPS {
+            self.left = 0.0;
+        }
+        if dead || !self.unlocked {
+            self.buffer_t = 0.0;
+            return (false, was_pressed);
+        }
+        let ready_now = self.left == 0.0;
+        let fire_from_buffer = ready_now && self.buffer_t > 0.0 && self.buffer_t + EPS >= prev_left;
+        if ready_now && (was_pressed || fire_from_buffer) {
+            self.buffer_t = 0.0;
+            return (true, was_pressed);
+        }
+        if self.buffer_t > 0.0 {
+            self.buffer_t = (self.buffer_t - dt).max(0.0);
+            if self.buffer_t <= EPS {
+                self.buffer_t = 0.0;
+            }
+        }
+        (false, was_pressed)
+    }
+
+    /// Whether a player press is currently buffered waiting for the cooldown to end.
+    pub(super) fn is_buffered(&self) -> bool {
+        self.unlocked && self.left > 0.0 && self.buffer_t > 0.0
+    }
 }
 
 #[derive(Resource)]
@@ -100,6 +151,7 @@ impl Default for HeroState {
                     cooldown: 6.0,
                     left: 0.0,
                     pressed: false,
+                    buffer_t: 0.0,
                     unlocked: false,
                 },
                 Ability {
@@ -110,6 +162,7 @@ impl Default for HeroState {
                     cooldown: 10.0,
                     left: 0.0,
                     pressed: false,
+                    buffer_t: 0.0,
                     unlocked: false,
                 },
             ],
@@ -192,15 +245,22 @@ fn train(
 }
 
 /// Lands `damage` on a creature; true when it dies of it.
-fn strike(c: &mut Creature, store: &mut ObjectStore, damage: f32) -> bool {
+fn strike(
+    c: &mut Creature,
+    guid: u64,
+    store: &mut ObjectStore,
+    link: Option<&OfflineLink>,
+    damage: f32,
+) -> bool {
     c.hp = (c.hp - damage).max(0.0);
     c.provoke();
-    units::set_health(store, c.hp, c.max_hp);
     if c.hp <= 0.0 {
         c.mode = Mode::Dead;
         c.dead_t = 0.0;
+        units::signal_death(link, guid, store, c.max_hp);
         return true;
     }
+    units::set_health(store, c.hp, c.max_hp);
     false
 }
 
@@ -215,7 +275,7 @@ fn roll(rng: &mut Rng, base: f32) -> (f32, bool) {
 pub(super) fn ability_keys(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<HeroState>) {
     for a in &mut state.abilities {
         if keys.just_pressed(a.key) {
-            a.pressed = true;
+            a.press();
         }
     }
 }
@@ -240,8 +300,10 @@ fn defeated(c: &Creature, chronicle: &mut Chronicle, kills: &mut MessageWriter<K
 }
 
 /// The hero swings at its target while it is in reach.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn hero_attacks(
     time: Res<Time>,
+    mut commands: Commands,
     mut rng: ResMut<Rng>,
     mut state: ResMut<HeroState>,
     mut target: ResMut<Target>,
@@ -250,19 +312,19 @@ pub(super) fn hero_attacks(
     mut chronicle: ResMut<Chronicle>,
     mut kills: MessageWriter<Killed>,
     worn: Worn,
-    hero: Query<(Entity, &Transform), With<Hero>>,
-    mut creatures: Query<(&Transform, &mut Creature, &mut ObjectStore), Without<Hero>>,
+    hero: Query<(Entity, &Guid, &Transform), With<Hero>>,
+    mut creatures: Query<(&Guid, &Transform, &mut Creature, &mut ObjectStore), Without<Hero>>,
 ) {
     let dt = time.delta_secs();
     state.swing_t = (state.swing_t - dt).max(0.0);
-    let Ok((hero_e, me)) = hero.single() else {
+    let Ok((hero_e, hero_guid, me)) = hero.single() else {
         return;
     };
     if state.dead() || !target.attacking {
         return;
     }
     let Some(e) = target.entity else { return };
-    let Ok((tf, mut c, mut store)) = creatures.get_mut(e) else {
+    let Ok((c_guid, tf, mut c, mut store)) = creatures.get_mut(e) else {
         target.clear();
         return;
     };
@@ -280,10 +342,11 @@ pub(super) fn hero_attacks(
     );
     state.swing_t = HERO_SWING_S;
     state.calm_t = 0.0;
-    fx.swing(hero_e, e, dmg);
-    fx.number(e, dmg, crit, units::COLOR_MELEE);
+    benilla_app::host::index_local(&mut commands, c_guid.0, e);
+    fx.melee_swing(hero_e, hero_guid.0, e, c_guid.0, dmg, crit);
+    fx.damage(e, dmg, crit);
     let landed = dmg.min(c.hp);
-    if strike(&mut c, &mut store, dmg) {
+    if strike(&mut c, c_guid.0, &mut store, fx.link(), dmg) {
         defeated(&c, &mut chronicle, &mut kills);
         target.attacking = false;
     }
@@ -297,9 +360,11 @@ pub(super) fn hero_attacks(
     );
 }
 
-/// Fires the abilities that were pressed.
+/// Fires the abilities that were pressed (including presses buffered up to [`INPUT_BUFFER_S`]).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn cast_abilities(
     time: Res<Time>,
+    mut commands: Commands,
     mut rng: ResMut<Rng>,
     mut state: ResMut<HeroState>,
     mut target: ResMut<Target>,
@@ -310,25 +375,23 @@ pub(super) fn cast_abilities(
     mut landed: MessageWriter<AbilityLanded>,
     worn: Worn,
     hero: Query<(Entity, &Transform), With<Hero>>,
-    mut creatures: Query<(Entity, &Transform, &mut Creature, &mut ObjectStore), Without<Hero>>,
+    mut creatures: Query<
+        (Entity, &Guid, &Transform, &mut Creature, &mut ObjectStore),
+        Without<Hero>,
+    >,
 ) {
     let dt = time.delta_secs();
-    for a in &mut state.abilities {
-        a.left = (a.left - dt).max(0.0);
-    }
-    let Ok((hero_e, me)) = hero.single() else {
-        return;
-    };
     let dead = state.dead();
     let weapon = worn.weapon();
+    let hero_info = hero.single().ok().map(|(e, tf)| (e, tf.translation));
     for i in 0..state.abilities.len() {
-        let (skill, spell, pressed, left, cooldown, unlocked) = {
+        let (should_fire, was_pressed) = state.abilities[i].step(dt, dead);
+        let (skill, spell, cooldown, unlocked) = {
             let a = &state.abilities[i];
-            (a.skill, a.spell, a.pressed, a.left, a.cooldown, a.unlocked)
+            (a.skill, a.spell, a.cooldown, a.unlocked)
         };
-        state.abilities[i].pressed = false;
         if !unlocked {
-            if pressed {
+            if was_pressed {
                 chronicle.say(
                     format!("You haven't learned {} yet.", skill.name()),
                     0x9A8F80,
@@ -336,37 +399,36 @@ pub(super) fn cast_abilities(
             }
             continue;
         }
-        if dead || left > 0.0 || !pressed {
+        if !should_fire {
             continue;
         }
+        let Some((hero_e, me_pos)) = hero_info else {
+            continue;
+        };
         let level = skills.level(skill);
         // Who it lands on.
         let hits: Vec<Entity> = match skill {
             Skill::ThunderClap => creatures
                 .iter()
-                .filter(|(_, tf, c, _)| {
+                .filter(|(_, _, tf, c, _)| {
                     c.alive()
-                        && flat(tf.translation - me.translation).length() - c.radius
-                            <= THUNDER_CLAP_RADIUS
+                        && flat(tf.translation - me_pos).length() - c.radius <= THUNDER_CLAP_RADIUS
                 })
                 .map(|(e, ..)| e)
                 .collect(),
             _ => target
                 .entity
                 .filter(|e| {
-                    creatures.get(*e).is_ok_and(|(_, tf, c, _)| {
+                    creatures.get(*e).is_ok_and(|(_, _, tf, c, _)| {
                         c.alive()
-                            && flat(tf.translation - me.translation).length() - c.radius
-                                <= MELEE_REACH
+                            && flat(tf.translation - me_pos).length() - c.radius <= MELEE_REACH
                     })
                 })
                 .into_iter()
                 .collect(),
         };
         if hits.is_empty() {
-            if pressed {
-                chronicle.say(format!("{}: nothing in reach.", skill.name()), 0x9A8F80);
-            }
+            chronicle.say(format!("{}: nothing in reach.", skill.name()), 0x9A8F80);
             continue;
         }
         state.abilities[i].left = cooldown;
@@ -382,13 +444,14 @@ pub(super) fn cast_abilities(
         });
         let mut trained = 0.0;
         for e in hits {
-            let Ok((_, _, mut c, mut store)) = creatures.get_mut(e) else {
+            let Ok((_, c_guid, _, mut c, mut store)) = creatures.get_mut(e) else {
                 continue;
             };
             let (dmg, crit) = roll(&mut rng, base);
-            fx.number(e, dmg, crit, units::COLOR_SPELL);
+            fx.damage(e, dmg, crit);
             trained += dmg.min(c.hp);
-            if strike(&mut c, &mut store, dmg) {
+            benilla_app::host::index_local(&mut commands, c_guid.0, e);
+            if strike(&mut c, c_guid.0, &mut store, fx.link(), dmg) {
                 defeated(&c, &mut chronicle, &mut kills);
                 if target.entity == Some(e) {
                     target.attacking = false;
@@ -399,7 +462,7 @@ pub(super) fn cast_abilities(
         if target.entity.is_none() {
             if let Some((e, ..)) = creatures
                 .iter()
-                .find(|(_, _, c, _)| c.alive() && c.mode == Mode::Chase)
+                .find(|(_, _, _, c, _)| c.alive() && c.mode == Mode::Chase)
             {
                 target.engage(e);
             }
@@ -409,8 +472,10 @@ pub(super) fn cast_abilities(
 }
 
 /// The creatures in reach swing back; the hero fights whatever hits it when it has no target.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn creature_attacks(
     time: Res<Time>,
+    mut commands: Commands,
     mut rng: ResMut<Rng>,
     mut state: ResMut<HeroState>,
     mut target: ResMut<Target>,
@@ -419,18 +484,18 @@ pub(super) fn creature_attacks(
     mut fx: Fx,
     mut chronicle: ResMut<Chronicle>,
     worn: Worn,
-    hero: Query<(Entity, &Transform), With<Hero>>,
-    mut creatures: Query<(Entity, &Transform, &mut Creature), Without<Hero>>,
+    hero: Query<(Entity, &Guid, &Transform), With<Hero>>,
+    mut creatures: Query<(Entity, &Guid, &Transform, &mut Creature), Without<Hero>>,
 ) {
     let dt = time.delta_secs();
-    let Ok((hero_e, me)) = hero.single() else {
+    let Ok((hero_e, hero_guid, me)) = hero.single() else {
         return;
     };
     if state.dead() {
         return;
     }
     let (defence, armor) = (skills.level(Skill::Defence), worn.armor());
-    for (e, tf, mut c) in &mut creatures {
+    for (e, c_guid, tf, mut c) in &mut creatures {
         if c.mode != Mode::Chase {
             continue;
         }
@@ -444,7 +509,8 @@ pub(super) fn creature_attacks(
         let dmg = (raw * (1.0 - mitigation(defence, armor, c.level))).max(1.0);
         state.hp -= dmg;
         state.calm_t = 0.0;
-        fx.swing(e, hero_e, dmg);
+        benilla_app::host::index_local(&mut commands, c_guid.0, e);
+        fx.melee_swing(e, c_guid.0, hero_e, hero_guid.0, dmg, crit);
         fx.number(hero_e, dmg, crit, units::COLOR_HURT);
         // Auto-retaliate: with nothing to fight and nowhere to go, fight back.
         if target.entity.is_none() || (!target.attacking && order.0.is_none()) {
@@ -471,10 +537,10 @@ pub(super) fn reap(
     mut commands: Commands,
     mut target: ResMut<Target>,
     mut respawns: ResMut<Respawns>,
-    mut creatures: Query<(Entity, &mut Creature, Has<super::loot::Loot>)>,
+    mut creatures: Query<(Entity, &Guid, &mut Creature, Has<super::loot::Loot>)>,
 ) {
     let dt = time.delta_secs();
-    for (e, mut c, loot) in &mut creatures {
+    for (e, guid, mut c, loot) in &mut creatures {
         if c.alive() {
             continue;
         }
@@ -486,6 +552,7 @@ pub(super) fn reap(
             respawns
                 .pending
                 .push((c.spawn, (c.respawn_s - waited).max(1.0)));
+            benilla_app::host::forget_local(&mut commands, guid.0, e);
             commands.entity(e).despawn();
             if target.entity == Some(e) {
                 target.clear();
@@ -500,15 +567,17 @@ pub(super) fn reap(
 }
 
 /// Health from Defence, regeneration out of combat, death and rising again.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn hero_vitals(
     time: Res<Time>,
     zone: Res<Zone>,
     skills: Res<Skills>,
+    link: Option<Res<OfflineLink>>,
     mut state: ResMut<HeroState>,
     mut target: ResMut<Target>,
     mut order: ResMut<MoveOrder>,
     mut chronicle: ResMut<Chronicle>,
-    mut hero: Query<(&mut Transform, &mut ObjectStore), With<Hero>>,
+    mut hero: Query<(&Guid, &mut Transform, &mut ObjectStore), With<Hero>>,
 ) {
     let dt = time.delta_secs();
     let max = max_hp(skills.level(Skill::Defence));
@@ -517,7 +586,7 @@ pub(super) fn hero_vitals(
         state.hp += (max - state.max_hp).max(0.0);
         state.max_hp = max;
     }
-    let Ok((mut tf, mut store)) = hero.single_mut() else {
+    let Ok((guid, mut tf, mut store)) = hero.single_mut() else {
         return;
     };
     if let Some(t) = state.dead_t.as_mut() {
@@ -528,6 +597,7 @@ pub(super) fn hero_vitals(
             state.calm_t = REGEN_DELAY;
             tf.translation = hero_start(&zone);
             chronicle.say("You rise again at the abbey.", 0xA8C8F0);
+            units::set_health(&mut store, state.hp, state.max_hp);
         }
     } else if state.hp <= 0.0 {
         state.hp = 0.0;
@@ -535,11 +605,103 @@ pub(super) fn hero_vitals(
         target.clear();
         order.0 = None;
         chronicle.say("You have been slain.", 0xFF6A5A);
+        units::signal_death(link.as_deref(), guid.0, &mut store, state.max_hp);
     } else {
         state.calm_t += dt;
         if state.calm_t >= REGEN_DELAY && state.hp < state.max_hp {
             state.hp = (state.hp + state.max_hp * REGEN_RATE * dt).min(state.max_hp);
         }
+        units::set_health(&mut store, state.hp, state.max_hp);
     }
-    units::set_health(&mut store, state.hp, state.max_hp);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unlocked_ability(cooldown: f32, left: f32) -> Ability {
+        Ability {
+            skill: Skill::HeroicStrike,
+            spell: 78,
+            key: KeyCode::Digit1,
+            key_label: "1",
+            cooldown,
+            left,
+            pressed: false,
+            buffer_t: 0.0,
+            unlocked: true,
+        }
+    }
+
+    #[test]
+    fn ready_ability_fires_immediately_on_press() {
+        let mut a = unlocked_ability(6.0, 0.0);
+        a.press();
+        assert_eq!(a.step(0.016, false), (true, true));
+        assert!(!a.is_buffered());
+    }
+
+    #[test]
+    fn buffered_press_within_window_fires_when_cooldown_ends() {
+        let mut a = unlocked_ability(6.0, 0.15);
+        a.press();
+        assert_eq!(a.step(0.05, false), (false, true));
+        assert!(a.is_buffered());
+        assert_eq!(a.step(0.05, false), (false, false));
+        assert!(a.is_buffered());
+        assert_eq!(a.step(0.05, false), (true, false));
+        assert!(!a.is_buffered());
+    }
+
+    #[test]
+    fn buffered_press_at_exact_boundary_fires_when_cooldown_ends() {
+        let mut a = unlocked_ability(6.0, INPUT_BUFFER_S);
+        a.press();
+        assert_eq!(a.step(0.05, false), (false, true));
+        assert_eq!(a.step(0.05, false), (false, false));
+        assert_eq!(a.step(0.05, false), (false, false));
+        assert_eq!(a.step(0.05, false), (true, false));
+    }
+
+    #[test]
+    fn press_before_buffer_window_expires_without_firing() {
+        let mut a = unlocked_ability(6.0, 0.25);
+        a.press();
+        for _ in 0..4 {
+            let (fire, _) = a.step(0.05, false);
+            assert!(!fire);
+        }
+        assert!(!a.is_buffered());
+        assert_eq!(a.step(0.05, false), (false, false));
+    }
+
+    #[test]
+    fn hitch_frame_fires_buffered_press_when_crossing_zero() {
+        let mut a = unlocked_ability(6.0, 0.18);
+        a.press();
+        assert_eq!(a.step(0.25, false), (true, true));
+    }
+
+    #[test]
+    fn unpressed_ability_never_fires_on_its_own() {
+        let mut a = unlocked_ability(6.0, 0.1);
+        for _ in 0..10 {
+            assert_eq!(a.step(0.05, false), (false, false));
+        }
+    }
+
+    #[test]
+    fn locked_or_dead_clears_buffer_without_firing() {
+        let mut locked = unlocked_ability(6.0, 0.05);
+        locked.unlocked = false;
+        locked.press();
+        assert_eq!(locked.step(0.05, false), (false, true));
+        assert!(!locked.is_buffered());
+
+        let mut dying = unlocked_ability(6.0, 0.1);
+        dying.press();
+        assert_eq!(dying.step(0.05, true), (false, true));
+        assert!(!dying.is_buffered());
+        assert_eq!(dying.step(0.05, false), (false, false));
+    }
 }

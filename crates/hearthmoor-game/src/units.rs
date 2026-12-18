@@ -8,7 +8,9 @@ use bevy::prelude::*;
 
 use benilla_app::host::{CastEvent, CastEventKind, PlaySeq, SpellGoTargets, SwingMessage};
 use benilla_app::host::{CombatTextSpawn, TextBody};
-use benilla_app::host::{Guid, NetEntity, ObjectStore};
+use benilla_app::host::{Guid, NetEntity, ObjectStore, OfflineLink};
+use benilla_protocol::messages::AttackerState;
+use benilla_protocol::SessionEvent;
 
 /// 1.12.1 `UNIT_FIELD_*` indices this module writes.
 const FIELD_HEALTH: u16 = 22;
@@ -30,6 +32,9 @@ pub(super) const FACTION_FRIENDLY: u32 = 35;
 pub(super) const FACTION_MONSTER: u32 = 14;
 
 const HIGH_CREATURE: u64 = 0xF130 << 48;
+
+/// `HITINFO_CRITICALHIT`, the critical-strike bit on `SwingMessage` / `AttackerState`.
+const HITINFO_CRITICAL: u32 = 0x80;
 
 /// TARGET_FLAG_UNIT, the GO target mask of a cast on a unit.
 const TARGET_FLAG_UNIT: u16 = 0x2;
@@ -139,6 +144,29 @@ pub(super) fn set_health(store: &mut ObjectStore, hp: f32, max: f32) {
     ]));
 }
 
+/// Marks a unit dead. Over [`OfflineLink`] it sends `ObjectValues` with `FIELD_HEALTH = 0` so
+/// `benilla-app` sees the `old > 0 -> new == 0` edge and plays the unit's death vocal
+/// (`CreatureSoundData.death`), Death animation and `$DTH` death thud; without a link it writes
+/// health directly.
+pub(super) fn signal_death(
+    link: Option<&OfflineLink>,
+    guid: u64,
+    store: &mut ObjectStore,
+    max: f32,
+) {
+    if let Some(link) = link {
+        if store.0.unit_health().unwrap_or(0) > 0 {
+            let _ = link.events.send(SessionEvent::ObjectValues {
+                guid,
+                fields: ObjectFields::from_pairs(&[(FIELD_HEALTH, 0)]),
+            });
+            let _ = link.events.send(SessionEvent::ObjectUpdateEnd);
+            return;
+        }
+    }
+    set_health(store, 0.0, max);
+}
+
 /// The messages that make a local swing or cast look like a server's.
 #[derive(SystemParam)]
 pub(super) struct Fx<'w> {
@@ -147,9 +175,15 @@ pub(super) struct Fx<'w> {
     gos: MessageWriter<'w, SpellGoTargets>,
     swings: MessageWriter<'w, SwingMessage>,
     text: MessageWriter<'w, CombatTextSpawn>,
+    link: Option<Res<'w, OfflineLink>>,
 }
 
 impl Fx<'_> {
+    /// Returns the offline link when running inside the full client.
+    pub(super) fn link(&self) -> Option<&OfflineLink> {
+        self.link.as_deref()
+    }
+
     /// `SMSG_SPELL_GO`: the spell's cast kit on the caster and its impact on each hit unit.
     pub(super) fn cast(&mut self, caster: Entity, spell: u32, hits: &[Entity]) {
         let seq = self.seq.next();
@@ -174,19 +208,69 @@ impl Fx<'_> {
         });
     }
 
-    /// A melee swing: the attack animation, the victim's flinch, blood and the hit sound.
-    pub(super) fn swing(&mut self, attacker: Entity, victim: Entity, damage: f32) {
+    /// A melee swing routed through [`OfflineLink`] as `SMSG_ATTACKERSTATEUPDATE` when present so
+    /// the client plays its swing whoosh, weapon impact sound, exertion/injury vocals, blood spurt
+    /// and wound flinch on the clip's impact key. `melee_spell_id: 1` with `victim_state: 4`
+    /// (interrupt) connects identically to a normal hit for audio, blood and flinch while keeping
+    /// `displayed() == false` so `benilla-app` does not duplicate our floating damage number or
+    /// combat-log line. Falls back to a bare [`SwingMessage`] without an offline link.
+    pub(super) fn melee_swing(
+        &mut self,
+        attacker: Entity,
+        attacker_guid: u64,
+        victim: Entity,
+        victim_guid: u64,
+        damage: f32,
+        crit: bool,
+    ) {
+        let hit_info = 0x2 | if crit { HITINFO_CRITICAL } else { 0 };
+        if let Some(link) = &self.link {
+            let _ = link.events.send(SessionEvent::AttackerState(AttackerState {
+                attacker: attacker_guid,
+                victim: victim_guid,
+                hit_info,
+                damage: damage.max(0.0).round() as u32,
+                victim_state: 4,
+                absorb: 0,
+                resist: 0,
+                blocked: 0,
+                melee_spell_id: 1,
+                school: 0,
+            }));
+            return;
+        }
         let seq = self.seq.next();
         self.swings.write(SwingMessage {
             attacker,
             victim: Some(victim),
-            // HITINFO_NORMALSWING2.
-            hit_info: 0x2,
+            hit_info,
             victim_state: 1,
             damage: damage.max(0.0) as u32,
             school: 0,
             displayed: false,
             seq,
+        });
+    }
+
+    /// A floating damage number over a struck target: white for normal hits, yellow and larger
+    /// for crits.
+    pub(super) fn damage(&mut self, anchor: Entity, amount: f32, crit: bool) {
+        let kind = if crit {
+            DamageKind::Crit
+        } else {
+            DamageKind::Hit
+        };
+        self.number(anchor, amount, crit, damage_color(kind));
+    }
+
+    /// A floating grey "Miss" over `anchor`.
+    #[allow(dead_code)] // ready for miss outcomes without changing combat damage formulas
+    pub(super) fn miss(&mut self, anchor: Entity) {
+        self.text.write(CombatTextSpawn {
+            anchor,
+            text: TextBody::Literal("Miss".into()),
+            category: 3,
+            color: Some(damage_color(DamageKind::Miss)),
         });
     }
 
@@ -212,7 +296,39 @@ impl Fx<'_> {
     }
 }
 
-pub(super) const COLOR_MELEE: u32 = 0xFFFF_FFFF;
-pub(super) const COLOR_SPELL: u32 = 0xFFFF_DE00;
+/// Outcome class for floating damage-number colour selection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum DamageKind {
+    Hit,
+    Crit,
+    #[allow(dead_code)] // wired for miss outcomes without changing combat damage formulas
+    Miss,
+}
+
+pub(super) const COLOR_HIT: u32 = 0xFFFF_FFFF;
+pub(super) const COLOR_CRIT: u32 = 0xFFFF_DE00;
+pub(super) const COLOR_MISS: u32 = 0xFFA0_A0A0;
 pub(super) const COLOR_HURT: u32 = 0xFFFF_3030;
 pub(super) const COLOR_LEVEL: u32 = 0xFFF2_CF6B;
+
+/// ARGB (`0xAARRGGBB`) colour for a floating damage outcome: white for hits, yellow for crits,
+/// grey for misses.
+pub(super) const fn damage_color(kind: DamageKind) -> u32 {
+    match kind {
+        DamageKind::Hit => COLOR_HIT,
+        DamageKind::Crit => COLOR_CRIT,
+        DamageKind::Miss => COLOR_MISS,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damage_color_matches_hit_crit_and_miss() {
+        assert_eq!(damage_color(DamageKind::Hit), 0xFFFF_FFFF);
+        assert_eq!(damage_color(DamageKind::Crit), 0xFFFF_DE00);
+        assert_eq!(damage_color(DamageKind::Miss), 0xFFA0_A0A0);
+    }
+}
