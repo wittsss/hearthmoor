@@ -17,7 +17,8 @@ The game reaches the client only through `benilla_app::host` and starts it with
    titles, spots, held items).
 3. `cargo run --profile play -p hearthmoor`
 
-The save game is `benilla-config/hearthmoor/save.toml`: skill XP and quest progress.
+The save game is `benilla-config/hearthmoor/save.toml`: skill XP, quest progress, the purse, the
+items the hero carries and wears, and the durability each has lost (save version 3).
 
 ## Playing
 
@@ -28,6 +29,7 @@ The save game is `benilla-config/hearthmoor/save.toml`: skill XP and quest progr
 | Left click a person or their name | Walk over and talk |
 | Left click a sparkling corpse | Walk over and loot it (the stock loot window); Shift-click takes it all |
 | "Let me browse your goods", or talk to a vendor | The stock merchant window: click to buy, right-click a bag item to sell |
+| The merchant window's repair button (an armorer) | Mends the gear that has lost durability, at the price the window shows |
 | 1, 2 | Heroic Strike, Thunder Clap (once a trainer teaches them) |
 | Esc | Stand down / close the talk window |
 | Wheel, Q/E, middle-drag | Zoom, turn the camera |
@@ -87,6 +89,21 @@ session. A save from before items gets the starting kit and the items of the que
 McBride and Llane stand indoors in the database. The content moves them outdoors
 (`npc_place`), because the camera cannot see under the abbey roof.
 
+### Death and repairs
+
+Death costs durability, not money. Each death takes 10% of maximum durability from every worn item
+that has durability, at least one point each. The chat says "Your equipment has been damaged (10%
+durability)." and names any item that broke.
+
+An item at 0 durability is broken. It adds no armor or weapon damage, but it stays worn, until an
+armorer repairs it.
+
+The armorers are Janos Hammerknuckle, Dermot Johns and Godric Rothgar. Their repair is the merchant
+window's repair button. It mends everything that has lost durability, worn or carried, at vanilla's
+price: points lost × the item level's cost for its weapon or armor type (`DurabilityCosts.dbc`) × its
+quality's multiplier (`DurabilityQuality.dbc`). If the purse cannot pay the whole bill, nothing is
+mended.
+
 ## Test switches
 
 `hearthmoor-game/src/devrun.rs` drives unattended runs:
@@ -99,6 +116,8 @@ McBride and Llane stand indoors in the database. The content moves them outdoors
 - `HEARTHMOOR_SPEED=3` runs game time at 3×.
 - `HEARTHMOOR_SHOTS=<dir>` and `HEARTHMOOR_SHOT_EVERY=<s>` write pictures.
 - `HEARTHMOOR_MAX_S=<s>` quits after that many seconds.
+- `HEARTHMOOR_DIE_AT=40,70,100` drops the hero dead at each of those real seconds in; with
+  `HEARTHMOOR_AUTOQUEST` the log shows `bot: gear [...] purse ...` after each death and repair.
 - `HEARTHMOOR_AUTOFIGHT=1` fights whatever is nearest.
 - `HEARTHMOOR_OPEN=1` opens the bags and the character window ten seconds in.
 - With `HEARTHMOOR_AUTOQUEST`, the bot also wears each reward through the stock bag's right-click.

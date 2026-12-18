@@ -11,14 +11,15 @@
 //! - `HEARTHMOOR_SHOT=<png>` writes one picture at `HEARTHMOOR_SHOT_AT` seconds (default 30) and
 //!   quits two seconds later.
 //! - `HEARTHMOOR_MAX_S=<s>` quits after that many real seconds.
-//! - `HEARTHMOOR_DIE_AT=<s>` drops the hero's health to nothing once, that many real seconds in.
+//! - `HEARTHMOOR_DIE_AT=<s>[,<s>...]` drops the hero's health to nothing once at each of those
+//!   real seconds in (`40,70,100` kills three times; a single number kills once).
 //! - `HEARTHMOOR_OPEN=1` opens the stock bags and character window ten seconds in.
 
 use super::inventory::{PACK_FIRST, SLOTS};
 use super::loot::{Loot, LootRequests, Looting};
 use super::realm::Belongings;
 use super::vendor::{Shop, VendorRequests};
-use benilla_app::host::ClientCommand;
+use benilla_app::host::{ClientCommand, RepairTables};
 use benilla_world::world_point::WorldPoint;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
@@ -42,14 +43,23 @@ fn env_f32(key: &str) -> Option<f32> {
     std::env::var(key).ok().and_then(|v| v.parse().ok())
 }
 
+/// A comma-separated list of seconds in `key` (`"40,70"`); unparsable entries are skipped.
+fn env_secs(key: &str) -> Vec<f32> {
+    std::env::var(key)
+        .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
 pub(super) fn plugin(app: &mut App) {
     let after_input = benilla_world::schedule::WorldStage::Input;
     if env_on("HEARTHMOOR_AUTOFIGHT") {
         app.add_systems(Update, autofight.after(after_input));
     }
     if env_on("HEARTHMOOR_AUTOQUEST") {
-        app.init_resource::<Bot>()
-            .add_systems(Update, (autoquest.after(after_input), wear_rewards));
+        app.init_resource::<Bot>().add_systems(
+            Update,
+            (autoquest.after(after_input), wear_rewards, log_gear),
+        );
     }
     if env_on("HEARTHMOOR_OPEN") {
         app.add_systems(Update, open_windows);
@@ -57,16 +67,24 @@ pub(super) fn plugin(app: &mut App) {
     if env_on("HEARTHMOOR_TOUR") {
         app.add_systems(Update, tour.after(after_input));
     }
-    if let Some(at) = env_f32("HEARTHMOOR_DIE_AT") {
+    let mut die_at = env_secs("HEARTHMOOR_DIE_AT");
+    if !die_at.is_empty() {
+        die_at.sort_by(f32::total_cmp);
         app.add_systems(
             Update,
             move |time: Res<Time<Real>>,
                   mut state: ResMut<super::combat::HeroState>,
-                  mut done: Local<bool>| {
-                if !*done && time.elapsed_secs() >= at {
-                    *done = true;
-                    info!("hearthmoor: the hero drops dead (HEARTHMOOR_DIE_AT)");
-                    state.hp = 0.0;
+                  mut next: Local<usize>| {
+                if let Some(&at) = die_at.get(*next) {
+                    if time.elapsed_secs() >= at {
+                        *next += 1;
+                        info!(
+                            "hearthmoor: the hero drops dead (HEARTHMOOR_DIE_AT {}/{})",
+                            *next,
+                            die_at.len()
+                        );
+                        state.hp = 0.0;
+                    }
                 }
             },
         );
@@ -98,7 +116,14 @@ type Trade<'w, 's> = (
     ResMut<'w, LootRequests>,
     Res<'w, Shop>,
     ResMut<'w, VendorRequests>,
+    Option<Res<'w, RepairTables>>,
 );
+/// Whether worn-out gear sends the bot to an armorer: only when the purse covers the bill or junk
+/// can be sold toward it, since a vendor repairs nothing for a bill the purse cannot pay.
+fn wants_repair_trip(worn_out: bool, bill: u32, money: u32, has_junk: bool) -> bool {
+    worn_out && (bill <= money || has_junk)
+}
+
 /// How far the bot goes out of its way for a corpse with loot, yards.
 const BOT_LOOT_RANGE: f32 = 15.0;
 /// Pictures asked for, by name, and when to quit.
@@ -224,8 +249,34 @@ fn crowd_goal(quests: &Quests, skills: &Skills) -> Option<u32> {
     })
 }
 
-/// Plays the quest chain.
-#[allow(clippy::too_many_arguments)]
+/// Logs the worn gear's durability and the purse whenever either changes (a death, a repair, a
+/// sale, loot), so a run's wear and repair bills can be read from its log.
+fn log_gear(zone: Res<Zone>, b: Res<Belongings>, mut last: Local<String>) {
+    let worn: Vec<String> = b
+        .inv
+        .equipped()
+        .filter_map(|(_, st)| {
+            let d = zone.item(st.entry).filter(|d| d.max_durability > 0)?;
+            Some(format!(
+                "{} {}/{}",
+                d.name,
+                d.max_durability.saturating_sub(st.lost),
+                d.max_durability
+            ))
+        })
+        .collect();
+    let now = format!("{} | {}c", worn.join(", "), b.money);
+    if *last != now {
+        info!(
+            "bot: gear [{}] purse {} ({}c)",
+            worn.join(", "),
+            super::loot::coins(b.money),
+            b.money
+        );
+        *last = now;
+    }
+}
+
 /// Opens the bags and the character window once, ten seconds in, for a picture of what is worn.
 fn open_windows(
     real: Res<Time<Real>>,
@@ -307,6 +358,9 @@ fn wear_rewards(
     shots.ask(now, 2.2, &format!("worn_r{}", b.rev));
     *wait = Some((now + 3.0, b.rev));
 }
+
+/// Plays the quest chain.
+#[allow(clippy::too_many_arguments)]
 fn autoquest(
     real: Res<Time<Real>>,
     zone: Res<Zone>,
@@ -323,7 +377,7 @@ fn autoquest(
     hero: Query<(Entity, &Transform), With<Hero>>,
     npcs: Query<(Entity, &Npc, &Transform), Without<Hero>>,
     creatures: Query<(Entity, &Transform, &Creature), Without<Hero>>,
-    (mut looting, corpses, purse, mut requests, shop, mut sales): Trade,
+    (mut looting, corpses, purse, mut requests, shop, mut sales, tables): Trade,
 ) {
     let now = real.elapsed_secs();
     if quests.all_done() {
@@ -505,27 +559,20 @@ fn autoquest(
     if !shop.is_open() {
         bot.repair_asked = false;
     }
+    // What mending everything worn or carried costs now.
+    let bill: u32 = super::durability::to_mend(&purse.inv, 0)
+        .iter()
+        .map(|(_, st)| super::durability::cost(tables.as_deref(), &zone, st))
+        .sum();
+    // A repair trip needs the purse to cover the bill, or junk to sell for it; a vendor refuses
+    // a bill the purse cannot pay, so a broke hero would walk back and forth for nothing.
+    let repair_trip = wants_repair_trip(worn_out, bill, purse.money, !junk.is_empty());
     if shop.is_open() {
         // Opening: the stock goes out next frame.
         if shop.guid().is_none() {
             return;
         }
-        let repairs = shop
-            .npc()
-            .and_then(|n| zone.vendor(n))
-            .is_some_and(|v| v.repair);
-        let damaged = purse.inv.items().any(|(_, st)| st.lost > 0);
-        if repairs && damaged && !bot.repair_asked {
-            bot.repair_asked = true;
-            bot.say(format!("repairs ({})", super::loot::coins(purse.money)));
-            if let Some(vendor) = shop.guid() {
-                sales.0.push(ClientCommand::RepairItem {
-                    vendor,
-                    item_guid: 0,
-                });
-            }
-            return;
-        }
+        // Junk first, so the bill is paid from what it fetches.
         if !junk.is_empty() {
             bot.say(format!("sells {} junk", junk.len()));
             if let Some(vendor) = shop.guid() {
@@ -539,17 +586,45 @@ fn autoquest(
             }
             return;
         }
-    } else if (free <= BOT_SELL_AT && !junk.is_empty()) || worn_out {
+        let repairs = shop
+            .npc()
+            .and_then(|n| zone.vendor(n))
+            .is_some_and(|v| v.repair);
+        if repairs && bill > 0 && !bot.repair_asked {
+            bot.repair_asked = true;
+            if bill > purse.money {
+                bot.say(format!(
+                    "cannot pay the repair bill ({} of {})",
+                    super::loot::coins(purse.money),
+                    super::loot::coins(bill)
+                ));
+            } else {
+                bot.say(format!(
+                    "repairs (bill {}, purse {})",
+                    super::loot::coins(bill),
+                    super::loot::coins(purse.money)
+                ));
+                if let Some(vendor) = shop.guid() {
+                    sales.0.push(ClientCommand::RepairItem {
+                        vendor,
+                        item_guid: 0,
+                    });
+                }
+            }
+            return;
+        }
+    } else if (free <= BOT_SELL_AT && !junk.is_empty()) || repair_trip {
         let vendor = npcs
             .iter()
             .filter(|(_, n, _)| {
-                zone.vendor(n.entry).is_some_and(|v| v.repair || !worn_out)
+                zone.vendor(n.entry)
+                    .is_some_and(|v| v.repair || !repair_trip)
                     && dialog::options(&quests, &skills, n.entry).is_empty()
             })
             .map(|(e, _, tf)| (e, flat(tf.translation - me.translation).length()))
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((e, _)) = vendor {
-            bot.say(if worn_out {
+            bot.say(if repair_trip {
                 "takes its worn gear to an armorer".into()
             } else {
                 "takes its junk to a vendor".into()
@@ -733,5 +808,28 @@ fn shoot_and_exit(
             exit.write(AppExit::Success);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broke_bot_with_nothing_to_sell_stays_away_from_the_armorer() {
+        // Purse short, no junk: no trip, so it keeps questing instead of pacing to the armorer.
+        assert!(!wants_repair_trip(true, 40, 19, false));
+        // Short but junk to sell, or the purse covers it: go.
+        assert!(wants_repair_trip(true, 40, 19, true));
+        assert!(wants_repair_trip(true, 40, 40, false));
+        // Gear not worn out enough: no trip however rich.
+        assert!(!wants_repair_trip(false, 40, 500, true));
+    }
+
+    #[test]
+    fn the_die_at_list_parses_and_skips_junk() {
+        std::env::set_var("HM_TEST_SECS", "40, 70,x,100");
+        assert_eq!(env_secs("HM_TEST_SECS"), vec![40.0, 70.0, 100.0]);
+        assert!(env_secs("HM_TEST_SECS_UNSET").is_empty());
     }
 }
