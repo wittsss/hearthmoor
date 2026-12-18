@@ -21,6 +21,10 @@ pub use crate::script_calls::HostedVm;
 pub use crate::ui_script::lifecycle::ingame_ui_up;
 pub use crate::ui_script::PointerOverUi;
 
+// The client's repair prices (`DurabilityCosts.dbc`, `DurabilityQuality.dbc`), which a stand-in
+// server charges by so its bill matches the one the merchant window shows.
+pub use crate::ui_merchant::RepairTables;
+
 // States a game reads: the hovered unit, the local player, the loading cover, capture mode (the
 // server-less run, with the player controller off) and the character roster.
 pub use crate::glue_session::roster::Roster;

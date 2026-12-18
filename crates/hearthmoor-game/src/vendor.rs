@@ -7,7 +7,7 @@
 //! arrive through [`super::realm::serve`] as [`VendorRequests`] and are answered as vmangos would;
 //! walking away closes the window.
 
-use benilla_app::host::{ClientCommand, Guid, OfflineLink};
+use benilla_app::host::{ClientCommand, Guid, OfflineLink, RepairTables};
 use benilla_protocol::messages::{buy_result, sell_result, ItemPushResult, VendorItem};
 use benilla_protocol::SessionEvent;
 use bevy::prelude::*;
@@ -51,6 +51,11 @@ impl Shop {
         self.open.map(|(_, g, _)| g)
     }
 
+    /// The open vendor's creature entry.
+    pub(super) fn npc(&self) -> Option<u32> {
+        self.open.map(|(_, _, n)| n)
+    }
+
     fn end(&mut self, commands: &mut Commands, calls: &mut StockCalls) {
         if let Some((e, guid, _)) = self.open.take().or(self.opening.take()) {
             benilla_app::host::forget_local(commands, guid, e);
@@ -92,6 +97,7 @@ pub(super) fn serve_shop(
     mut b: ResMut<Belongings>,
     mut calls: ResMut<StockCalls>,
     mut chronicle: ResMut<Chronicle>,
+    tables: Option<Res<RepairTables>>,
     hero: Query<&Transform, With<Hero>>,
     npcs: Query<(&Guid, &Transform, &Npc)>,
 ) {
@@ -211,6 +217,37 @@ pub(super) fn serve_shop(
                         chronicle.cue(super::sounds::LOOT);
                     }
                     Err(f) => send(f.event(vendor, 0, item_guid)),
+                }
+            }
+            // Mending: one item, or (guid 0) everything. Success has no answer packet.
+            ClientCommand::RepairItem { vendor, item_guid } => {
+                let repairs = vendor == open_guid && zone.vendor(npc).is_some_and(|v| v.repair);
+                if !repairs {
+                    continue;
+                }
+                match super::durability::repair(tables.as_deref(), &zone, &mut b, item_guid) {
+                    Ok((bill, mended)) => {
+                        if mended.is_empty() {
+                            continue;
+                        }
+                        for st in &mended {
+                            send(realm::durability_event(st, &zone));
+                        }
+                        send(realm::money_event(b.money));
+                        send(SessionEvent::ObjectUpdateEnd);
+                        chronicle.say(
+                            format!("Repaired for {}.", super::loot::coins(bill)),
+                            0xF2CF6B,
+                        );
+                    }
+                    Err(bill) => chronicle.say(
+                        format!(
+                            "Repairs cost {}; you have {}.",
+                            super::loot::coins(bill),
+                            super::loot::coins(b.money)
+                        ),
+                        0xFF6A5A,
+                    ),
                 }
             }
             _ => {}

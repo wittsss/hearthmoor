@@ -35,6 +35,9 @@ pub(super) struct VendorDef {
     /// The person's `creature_template` entry.
     pub(super) npc: u32,
     pub(super) items: Vec<u32>,
+    /// Mends gear, for its vanilla price.
+    #[serde(default)]
+    pub(super) repair: bool,
 }
 
 /// One row of a creature's loot table (`creature_loot_template`): rolled on its own at every

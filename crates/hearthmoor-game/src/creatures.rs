@@ -131,6 +131,7 @@ fn spawn_creature(
             weapons: &[],
             sheath: 0,
             health: hp as u32,
+            npc_flags: 0,
         },
         home,
         // WoW's orientation is the Bevy yaw: facing (cos o, sin o) maps to yaw o.

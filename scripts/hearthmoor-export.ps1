@@ -213,10 +213,14 @@ $vendorItems = @()
 foreach ($v in $z.vendors) {
     $rows = Invoke-Query "SELECT item FROM npc_vendor WHERE entry = $v AND condition_id = 0 ORDER BY slot, item;"
     $stock = @($rows | ForEach-Object { $_[0] })
+    # UNIT_NPC_FLAG_REPAIR (0x4000): an armorer or weaponsmith who mends gear.
+    $flags = Invoke-Query "SELECT t.npc_flags FROM creature_template t WHERE t.entry = $v ORDER BY t.patch DESC LIMIT 1;"
+    $repairs = ([int]$flags[0][0] -band 0x4000) -ne 0
     $vendorItems += $stock
     [void]$vendorText.AppendLine('[[vendor]]')
     [void]$vendorText.AppendLine("npc = $v")
     [void]$vendorText.AppendLine("items = [$($stock -join ', ')]")
+    [void]$vendorText.AppendLine("repair = $($repairs.ToString().ToLower())")
     [void]$vendorText.AppendLine()
 }
 

@@ -11,6 +11,7 @@
 //! - `HEARTHMOOR_SHOT=<png>` writes one picture at `HEARTHMOOR_SHOT_AT` seconds (default 30) and
 //!   quits two seconds later.
 //! - `HEARTHMOOR_MAX_S=<s>` quits after that many real seconds.
+//! - `HEARTHMOOR_DIE_AT=<s>` drops the hero's health to nothing once, that many real seconds in.
 //! - `HEARTHMOOR_OPEN=1` opens the stock bags and character window ten seconds in.
 
 use super::inventory::{PACK_FIRST, SLOTS};
@@ -55,6 +56,20 @@ pub(super) fn plugin(app: &mut App) {
     }
     if env_on("HEARTHMOOR_TOUR") {
         app.add_systems(Update, tour.after(after_input));
+    }
+    if let Some(at) = env_f32("HEARTHMOOR_DIE_AT") {
+        app.add_systems(
+            Update,
+            move |time: Res<Time<Real>>,
+                  mut state: ResMut<super::combat::HeroState>,
+                  mut done: Local<bool>| {
+                if !*done && time.elapsed_secs() >= at {
+                    *done = true;
+                    info!("hearthmoor: the hero drops dead (HEARTHMOOR_DIE_AT)");
+                    state.hp = 0.0;
+                }
+            },
+        );
     }
     if let Some(speed) = env_f32("HEARTHMOOR_SPEED") {
         app.add_systems(Startup, move |mut t: ResMut<Time<Virtual>>| {
@@ -177,6 +192,8 @@ pub(super) struct Bot {
     done_at: Option<f32>,
     /// When the open loot window was first seen.
     loot_window: Option<f32>,
+    /// Asked the open vendor for repairs already.
+    repair_asked: bool,
     /// A log line once per decision, not per frame.
     said: String,
 }
@@ -432,8 +449,8 @@ fn autoquest(
         }
     }
 
-    // Busy: walking to someone, or in a fight.
-    if talk.0.is_some() {
+    // Busy: walking to someone, a shop about to open, or in a fight.
+    if talk.0.is_some() || dialog.trade.is_some() {
         return;
     }
     let fighting = target
@@ -480,7 +497,35 @@ fn autoquest(
         })
         .map(|(_, st)| st.guid)
         .collect();
+    // Worn gear half gone (or broken) wants an armorer.
+    let worn_out = purse.inv.equipped().any(|(_, st)| {
+        zone.item(st.entry)
+            .is_some_and(|d| d.max_durability > 0 && st.lost * 2 >= d.max_durability)
+    });
+    if !shop.is_open() {
+        bot.repair_asked = false;
+    }
     if shop.is_open() {
+        // Opening: the stock goes out next frame.
+        if shop.guid().is_none() {
+            return;
+        }
+        let repairs = shop
+            .npc()
+            .and_then(|n| zone.vendor(n))
+            .is_some_and(|v| v.repair);
+        let damaged = purse.inv.items().any(|(_, st)| st.lost > 0);
+        if repairs && damaged && !bot.repair_asked {
+            bot.repair_asked = true;
+            bot.say(format!("repairs ({})", super::loot::coins(purse.money)));
+            if let Some(vendor) = shop.guid() {
+                sales.0.push(ClientCommand::RepairItem {
+                    vendor,
+                    item_guid: 0,
+                });
+            }
+            return;
+        }
         if !junk.is_empty() {
             bot.say(format!("sells {} junk", junk.len()));
             if let Some(vendor) = shop.guid() {
@@ -494,17 +539,21 @@ fn autoquest(
             }
             return;
         }
-    } else if free <= BOT_SELL_AT && !junk.is_empty() {
+    } else if (free <= BOT_SELL_AT && !junk.is_empty()) || worn_out {
         let vendor = npcs
             .iter()
             .filter(|(_, n, _)| {
-                zone.vendor(n.entry).is_some()
+                zone.vendor(n.entry).is_some_and(|v| v.repair || !worn_out)
                     && dialog::options(&quests, &skills, n.entry).is_empty()
             })
             .map(|(e, _, tf)| (e, flat(tf.translation - me.translation).length()))
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((e, _)) = vendor {
-            bot.say("takes its junk to a vendor".into());
+            bot.say(if worn_out {
+                "takes its worn gear to an armorer".into()
+            } else {
+                "takes its junk to a vendor".into()
+            });
             talk.0 = Some(e);
             return;
         }

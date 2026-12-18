@@ -19,6 +19,11 @@ const FIELD_BYTES_0: u16 = 36;
 const FIELD_VIRTUAL_ITEM_DISPLAY: u16 = 37;
 const FIELD_VIRTUAL_ITEM_INFO: u16 = 40;
 const FIELD_BYTES_2: u16 = 164;
+const FIELD_NPC_FLAGS: u16 = 147;
+
+/// `UNIT_NPC_FLAGS` bits: a vendor, and one who repairs.
+pub(super) const NPC_FLAG_VENDOR: u32 = 0x4;
+pub(super) const NPC_FLAG_REPAIR: u32 = 0x4000;
 
 /// `FactionTemplate.dbc`: friendly to players, and the hostile monster template.
 pub(super) const FACTION_FRIENDLY: u32 = 35;
@@ -72,6 +77,8 @@ pub(super) struct UnitSpec<'a> {
     /// `UNIT_FIELD_BYTES_2` byte 0: 0 stowed, 1 melee drawn, 2 ranged drawn.
     pub sheath: u8,
     pub health: u32,
+    /// `UNIT_NPC_FLAGS`: what the person offers (vendor `0x4`, repair `0x4000`).
+    pub npc_flags: u32,
 }
 
 /// Spawn a unit the attach builds a body for; the caller adds its own components.
@@ -89,6 +96,7 @@ pub(super) fn spawn_unit(commands: &mut Commands, spec: &UnitSpec, pos: Vec3, ya
         (FIELD_FACTION, spec.faction),
         (FIELD_BYTES_0, spec.bytes0),
         (FIELD_BYTES_2, u32::from(spec.sheath)),
+        (FIELD_NPC_FLAGS, spec.npc_flags),
     ];
     for &(slot, display, class, sub, material, inv, sheath) in spec.weapons {
         pairs.push((FIELD_VIRTUAL_ITEM_DISPLAY + slot, display));

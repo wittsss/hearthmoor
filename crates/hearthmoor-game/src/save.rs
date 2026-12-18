@@ -28,6 +28,8 @@ const MIGRATIONS: &[Migration] = &[
     |_| {},
     // 1 -> 2: the purse. A save from before it has none, which reads as 0.
     |_| {},
+    // 2 -> 3: durability lost per item. A save from before it has gear as new.
+    |_| {},
 ];
 
 /// The version this build writes.
@@ -63,6 +65,13 @@ pub(super) struct ItemSave {
     pub(super) entry: u32,
     #[serde(default = "one")]
     pub(super) count: u32,
+    /// Durability points lost.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) lost: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 fn one() -> u32 {
@@ -210,6 +219,7 @@ fn snapshot(skills: &Skills, quests: &Quests, b: &Belongings) -> SaveFile {
                 slot,
                 entry: s.entry,
                 count: s.count,
+                lost: s.lost,
             })
             .collect(),
     );
@@ -237,6 +247,8 @@ pub(super) fn belongings(
                         "hearthmoor: save: item {} has no room at slot {}",
                         i.entry, i.slot
                     );
+                } else {
+                    inv.set_lost(i.slot, i.lost);
                 }
             }
             inv
@@ -381,11 +393,13 @@ count = 1
                 slot: 15,
                 entry: 25,
                 count: 1,
+                lost: 4,
             },
             ItemSave {
                 slot: 23,
                 entry: 6070,
                 count: 1,
+                lost: 0,
             },
         ]);
         save.version = CURRENT;

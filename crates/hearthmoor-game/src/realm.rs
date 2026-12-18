@@ -255,14 +255,15 @@ fn player_create(b: &Belongings, hero: &HeroState, skills: &Skills, zone: &Zone)
 }
 
 fn item_create(st: Stack, zone: &Zone) -> SessionEvent {
-    let durability = zone.item(st.entry).map_or(0, |d| d.max_durability);
+    let max = zone.item(st.entry).map_or(0, |d| d.max_durability);
+    let durability = max.saturating_sub(st.lost);
     let mut pairs = vec![
         (f::TYPE, 0x3), // object, item
         (f::ENTRY, st.entry),
         (f::SCALE, 1.0f32.to_bits()),
         (f::ITEM_STACK_COUNT, st.count),
         (f::ITEM_DURABILITY, durability),
-        (f::ITEM_MAX_DURABILITY, durability),
+        (f::ITEM_MAX_DURABILITY, max),
     ];
     pairs.extend(guid_pair(0, st.guid));
     pairs.extend(guid_pair(f::ITEM_OWNER, PLAYER_GUID));
@@ -275,6 +276,15 @@ fn item_create(st: Stack, zone: &Zone) -> SessionEvent {
 }
 
 /// The events a change makes: new items' creates, recounts, the player array, then the gone ones.
+/// An item's durability now, as its tooltip and the repair bill read it.
+pub(super) fn durability_event(st: &Stack, zone: &Zone) -> SessionEvent {
+    let max = zone.item(st.entry).map_or(0, |d| d.max_durability);
+    SessionEvent::ObjectValues {
+        guid: st.guid,
+        fields: ObjectFields::from_pairs(&[(f::ITEM_DURABILITY, max.saturating_sub(st.lost))]),
+    }
+}
+
 /// The purse's new total, as the bags' money line reads it.
 pub(super) fn money_event(copper: u32) -> SessionEvent {
     SessionEvent::ObjectValues {
@@ -474,7 +484,8 @@ pub(super) fn serve(
             }
             ClientCommand::BuyItem { .. }
             | ClientCommand::BuyItemInSlot { .. }
-            | ClientCommand::SellItem { .. } => {
+            | ClientCommand::SellItem { .. }
+            | ClientCommand::RepairItem { .. } => {
                 shop.0.push(cmd.clone());
                 continue;
             }

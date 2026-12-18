@@ -14,6 +14,7 @@ mod creatures;
 mod data;
 mod devrun;
 mod dialog;
+mod durability;
 mod guide;
 mod hero;
 mod inventory;
@@ -132,6 +133,7 @@ impl Plugin for HearthmoorPlugin {
                     vendor::serve_shop,
                     combat::reap,
                     combat::hero_vitals,
+                    durability::wear_on_death,
                     dialog::track,
                     realm::sync_stats,
                 )

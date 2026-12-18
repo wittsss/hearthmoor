@@ -48,6 +48,8 @@ pub(super) struct Stack {
     pub(super) guid: u64,
     pub(super) entry: u32,
     pub(super) count: u32,
+    /// Durability points lost; the item is broken when they reach its `max_durability`.
+    pub(super) lost: u32,
 }
 
 /// A refusal: the `InventoryResult` and, for a level refusal, the level asked.
@@ -73,6 +75,11 @@ pub(super) struct Change {
     pub(super) created: Vec<(u8, Stack)>,
     pub(super) destroyed: Vec<u64>,
     pub(super) recounted: Vec<Stack>,
+}
+
+/// A worn-out item: its stats count for nothing until it is repaired.
+pub(super) fn broken(st: &Stack, d: &ItemDef) -> bool {
+    d.max_durability > 0 && st.lost >= d.max_durability
 }
 
 /// The equipment slots an `InventoryType` may go in, best first (vmangos
@@ -149,7 +156,12 @@ impl Inventory {
     fn mint(&mut self, entry: u32, count: u32) -> Stack {
         let guid = HIGH_ITEM | self.next_guid;
         self.next_guid += 1;
-        Stack { guid, entry, count }
+        Stack {
+            guid,
+            entry,
+            count,
+            lost: 0,
+        }
     }
 
     /// Puts a new item straight into `slot`, as a saved game or the starting kit does.
@@ -164,6 +176,7 @@ impl Inventory {
             guid,
             entry,
             count: count.max(1),
+            lost: 0,
         };
         *cell = Some(s);
         Some(s)
@@ -428,19 +441,55 @@ impl Inventory {
         self.items().any(|(_, s)| s.entry == entry)
     }
 
-    /// Armor of everything worn.
+    /// Armor of everything worn and not broken.
     pub(super) fn armor(&self, defs: &[ItemDef]) -> u32 {
         self.equipped()
-            .filter_map(|(_, s)| def(defs, s.entry))
+            .filter_map(|(_, s)| def(defs, s.entry).filter(|d| !broken(&s, d)))
             .map(|d| d.armor)
             .sum()
     }
 
-    /// The main-hand weapon's average swing damage, 0 bare-handed.
+    /// The main-hand weapon's average swing damage, 0 bare-handed or with it broken.
     pub(super) fn weapon_damage(&self, defs: &[ItemDef]) -> f32 {
         self.get(MAIN_HAND)
-            .and_then(|s| def(defs, s.entry))
+            .and_then(|s| def(defs, s.entry).filter(|d| !broken(&s, d)))
             .map_or(0.0, |d| (d.dmg_min + d.dmg_max) / 2.0)
+    }
+
+    /// Sets the points an item has lost, as a saved game had them.
+    pub(super) fn set_lost(&mut self, slot: u8, lost: u32) {
+        if let Some(Some(st)) = self.slots.get_mut(usize::from(slot)) {
+            st.lost = lost;
+        }
+    }
+
+    /// Takes `share` of its maximum durability from every worn item that has durability, at
+    /// least a point each (vmangos `DurabilityLossAll`, 10% on death); the items that changed.
+    pub(super) fn wear(&mut self, defs: &[ItemDef], share: f32) -> Vec<Stack> {
+        let mut worn = Vec::new();
+        for slot in 0..EQUIP_END {
+            let Some(st) = self.slots[usize::from(slot)].as_mut() else {
+                continue;
+            };
+            let max = def(defs, st.entry).map_or(0, |d| d.max_durability);
+            if max == 0 || st.lost >= max {
+                continue;
+            }
+            let loss = ((max as f32 * share) as u32).max(1);
+            st.lost = (st.lost + loss).min(max);
+            worn.push(*st);
+        }
+        worn
+    }
+
+    /// Mends an item fully; the stack as it now is, `None` when it had nothing to mend.
+    pub(super) fn mend(&mut self, slot: u8) -> Option<Stack> {
+        let st = self.slots.get_mut(usize::from(slot))?.as_mut()?;
+        if st.lost == 0 {
+            return None;
+        }
+        st.lost = 0;
+        Some(*st)
     }
 }
 

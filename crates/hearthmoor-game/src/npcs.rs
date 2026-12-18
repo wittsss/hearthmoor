@@ -131,6 +131,9 @@ pub(super) fn spawn_npcs(
                 weapons: &weapons,
                 sheath: 0,
                 health: 100,
+                npc_flags: zone.vendor(n.entry).map_or(0, |v| {
+                    units::NPC_FLAG_VENDOR | if v.repair { units::NPC_FLAG_REPAIR } else { 0 }
+                }),
             },
             wow_to_bevy(pos),
             facing,
