@@ -87,7 +87,7 @@ impl Plugin for HearthmoorPlugin {
             .init_resource::<vendor::VendorRequests>()
             .init_resource::<vendor::Shop>()
             .init_resource::<combat::HeroState>()
-            .init_resource::<skills::CombatStyle>()
+            .insert_resource(save.style())
             .init_resource::<effects::Afflictions>()
             .init_resource::<creatures::Respawns>()
             .init_resource::<ui::Chronicle>()
