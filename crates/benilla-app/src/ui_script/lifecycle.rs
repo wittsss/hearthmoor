@@ -326,9 +326,12 @@ pub(super) fn font_found(
 
 /// Whether this run wants the player UI: always outside a capture, and in one only when opted in
 /// ([`crate::run_mode::capture_ui_opted_in`]), since capture baselines test the world render.
+/// Hearthmoor runs in capture mode for its server-less world and wants the UI for its bags and
+/// character window.
 fn ui_wanted(world: &World) -> bool {
     !world.contains_resource::<crate::run_mode::CaptureMode>()
         || crate::run_mode::capture_ui_opted_in()
+        || crate::hearthmoor::active()
 }
 
 /// The world-entry UI load still owed: armed at `OnEnter(InWorld)`, run by

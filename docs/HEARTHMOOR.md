@@ -28,6 +28,10 @@ The save game is `benilla-config/hearthmoor/save.toml`: skill XP and quest progr
 | Shift+1/2, or right-click a slot | Auto-cast on/off |
 | Esc | Stand down / close the talk window |
 | Wheel, Q/E, middle-drag | Zoom, turn the camera |
+| B | The bags (the stock WoW backpack) |
+| C | The character window (the stock paper doll) |
+| Right-click an item in the bags | Wear it (or take it off, from the character window) |
+| Drag an item out of the bags | Destroy it |
 
 Skills: Melee (swings), Defence (blows taken), Heroic Strike and Thunder Clap (their uses). One XP
 per point of damage, on the curve `40 · (level − 1)^2.2`. Combat level is
@@ -41,16 +45,16 @@ teaches one thing:
 | # | Quest | Giver | Teaches | Reward |
 | --- | --- | --- | --- | --- |
 | 1 | A Watchful Welcome | Deputy Willem | Talking, quest markers | Melee XP |
-| 2 | Wolves at the Treeline | Marshal McBride | Fighting, Tab, health | Melee, Defence XP |
+| 2 | Wolves at the Treeline | Marshal McBride | Fighting, Tab, health; the bags and wearing gear | Wolfskin Bracers |
 | 3 | Report to the Trainer | McBride → Llane Beshere | Abilities | Heroic Strike |
-| 4 | Steel Discipline | Llane | Cooldowns, auto-cast | XP |
-| 5 | Pelts for the Tanner | Eagan Peltskinner | Drops | Defence XP |
-| 6 | Scrap for the Forge | Janos Hammerknuckle | Gear | Militia Shortsword & Worn Wooden Shield |
-| 7 | The Ringing Blow | Llane | Skill levels (Melee 5) | Thunder Clap |
-| 8 | Thunder in the Ranks | Llane | Fighting crowds | XP |
-| 9 | The Echo Ridge Kobolds | McBride | — | XP |
-| 10 | Brigands in the Vineyard | McBride | Tougher foes | XP |
-| 11 | The Man Behind the Mask | McBride | A boss: Garrick Padfoot | Guardsman's Longsword & Lion-Crest Shield |
+| 4 | Steel Discipline | Llane | Cooldowns, auto-cast | Outfitter Gloves |
+| 5 | Pelts for the Tanner | Eagan Peltskinner | Drops | Soft Fur-lined Shoes |
+| 6 | Scrap for the Forge | Janos Hammerknuckle | Weapons and armor | Militia Shortsword |
+| 7 | The Ringing Blow | Llane | Skill levels (Melee 5) | Thunder Clap, Tapered Pants |
+| 8 | Thunder in the Ranks | Llane | Fighting crowds | Ensign Cloak |
+| 9 | The Echo Ridge Kobolds | McBride | — | Outfitter Belt |
+| 10 | Brigands in the Vineyard | McBride | Tougher foes | Layered Tunic |
+| 11 | The Man Behind the Mask | McBride | A boss: Garrick Padfoot | Pikeman Shield |
 
 A gold label points the way to the nearest thing the quest log wants: a foe to fight, the person to
 hand a finished quest to, or, with nothing taken, someone with a quest to give. It sits over the
@@ -58,7 +62,25 @@ goal when the goal is on screen, and on the screen's edge (« » ^ v) when it is
 Quest, loot, level-up and talk sounds are the client's own interface sounds, by `SoundEntries`
 name (`hearthmoor/sounds.rs`).
 
-Gear tiers (`hearthmoor/gear.rs`) add swing damage and block, and change what the hero holds.
+### Items, the bags and the character window
+
+The hero is a real player to the client. hearthmoor/realm.rs stands in for a server for the hero
+and its items only: it creates the hero (a human warrior) and every item it carries, answers the
+client's item and name queries from the zone file's `[[item]]` rows (exported from VMaNGOS'
+`item_template`), and applies what the stock bags and character window ask (wear, take off,
+swap, split, destroy) by the rules in hearthmoor/inventory.rs. So the bags, the paper doll and
+the item tooltips are the stock WoW interface, and the body in the world and on the paper doll is
+dressed from what is worn, as the client dresses any player.
+
+The hero starts in a human warrior's kit (Recruit's Shirt, Pants and Boots, Worn Shortsword, Worn
+Wooden Shield). Each quest after the first gives one piece into the backpack; a quest whose items
+will not fit waits until there is room. What is worn counts in the fight: the main-hand weapon's
+average damage adds to each swing, and armor softens blows as 1.12 does,
+`armor / (armor + 400 + 85 x attacker level)`, on top of Defence's 1% per level (capped at 60%).
+
+hearthmoor/stockui.rs hides the parts of the stock interface that Hearthmoor's own panels replace
+(action bars, unit frames, minimap, chat) and clears the stock bindings on Tab, 1 and 2 for the
+session. A save from before items gets the starting kit and the items of the quests it had done.
 McBride and Llane stand indoors in the database. The content moves them outdoors
 (`npc_place`), because the camera cannot see under the abbey roof.
 
@@ -67,13 +89,16 @@ McBride and Llane stand indoors in the database. The content moves them outdoors
 `hearthmoor/devrun.rs` drives unattended runs:
 
 - `HEARTHMOOR_AUTOQUEST=1` plays the whole chain: it talks, accepts, fights what each objective
-  asks, rests when hurt and hands quests in.
+  asks, rests when hurt and hands quests in. It wears each reward, and pictures the bags and the
+  character window before and after.
 - `HEARTHMOOR_EXIT_WHEN_DONE=1` quits when the chain is done.
 - `HEARTHMOOR_TOUR=1` visits each quest giver, logs whether they stand indoors and takes a picture.
 - `HEARTHMOOR_SPEED=3` runs game time at 3×.
 - `HEARTHMOOR_SHOTS=<dir>` and `HEARTHMOOR_SHOT_EVERY=<s>` write pictures.
 - `HEARTHMOOR_MAX_S=<s>` quits after that many seconds.
 - `HEARTHMOOR_AUTOFIGHT=1` fights whatever is nearest.
+- `HEARTHMOOR_OPEN=1` opens the bags and the character window ten seconds in.
+- With `HEARTHMOOR_AUTOQUEST`, the bot also wears each reward through the stock bag's right-click.
 - `BENILLA_HOME=<dir>` keeps a test run's save apart from yours.
 
 Example:

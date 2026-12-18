@@ -77,6 +77,9 @@ impl Plugin for NetPlugin {
         if !self.connect {
             app.insert_resource(NetOffline);
         }
+        if let Some((events, commands)) = handles.offline {
+            app.insert_resource(OfflineLink { events, commands });
+        }
         game_time::register(app);
         world::register(app);
         session::register(app);
@@ -517,6 +520,16 @@ impl NetEvents {
     pub(crate) fn for_test(rx: Receiver<SessionEvent>) -> Self {
         Self(rx)
     }
+}
+
+/// The IO thread's ends in a run without one ([`NetOffline`]): what a server-less game on top of
+/// the client (Hearthmoor) answers through, speaking the decoded protocol both ways.
+#[derive(Resource)]
+pub(crate) struct OfflineLink {
+    /// Into the drain, as the read thread's decoded packets come.
+    pub(crate) events: crossbeam_channel::Sender<SessionEvent>,
+    /// What the client sent, as the write thread would take it.
+    pub(crate) commands: Receiver<ClientCommand>,
 }
 
 /// The outbound command channel.

@@ -197,8 +197,11 @@ fn objectives_block(
     }
 }
 
-fn rewards_block(p: &mut ChildSpawnerCommands, f: &Handle<Font>, q: &QuestDef) {
-    let lines = q.reward.describe();
+fn rewards_block(p: &mut ChildSpawnerCommands, f: &Handle<Font>, q: &QuestDef, zone: &Zone) {
+    let lines = q.reward.describe(|e| {
+        zone.item(e)
+            .map_or_else(|| format!("item {e}"), |d| d.name.clone())
+    });
     if lines.is_empty() {
         return;
     }
@@ -218,9 +221,11 @@ fn row(p: &mut ChildSpawnerCommands, build: impl FnOnce(&mut ChildSpawnerCommand
 }
 
 /// Rebuilds the window when it changed.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_dialog(
     mut commands: Commands,
     assets: Res<AssetServer>,
+    zone: Res<Zone>,
     dialog: Res<Dialog>,
     quests: Res<Quests>,
     skills: Res<Skills>,
@@ -299,7 +304,7 @@ pub(super) fn draw_dialog(
                 ));
                 p.spawn(text(&f, q.text.clone(), 15.0, TEXT));
                 objectives_block(p, &f, &quests, &skills, q, false);
-                rewards_block(p, &f, q);
+                rewards_block(p, &f, q, &zone);
                 row(p, |r| {
                     r.spawn(button(&f, "Accept", Action::Accept(id.clone()), true));
                     r.spawn(button(&f, "Decline", Action::Close, false));
@@ -322,7 +327,7 @@ pub(super) fn draw_dialog(
                 };
                 p.spawn(text(&f, q.title.clone(), 18.0, GOLD));
                 p.spawn(text(&f, q.complete.clone(), 15.0, TEXT));
-                rewards_block(p, &f, q);
+                rewards_block(p, &f, q, &zone);
                 row(p, |r| {
                     r.spawn(button(
                         &f,
@@ -336,7 +341,8 @@ pub(super) fn draw_dialog(
     });
 }
 
-/// Pays a quest's reward: XP, a new ability, better gear.
+/// Pays a quest's reward: XP and a new ability. Its items come from [`super::realm`], which sees
+/// the quest done.
 fn pay(
     q: &QuestDef,
     skills: &mut Skills,
@@ -363,9 +369,6 @@ fn pay(
             _ => "",
         };
         chronicle.say(format!("You learned {}{key}!", s.name()), 0xA8C8F0);
-    }
-    if let Some(t) = q.reward.gear.and_then(super::gear::tier) {
-        chronicle.say(format!("You equip {}.", t.describe()), 0xA8C8F0);
     }
 }
 
@@ -452,6 +455,17 @@ pub(super) fn run(
             dialog.close();
         }
         Action::Complete(id) => {
+            let wants = quests
+                .book
+                .quest(&id)
+                .map_or(0, |q| q.reward.items.len() as u32);
+            if wants > quests.pack_room {
+                chronicle.say(
+                    "Your pack is full. Make room (drag an item out of your bags to destroy it), then hand this in.",
+                    0xFF6A5A,
+                );
+                return;
+            }
             if quests.complete(&id, skills) {
                 if let Some(q) = quests.book.quest(&id) {
                     chronicle.cue(sounds::QUEST_COMPLETE);

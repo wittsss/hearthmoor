@@ -21,6 +21,138 @@ pub(super) struct ZoneFile {
     pub(super) spawn: Vec<SpawnDef>,
     #[serde(default)]
     pub(super) npc: Vec<NpcDef>,
+    #[serde(default)]
+    pub(super) item: Vec<ItemDef>,
+}
+
+/// An item template, as `item_template` has it: what the client's item query answer carries
+/// ([`ItemDef::info`]) and what Hearthmoor's own rules read.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub(super) struct ItemDef {
+    pub(super) entry: u32,
+    pub(super) name: String,
+    pub(super) class: u32,
+    pub(super) subclass: u32,
+    /// `ItemDisplayInfo` id: the icon, and the model or textures it is worn as.
+    pub(super) display: u32,
+    pub(super) quality: u32,
+    #[serde(default)]
+    pub(super) flags: u32,
+    #[serde(default)]
+    pub(super) buy_price: u32,
+    #[serde(default)]
+    pub(super) sell_price: u32,
+    /// `InventoryType`: which equipment slot it goes in; 0 for none.
+    pub(super) inventory_type: u32,
+    #[serde(default)]
+    pub(super) item_level: u32,
+    #[serde(default)]
+    pub(super) required_level: u32,
+    #[serde(default)]
+    pub(super) max_count: u32,
+    #[serde(default = "one")]
+    pub(super) stackable: u32,
+    #[serde(default)]
+    pub(super) armor: u32,
+    #[serde(default)]
+    pub(super) dmg_min: f32,
+    #[serde(default)]
+    pub(super) dmg_max: f32,
+    #[serde(default)]
+    pub(super) dmg_type: u32,
+    #[serde(default)]
+    pub(super) delay_ms: u32,
+    #[serde(default)]
+    pub(super) block: u32,
+    #[serde(default)]
+    pub(super) bonding: u32,
+    #[serde(default)]
+    pub(super) material: u32,
+    #[serde(default)]
+    pub(super) sheath: u32,
+    #[serde(default)]
+    pub(super) max_durability: u32,
+    #[serde(default)]
+    pub(super) container_slots: u32,
+    #[serde(default)]
+    pub(super) description: String,
+    /// `(ItemModType, value)` pairs.
+    #[serde(default)]
+    pub(super) stats: Vec<(u32, i32)>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+impl ItemDef {
+    /// The template as `SMSG_ITEM_QUERY_SINGLE_RESPONSE` would carry it; what the template has no
+    /// column for here is the query's own zero, and no class or race is barred.
+    pub(super) fn info(&self) -> benilla_protocol::ItemInfo {
+        let damages = if self.dmg_max > 0.0 {
+            vec![benilla_protocol::messages::ItemDamage {
+                min: self.dmg_min,
+                max: self.dmg_max,
+                school: self.dmg_type,
+            }]
+        } else {
+            Vec::new()
+        };
+        benilla_protocol::ItemInfo {
+            class: self.class,
+            subclass: self.subclass,
+            name: self.name.clone(),
+            display_info_id: self.display,
+            quality: self.quality,
+            flags: self.flags,
+            buy_price: self.buy_price,
+            sell_price: self.sell_price,
+            inventory_type: self.inventory_type,
+            allowable_class: -1,
+            allowable_race: -1,
+            item_level: self.item_level,
+            required_level: self.required_level,
+            required_skill: 0,
+            required_skill_rank: 0,
+            required_spell: 0,
+            required_honor_rank: 0,
+            required_city_rank: 0,
+            required_rep_faction: 0,
+            required_rep_rank: 0,
+            max_count: self.max_count,
+            stackable: self.stackable.max(1),
+            container_slots: self.container_slots,
+            stats: self.stats.clone(),
+            damages,
+            dmg_min: self.dmg_min,
+            dmg_max: self.dmg_max,
+            dmg_type: self.dmg_type,
+            armor: self.armor,
+            resistances: [0; 6],
+            delay_ms: self.delay_ms,
+            ammo_type: 0,
+            ranged_mod_range: 0.0,
+            spells: Vec::new(),
+            spell_charges_0: 0,
+            use_spell: None,
+            bonding: self.bonding,
+            description: self.description.clone(),
+            page_text: 0,
+            language_id: 0,
+            page_material: 0,
+            start_quest: 0,
+            lock_id: 0,
+            material: self.material,
+            sheath: self.sheath,
+            random_property: 0,
+            block: self.block,
+            item_set: 0,
+            max_durability: self.max_durability,
+            area: 0,
+            map: 0,
+            bag_family: 0,
+        }
+    }
 }
 
 /// A friendly person of the zone: quest givers, trainers, guards and townsfolk.
@@ -163,9 +295,14 @@ impl Zone {
                     creature: Vec::new(),
                     spawn: Vec::new(),
                     npc: Vec::new(),
+                    item: Vec::new(),
                 })
             }
         }
+    }
+
+    pub(super) fn item(&self, entry: u32) -> Option<&ItemDef> {
+        self.0.item.iter().find(|i| i.entry == entry)
     }
 
     pub(super) fn creature(&self, entry: u32) -> Option<&CreatureDef> {

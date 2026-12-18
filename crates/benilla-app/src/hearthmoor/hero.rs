@@ -7,23 +7,12 @@ use super::camera::CursorGround;
 use super::combat::{HeroState, Target, MELEE_REACH};
 use super::creatures::Creature;
 use super::data::Zone;
-use super::gear;
 use super::npcs::{Npc, TalkOrder, TALK_RANGE};
-use super::quests::Quests;
-use super::units::{self, face, flat, wow_to_bevy, UnitSpec};
+use super::units::{self, face, flat, wow_to_bevy};
 use crate::creature_anim::{move_flags, MovementState};
 
 #[derive(Component)]
 pub(super) struct Hero;
-
-/// The guid serial the hero's first body takes; people and creature serials sit far above it.
-const HERO_SERIAL: u64 = 1;
-
-/// The Northshire Guard's look (`CreatureDisplayInfo` 3167); what it holds is its gear tier
-/// ([`gear`]), weapons drawn.
-const HERO_DISPLAY: u32 = 3167;
-/// Human (1), Warrior (1), male (0), rage (1).
-const HERO_BYTES0: u32 = 1 | 1 << 8 | 1 << 24;
 
 /// Run speed in yards per second, the reference's 7.0.
 pub(super) const RUN_SPEED: f32 = 7.0;
@@ -42,67 +31,27 @@ pub(super) fn hero_start(zone: &Zone) -> Vec3 {
     wow_to_bevy(zone.0.start)
 }
 
-fn spawn_body(commands: &mut Commands, tier: u8, hp: f32, pos: Vec3, rotation: Quat) {
-    let e = units::spawn_unit(
-        commands,
-        &UnitSpec {
-            // A fresh guid per body, so the old one's teardown never touches the new.
-            serial: HERO_SERIAL + u64::from(tier),
-            display: HERO_DISPLAY,
-            scale: 1.0,
-            level: 1,
-            faction: units::FACTION_FRIENDLY,
-            bytes0: HERO_BYTES0,
-            weapons: gear::worn(tier).items,
-            sheath: 1,
-            health: hp.max(1.0) as u32,
-        },
-        pos,
-        0.0,
-    );
-    commands
-        .entity(e)
-        .insert((Hero, Worn(tier)))
-        .insert(Transform::from_translation(pos).with_rotation(rotation));
-}
-
-/// The gear tier the hero's body was built with.
-#[derive(Component)]
-pub(super) struct Worn(u8);
-
-pub(super) fn spawn_hero(
+/// Makes the realm's player the hero: [super::realm] creates it as our own player, and the
+/// client gives it its body and dresses it from what it wears.
+pub(super) fn adopt(
     mut commands: Commands,
     zone: Res<Zone>,
-    state: Res<HeroState>,
-    quests: Res<Quests>,
+    player: Query<Entity, (With<crate::net::SelfPlayer>, Without<Hero>)>,
+    hero: Query<(), With<Hero>>,
 ) {
-    spawn_body(
-        &mut commands,
-        quests.gear_tier(),
-        state.max_hp,
-        hero_start(&zone),
-        Quat::IDENTITY,
-    );
-}
-
-/// New gear means a new body: the hero is rebuilt where it stands, holding what it earned.
-pub(super) fn dress(
-    mut commands: Commands,
-    quests: Res<Quests>,
-    state: Res<HeroState>,
-    hero: Query<(Entity, &Transform, &Worn), With<Hero>>,
-) {
-    let tier = quests.gear_tier();
-    let Ok((e, tf, worn)) = hero.single() else {
-        return;
-    };
-    if worn.0 == tier {
+    if !hero.is_empty() {
         return;
     }
-    commands.entity(e).despawn();
-    spawn_body(&mut commands, tier, state.hp, tf.translation, tf.rotation);
+    let Ok(e) = player.single() else {
+        return;
+    };
+    commands.entity(e).insert((
+        Hero,
+        units::HmEntity,
+        MovementState::default(),
+        Transform::from_translation(hero_start(&zone)),
+    ));
 }
-
 /// What a click landed on.
 enum Pick {
     Creature(Entity),

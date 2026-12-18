@@ -1,5 +1,6 @@
-//! The save game, `benilla-config/hearthmoor/save.toml`: skill XP and quest progress. Read once at
-//! start, written a few seconds after a skill changes, at once after a quest step, and on exit.
+//! The save game, `benilla-config/hearthmoor/save.toml`: the hero's name, skill XP, quest progress
+//! and belongings. Read once at start, written a few seconds after a skill changes, at once after a
+//! quest step or an item move, and on exit.
 
 use std::collections::BTreeMap;
 
@@ -7,6 +8,7 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::quests::Quests;
+use super::realm::Belongings;
 use super::skills::Skills;
 
 /// Seconds a skill change may wait before it is written.
@@ -14,12 +16,32 @@ const SKILL_SAVE_EVERY: f32 = 10.0;
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
 pub(super) struct SaveFile {
+    /// The hero's name; "Recruit" when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) name: Option<String>,
     /// XP by skill key.
     #[serde(default)]
     pub(super) xp: BTreeMap<String, u64>,
     /// Quests taken, by id.
     #[serde(default)]
     pub(super) quests: BTreeMap<String, QuestSave>,
+    /// Everything the hero carries and wears, by player slot; `None` in a save from before items,
+    /// which starts from the kit and the rewards of the quests it had done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) items: Option<Vec<ItemSave>>,
+}
+
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq, Clone, Copy)]
+pub(super) struct ItemSave {
+    /// Player array slot: 0-18 worn, 23-38 the backpack.
+    pub(super) slot: u8,
+    pub(super) entry: u32,
+    #[serde(default = "one")]
+    pub(super) count: u32,
+}
+
+fn one() -> u32 {
+    1
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq, Clone)]
@@ -77,11 +99,62 @@ fn write(save: &SaveFile) {
     }
 }
 
-fn snapshot(skills: &Skills, quests: &Quests) -> SaveFile {
+fn snapshot(skills: &Skills, quests: &Quests, b: &Belongings) -> SaveFile {
     let mut save = SaveFile::default();
     skills.write_save(&mut save);
     quests.write_save(&mut save);
+    save.name = Some(b.name.clone());
+    save.items = Some(
+        b.inv
+            .items()
+            .map(|(slot, s)| ItemSave {
+                slot,
+                entry: s.entry,
+                count: s.count,
+            })
+            .collect(),
+    );
     save
+}
+
+/// The hero's belongings from the save: its items where it left them, or for a save from before
+/// items, the starting kit with the items of every quest it had handed in.
+pub(super) fn belongings(
+    save: &SaveFile,
+    book: &super::quests::Book,
+    zone: &super::data::Zone,
+) -> Belongings {
+    let name = save
+        .name
+        .clone()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "Recruit".to_string());
+    let inv = match &save.items {
+        Some(items) => {
+            let mut inv = super::inventory::Inventory::default();
+            for i in items {
+                if inv.place(i.slot, i.entry, i.count).is_none() {
+                    warn!(
+                        "hearthmoor: save: item {} has no room at slot {}",
+                        i.entry, i.slot
+                    );
+                }
+            }
+            inv
+        }
+        None => {
+            let mut inv = super::realm::starting_kit();
+            for q in &book.quest {
+                if save.quests.get(&q.id).is_some_and(|s| s.done) {
+                    for e in &q.reward.items {
+                        let _ = inv.add(&zone.0.item, *e, 1);
+                    }
+                }
+            }
+            inv
+        }
+    };
+    Belongings::new(inv, name)
 }
 
 /// Writes the game when a quest moved, a while after a skill did, and on the way out.
@@ -91,16 +164,18 @@ pub(super) fn autosave(
     mut exits: MessageReader<AppExit>,
     mut skills: ResMut<Skills>,
     mut quests: ResMut<Quests>,
+    mut b: ResMut<Belongings>,
 ) {
     *since += time.delta_secs();
     let exiting = exits.read().count() > 0;
-    let due = quests.dirty || (skills.dirty && *since >= SKILL_SAVE_EVERY);
-    if !(due || exiting && (skills.dirty || quests.dirty)) {
+    let due = quests.dirty || b.dirty || (skills.dirty && *since >= SKILL_SAVE_EVERY);
+    if !(due || exiting && skills.dirty) {
         return;
     }
-    write(&snapshot(&skills, &quests));
+    write(&snapshot(&skills, &quests, &b));
     skills.dirty = false;
     quests.dirty = false;
+    b.dirty = false;
     *since = 0.0;
 }
 
@@ -126,7 +201,43 @@ mod tests {
                 progress: vec![3],
             },
         );
+        save.name = Some("Aldric".into());
+        save.items = Some(vec![
+            ItemSave {
+                slot: 15,
+                entry: 25,
+                count: 1,
+            },
+            ItemSave {
+                slot: 23,
+                entry: 6070,
+                count: 1,
+            },
+        ]);
         let text = toml::to_string(&save).unwrap();
         assert_eq!(toml::from_str::<SaveFile>(&text).unwrap(), save);
+    }
+
+    #[test]
+    fn a_save_from_before_items_gets_the_kit_and_its_rewards() {
+        let book = super::super::quests::Book::northshire();
+        let zone = super::super::data::Zone::load_or_empty();
+        let mut save = SaveFile::default();
+        save.quests.insert(
+            "wolves".into(),
+            QuestSave {
+                done: true,
+                progress: vec![6],
+            },
+        );
+        let b = belongings(&save, &book, &zone);
+        assert_eq!(b.name, "Recruit");
+        assert_eq!(b.inv.get(15).map(|s| s.entry), Some(25));
+        // The bracers come only with the zone file's item rows, which a clone without data lacks.
+        if zone.item(6070).is_some() {
+            assert!(b.inv.holds(6070));
+        }
+        let fresh = belongings(&SaveFile::default(), &book, &zone);
+        assert!(!fresh.inv.holds(6070));
     }
 }

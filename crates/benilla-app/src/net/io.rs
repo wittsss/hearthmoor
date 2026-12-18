@@ -270,6 +270,12 @@ pub(super) struct NetHandles {
     pub(super) login: Sender<LoginRequest>,
     pub(super) login_abandon: Arc<AtomicU64>,
     pub(super) ping: Arc<Mutex<PingClock>>,
+    /// With no IO thread, the ends it would hold: a crate on top that answers in its place feeds
+    /// the events and reads the commands ([`super::OfflineLink`]).
+    pub(super) offline: Option<(
+        crossbeam_channel::Sender<SessionEvent>,
+        Receiver<ClientCommand>,
+    )>,
 }
 
 /// Spawns the read thread with its park and cycle loop, and the one long-lived write thread.
@@ -284,7 +290,7 @@ pub(super) fn spawn_net(connect: bool) -> NetHandles {
     let (login_tx, login_rx) = crossbeam_channel::unbounded::<LoginRequest>();
     let login_abandon = Arc::new(AtomicU64::new(0));
     let ping_clock = Arc::new(Mutex::new(PingClock::default()));
-    if connect {
+    let offline = if connect {
         // The writer thread outlives connections; the read thread hands it each world entry's
         // WorldWriter and takes it back after a logout.
         let (writer_tx, writer_rx) = crossbeam_channel::unbounded::<WriterSwap>();
@@ -343,9 +349,12 @@ pub(super) fn spawn_net(connect: bool) -> NetHandles {
                 }
             })
             .expect("spawn wow-net thread");
-    }
-    // Not connecting (capture mode): the channel ends drop here, sends become ignored `Err`s and
-    // the event stream stays empty.
+        None
+    } else {
+        // Not connecting (capture mode, Hearthmoor): the ends go to [`super::OfflineLink`]; with
+        // nobody reading them, sends are kept unread and the event stream stays empty.
+        Some((events_tx, cmd_rx))
+    };
     NetHandles {
         events: events_rx,
         commands: cmd_tx,
@@ -354,6 +363,7 @@ pub(super) fn spawn_net(connect: bool) -> NetHandles {
         login: login_tx,
         login_abandon,
         ping: ping_clock,
+        offline,
     }
 }
 

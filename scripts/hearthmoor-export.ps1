@@ -32,6 +32,9 @@ $zones = @{
         # Sammuel, Brother Paxton, Khelden Bremen, Northshire Guard, Northshire Peasant.
         npcs = @(823, 197, 911, 196, 78, 1213, 190, 152, 11940, 9296, 6373, 459, 915, 375, 925, 951, 198, 1642, 11260)
         start = @(-8949.95, -132.49, 83.53)
+        # Items the hero starts with or earns: a human warrior's starting kit (playercreateinfo_item),
+        # then Northshire's own quest rewards.
+        items = @(25, 38, 39, 40, 2362, 6070, 11192, 80, 1161, 6076, 3070, 2186, 60, 6078)
     }
 }
 $z = $zones[$Zone]
@@ -159,9 +162,57 @@ foreach ($p in $people) {
     $npcCount++
 }
 
+# The items, with every field SMSG_ITEM_QUERY_SINGLE_RESPONSE carries that Hearthmoor's items use.
+$itemIds = $z.items -join ','
+$items = Invoke-Query @"
+SELECT i.entry, i.name, i.class, i.subclass, i.display_id, i.quality, i.flags, i.buy_price,
+       i.sell_price, i.inventory_type, i.item_level, i.required_level, i.max_count, i.stackable,
+       i.armor, i.dmg_min1, i.dmg_max1, i.dmg_type1, i.delay, i.block, i.bonding, i.material,
+       i.sheath, i.max_durability, i.container_slots, IFNULL(i.description, ''),
+       i.stat_type1, i.stat_value1, i.stat_type2, i.stat_value2, i.stat_type3, i.stat_value3
+FROM item_template i
+WHERE i.entry IN ($itemIds)
+  AND i.patch = (SELECT MAX(p.patch) FROM item_template p WHERE p.entry = i.entry)
+ORDER BY i.entry;
+"@
+foreach ($i in $items) {
+    $f = $i
+    $stats = @()
+    for ($k = 26; $k -lt 32; $k += 2) { if ($f[$k] -ne '0' -and $f[$k + 1] -ne '0') { $stats += "[$($f[$k]), $($f[$k + 1])]" } }
+    [void]$out.AppendLine('[[item]]')
+    [void]$out.AppendLine("entry = $($f[0])")
+    [void]$out.AppendLine("name = $(Format-Str $f[1])")
+    [void]$out.AppendLine("class = $($f[2])")
+    [void]$out.AppendLine("subclass = $($f[3])")
+    [void]$out.AppendLine("display = $($f[4])")
+    [void]$out.AppendLine("quality = $($f[5])")
+    [void]$out.AppendLine("flags = $($f[6])")
+    [void]$out.AppendLine("buy_price = $($f[7])")
+    [void]$out.AppendLine("sell_price = $($f[8])")
+    [void]$out.AppendLine("inventory_type = $($f[9])")
+    [void]$out.AppendLine("item_level = $($f[10])")
+    [void]$out.AppendLine("required_level = $($f[11])")
+    [void]$out.AppendLine("max_count = $($f[12])")
+    [void]$out.AppendLine("stackable = $($f[13])")
+    [void]$out.AppendLine("armor = $($f[14])")
+    [void]$out.AppendLine("dmg_min = $(Format-Num $f[15])")
+    [void]$out.AppendLine("dmg_max = $(Format-Num $f[16])")
+    [void]$out.AppendLine("dmg_type = $($f[17])")
+    [void]$out.AppendLine("delay_ms = $($f[18])")
+    [void]$out.AppendLine("block = $($f[19])")
+    [void]$out.AppendLine("bonding = $($f[20])")
+    [void]$out.AppendLine("material = $($f[21])")
+    [void]$out.AppendLine("sheath = $($f[22])")
+    [void]$out.AppendLine("max_durability = $($f[23])")
+    [void]$out.AppendLine("container_slots = $($f[24])")
+    [void]$out.AppendLine("description = $(Format-Str $f[25])")
+    [void]$out.AppendLine("stats = [$($stats -join ', ')]")
+    [void]$out.AppendLine()
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 $dir = Join-Path $root 'hearthmoor-data'
 New-Item -ItemType Directory -Force $dir | Out-Null
 $file = Join-Path $dir "$Zone.toml"
 [IO.File]::WriteAllText($file, $out.ToString(), [Text.UTF8Encoding]::new($false))
-"wrote $file : $($templates.Count) creature types, $count spawns, $npcCount people"
+"wrote $file : $($templates.Count) creature types, $count spawns, $npcCount people, $($items.Count) items"

@@ -11,6 +11,7 @@
 //! - `HEARTHMOOR_SHOT=<png>` writes one picture at `HEARTHMOOR_SHOT_AT` seconds (default 30) and
 //!   quits two seconds later.
 //! - `HEARTHMOOR_MAX_S=<s>` quits after that many real seconds.
+//! - `HEARTHMOOR_OPEN=1` opens the stock bags and character window ten seconds in.
 
 use benilla_world::world_point::WorldPoint;
 use bevy::prelude::*;
@@ -42,7 +43,10 @@ pub(super) fn plugin(app: &mut App) {
     }
     if env_on("HEARTHMOOR_AUTOQUEST") {
         app.init_resource::<Bot>()
-            .add_systems(Update, autoquest.after(after_input));
+            .add_systems(Update, (autoquest.after(after_input), wear_rewards));
+    }
+    if env_on("HEARTHMOOR_OPEN") {
+        app.add_systems(Update, open_windows);
     }
     if env_on("HEARTHMOOR_TOUR") {
         app.add_systems(Update, tour.after(after_input));
@@ -180,6 +184,87 @@ fn crowd_goal(quests: &Quests, skills: &Skills) -> Option<u32> {
 
 /// Plays the quest chain.
 #[allow(clippy::too_many_arguments)]
+/// Opens the bags and the character window once, ten seconds in, for a picture of what is worn.
+fn open_windows(
+    real: Res<Time<Real>>,
+    mut calls: ResMut<super::stockui::StockCalls>,
+    mut done: Local<bool>,
+) {
+    if !*done && real.elapsed_secs() >= 10.0 {
+        *done = true;
+        calls
+            .0
+            .push("OpenAllBags() ToggleCharacter(\"PaperDollFrame\")".into());
+    }
+}
+/// The bot wears what it is given, as a player would: each new piece in the pack is right-clicked
+/// through the stock bag's own call, and the bags and character window are pictured open. A piece
+/// once worn is not put back on when a newer one sends it to the pack.
+fn wear_rewards(
+    real: Res<Time<Real>>,
+    zone: Res<Zone>,
+    b: Res<super::realm::Belongings>,
+    mut calls: ResMut<super::stockui::StockCalls>,
+    mut shots: ResMut<Shots>,
+    mut seen: Local<u32>,
+    mut wait: Local<Option<(f32, u32)>>,
+    mut known: Local<std::collections::HashSet<u32>>,
+    mut later: Local<Vec<(f32, String)>>,
+) {
+    let now = real.elapsed_secs();
+    // The clicks wait for the client to have the new item in its bag, as a player's would.
+    later.retain(|(t, call)| {
+        let due = now >= *t;
+        if due {
+            calls.0.push(call.clone());
+        }
+        !due
+    });
+    if *seen == b.rev {
+        // Close the windows a little after they were pictured.
+        if let Some((t, rev)) = *wait {
+            if now >= t {
+                *wait = None;
+                calls
+                    .0
+                    .push("CloseAllBags() HideUIPanel(CharacterFrame)".into());
+                info!("bot: closed the bags (rev {rev})");
+            }
+        }
+        return;
+    }
+    *seen = b.rev;
+    known.extend(
+        b.inv
+            .items()
+            .filter(|(slot, _)| *slot < super::inventory::EQUIP_END)
+            .map(|(_, s)| s.entry),
+    );
+    let wearable: Vec<u8> = b
+        .inv
+        .items()
+        .filter(|(slot, s)| {
+            *slot >= super::inventory::PACK_FIRST
+                && zone.item(s.entry).is_some_and(|d| d.inventory_type != 0)
+                && known.insert(s.entry)
+        })
+        .map(|(slot, _)| slot)
+        .collect();
+    if wearable.is_empty() {
+        return;
+    }
+    calls
+        .0
+        .push("OpenAllBags() ToggleCharacter(\"PaperDollFrame\")".into());
+    shots.ask(now, 1.0, &format!("bags_r{}", b.rev));
+    for slot in wearable {
+        let n = slot - super::inventory::PACK_FIRST + 1;
+        info!("bot: wearing the piece in backpack slot {n}");
+        later.push((now + 1.2, format!("UseContainerItem(0, {n})")));
+    }
+    shots.ask(now, 2.2, &format!("worn_r{}", b.rev));
+    *wait = Some((now + 3.0, b.rev));
+}
 fn autoquest(
     real: Res<Time<Real>>,
     zone: Res<Zone>,

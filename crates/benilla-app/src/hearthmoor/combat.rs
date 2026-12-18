@@ -5,19 +5,21 @@ use bevy::prelude::*;
 
 use super::creatures::{Creature, Mode, Respawns};
 use super::data::Zone;
-use super::gear;
 use super::hero::{hero_start, Hero, MoveOrder};
 use super::quests::{AbilityLanded, Killed, Quests};
+use super::realm::Belongings;
 use super::rng::Rng;
 use super::skills::{Skill, Skills};
 use super::ui::Chronicle;
 use super::units::{self, flat, Fx};
 use crate::net::ObjectStore;
+use bevy::ecs::system::SystemParam;
 
 /// Melee reach from the hero's centre to a body's edge, yards.
 pub(super) const MELEE_REACH: f32 = 2.6;
-/// The hero's swing timer, seconds.
+/// The hero's swing timer, seconds, and as the character window's attack time.
 const HERO_SWING_S: f32 = 2.0;
+pub(super) const SWING_MS: u32 = 2000;
 /// XP per point of damage dealt or taken. One keeps Northshire's skills near level 6-8 by the
 /// end of its quests, the zone's 1-6 range.
 const XP_PER_DAMAGE: f32 = 1.0;
@@ -130,14 +132,44 @@ fn max_hp(defence: u32) -> f32 {
     100.0 + 14.0 * defence as f32
 }
 
-/// An auto-attack swing grows with Melee and the weapon.
-fn swing_damage(melee: u32, gear: &gear::GearTier) -> f32 {
-    6.0 + 2.2 * melee as f32 + gear.damage
+/// The weapon damage the base swing already counts: the Worn Shortsword's average, so the
+/// starting blade adds nothing and a better one adds its difference.
+const BASE_WEAPON: f32 = 2.0;
+
+/// An auto-attack swing grows with Melee and the main-hand weapon's average damage.
+fn swing_damage(melee: u32, weapon: f32) -> f32 {
+    (6.0 + 2.2 * melee as f32 + weapon - BASE_WEAPON).max(1.0)
 }
 
-/// Blows land softer with Defence, 1 % per level, and the shield.
-fn mitigation(defence: u32, gear: &gear::GearTier) -> f32 {
-    (defence as f32 * 0.01 + gear.block).min(MITIGATION_CAP)
+/// A swing's spread around its middle, for the character window's damage line.
+pub(super) fn swing_range(skills: &Skills, weapon: f32) -> (f32, f32) {
+    let mid = swing_damage(skills.level(Skill::Melee), weapon);
+    (mid * 0.8, mid * 1.2)
+}
+
+/// Blows land softer with Defence, 1 % per level, and with armor as 1.12 reduces physical damage:
+/// `armor / (armor + 400 + 85 * attacker level)` (vmangos `Unit::CalcArmorReducedDamage`).
+fn mitigation(defence: u32, armor: u32, attacker_level: u8) -> f32 {
+    let armor = armor as f32;
+    let reduced = armor / (armor + 400.0 + 85.0 * f32::from(attacker_level));
+    (defence as f32 * 0.01 + reduced).min(MITIGATION_CAP)
+}
+
+/// What the hero wears, as the fight reads it.
+#[derive(SystemParam)]
+pub(super) struct Worn<'w> {
+    belongings: Res<'w, Belongings>,
+    zone: Res<'w, Zone>,
+}
+
+impl Worn<'_> {
+    fn weapon(&self) -> f32 {
+        self.belongings.inv.weapon_damage(&self.zone.0.item)
+    }
+
+    fn armor(&self) -> u32 {
+        self.belongings.inv.armor(&self.zone.0.item)
+    }
 }
 
 /// Trains `skill`, announcing a level reached.
@@ -229,7 +261,7 @@ pub(super) fn hero_attacks(
     mut fx: Fx,
     mut chronicle: ResMut<Chronicle>,
     mut kills: MessageWriter<Killed>,
-    quests: Res<Quests>,
+    worn: Worn,
     hero: Query<(Entity, &Transform), With<Hero>>,
     mut creatures: Query<(&Transform, &mut Creature, &mut ObjectStore), Without<Hero>>,
 ) {
@@ -254,8 +286,10 @@ pub(super) fn hero_attacks(
     if gap > MELEE_REACH || state.swing_t > 0.0 {
         return;
     }
-    let gear = gear::worn(quests.gear_tier());
-    let (dmg, crit) = roll(&mut rng, swing_damage(skills.level(Skill::Melee), gear));
+    let (dmg, crit) = roll(
+        &mut rng,
+        swing_damage(skills.level(Skill::Melee), worn.weapon()),
+    );
     state.swing_t = HERO_SWING_S;
     state.calm_t = 0.0;
     fx.swing(hero_e, e, dmg);
@@ -286,7 +320,7 @@ pub(super) fn cast_abilities(
     mut chronicle: ResMut<Chronicle>,
     mut kills: MessageWriter<Killed>,
     mut landed: MessageWriter<AbilityLanded>,
-    quests: Res<Quests>,
+    worn: Worn,
     hero: Query<(Entity, &Transform), With<Hero>>,
     mut creatures: Query<(Entity, &Transform, &mut Creature, &mut ObjectStore), Without<Hero>>,
 ) {
@@ -298,7 +332,7 @@ pub(super) fn cast_abilities(
         return;
     };
     let dead = state.dead();
-    let gear = gear::worn(quests.gear_tier());
+    let weapon = worn.weapon();
     for i in 0..state.abilities.len() {
         let (skill, spell, pressed, auto, left, cooldown, unlocked) = {
             let a = &state.abilities[i];
@@ -354,7 +388,7 @@ pub(super) fn cast_abilities(
         fx.cast(hero_e, spell, &hits);
         let base = match skill {
             Skill::ThunderClap => 5.0 + 2.5 * level as f32,
-            _ => swing_damage(skills.level(Skill::Melee), gear) * 1.4 + 4.0 * level as f32,
+            _ => swing_damage(skills.level(Skill::Melee), weapon) * 1.4 + 4.0 * level as f32,
         };
         landed.write(AbilityLanded {
             skill,
@@ -398,7 +432,7 @@ pub(super) fn creature_attacks(
     mut skills: ResMut<Skills>,
     mut fx: Fx,
     mut chronicle: ResMut<Chronicle>,
-    quests: Res<Quests>,
+    worn: Worn,
     hero: Query<(Entity, &Transform), With<Hero>>,
     mut creatures: Query<(Entity, &Transform, &mut Creature), Without<Hero>>,
 ) {
@@ -409,7 +443,7 @@ pub(super) fn creature_attacks(
     if state.dead() {
         return;
     }
-    let mitig = mitigation(skills.level(Skill::Defence), gear::worn(quests.gear_tier()));
+    let (defence, armor) = (skills.level(Skill::Defence), worn.armor());
     for (e, tf, mut c) in &mut creatures {
         if c.mode != Mode::Chase {
             continue;
@@ -421,7 +455,7 @@ pub(super) fn creature_attacks(
         }
         c.swing_t = c.attack_s;
         let (raw, crit) = roll(&mut rng, c.damage);
-        let dmg = (raw * (1.0 - mitig)).max(1.0);
+        let dmg = (raw * (1.0 - mitigation(defence, armor, c.level))).max(1.0);
         state.hp -= dmg;
         state.calm_t = 0.0;
         fx.swing(e, hero_e, dmg);

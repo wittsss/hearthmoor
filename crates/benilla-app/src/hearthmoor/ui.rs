@@ -81,11 +81,14 @@ pub(super) struct Blocks;
 #[derive(SystemParam)]
 pub(super) struct OverUi<'w, 's> {
     nodes: Query<'w, 's, &'static Interaction, With<Blocks>>,
+    /// The stock windows (bags, character), as the client's own UI reports the pointer.
+    stock: Option<Res<'w, crate::ui_script::PointerOverUi>>,
 }
 
 impl OverUi<'_, '_> {
     pub(super) fn any(&self) -> bool {
-        self.nodes.iter().any(|i| *i != Interaction::None)
+        self.stock.as_ref().is_some_and(|s| s.0)
+            || self.nodes.iter().any(|i| *i != Interaction::None)
     }
 }
 

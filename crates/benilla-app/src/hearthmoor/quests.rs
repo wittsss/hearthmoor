@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use bevy::prelude::*;
 use serde::Deserialize;
 
-use super::gear;
 use super::rng::Rng;
 use super::save::{QuestSave, SaveFile};
 use super::skills::{Skill, Skills};
@@ -169,14 +168,14 @@ pub(super) struct Reward {
     /// The ability the hero learns, by skill key.
     #[serde(default)]
     pub(super) unlock: Option<String>,
-    /// The gear tier the hero is given.
+    /// Items given into the pack, by `item_template` entry.
     #[serde(default)]
-    pub(super) gear: Option<u8>,
+    pub(super) items: Vec<u32>,
 }
 
 impl Reward {
-    /// "120 Melee XP, 80 Defence XP, learn Heroic Strike".
-    pub(super) fn describe(&self) -> Vec<String> {
+    /// "120 Melee XP, 80 Defence XP, learn Heroic Strike", with each item named by `item`.
+    pub(super) fn describe(&self, item: impl Fn(u32) -> String) -> Vec<String> {
         let mut out = Vec::new();
         for s in Skill::ALL {
             if let Some(xp) = self.xp.get(s.key()) {
@@ -186,8 +185,8 @@ impl Reward {
         if let Some(s) = self.unlock.as_deref().and_then(Skill::from_key) {
             out.push(format!("New ability: {}", s.name()));
         }
-        if let Some(t) = self.gear.and_then(gear::tier) {
-            out.push(format!("Gear: {}", t.describe()));
+        for e in &self.items {
+            out.push(format!("Item: {}", item(*e)));
         }
         out
     }
@@ -270,10 +269,8 @@ impl Book {
                     out.push(format!("{}: `{u}` is not an ability", q.id));
                 }
             }
-            if let Some(g) = q.reward.gear {
-                if gear::tier(g).is_none() {
-                    out.push(format!("{}: no gear tier {g}", q.id));
-                }
+            if q.reward.items.contains(&0) {
+                out.push(format!("{}: a reward item with no entry", q.id));
             }
         }
         out
@@ -320,6 +317,9 @@ pub(super) struct Quests {
     pub(super) dirty: bool,
     /// Bumped on every change, for the views.
     pub(super) rev: u32,
+    /// Free backpack slots, as [`super::realm`] last counted them: a quest whose items will not fit
+    /// waits to be handed in, as a server refuses it.
+    pub(super) pack_room: u32,
 }
 
 impl Quests {
@@ -343,6 +343,7 @@ impl Quests {
             state,
             dirty: false,
             rev: 1,
+            pack_room: u32::MAX,
         }
     }
 
@@ -378,6 +379,14 @@ impl Quests {
 
     pub(super) fn is_done(&self, id: &str) -> bool {
         self.state.get(id) == Some(&QState::Done)
+    }
+
+    /// The ids of every quest handed in.
+    pub(super) fn done_ids(&self) -> impl Iterator<Item = String> + '_ {
+        self.state
+            .iter()
+            .filter(|(_, s)| **s == QState::Done)
+            .map(|(id, _)| id.clone())
     }
 
     /// Not taken yet, and everything it requires is done.
@@ -545,17 +554,6 @@ impl Quests {
             .any(|q| self.is_done(&q.id) && q.reward.unlock.as_deref() == Some(skill.key()))
     }
 
-    /// The best gear any handed-in quest gave.
-    pub(super) fn gear_tier(&self) -> u8 {
-        self.book
-            .quest
-            .iter()
-            .filter(|q| self.is_done(&q.id))
-            .filter_map(|q| q.reward.gear)
-            .max()
-            .unwrap_or(0)
-    }
-
     pub(super) fn all_done(&self) -> bool {
         !self.book.quest.is_empty() && self.book.quest.iter().all(|q| self.is_done(&q.id))
     }
@@ -688,15 +686,33 @@ mod tests {
     }
 
     #[test]
-    fn rewards_unlock_abilities_and_gear() {
+    fn rewards_unlock_abilities_and_name_items() {
         let (mut q, _) = fresh();
         assert!(!q.unlocked(Skill::HeroicStrike));
-        assert_eq!(q.gear_tier(), 0);
         q.state.insert("trainer".into(), QState::Done);
-        q.state.insert("scrap".into(), QState::Done);
         assert!(q.unlocked(Skill::HeroicStrike));
         assert!(!q.unlocked(Skill::ThunderClap));
-        assert_eq!(q.gear_tier(), 1);
+        let scrap = q.book.quest("scrap").unwrap();
+        let lines = scrap.reward.describe(|e| format!("#{e}"));
+        assert!(lines.contains(&"Item: #1161".to_string()), "{lines:?}");
+    }
+
+    /// Every quest past the first fight hands over a piece of real gear, and no two the same.
+    #[test]
+    fn the_chain_dresses_the_hero_piece_by_piece() {
+        let (q, _) = fresh();
+        let items: Vec<u32> = q
+            .book
+            .quest
+            .iter()
+            .flat_map(|x| x.reward.items.clone())
+            .collect();
+        assert!(items.len() >= 8, "{items:?}");
+        let mut unique = items.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), items.len());
+        assert!(q.book.quest("wolves").unwrap().reward.items.len() == 1);
     }
 
     #[test]
@@ -753,7 +769,6 @@ mod tests {
             }
         }
         assert!(q.all_done());
-        assert_eq!(q.gear_tier(), 2);
         assert!(q.unlocked(Skill::ThunderClap));
     }
 }

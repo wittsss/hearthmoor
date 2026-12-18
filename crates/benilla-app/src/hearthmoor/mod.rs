@@ -13,15 +13,17 @@ mod creatures;
 mod data;
 mod devrun;
 mod dialog;
-mod gear;
 mod guide;
 mod hero;
+mod inventory;
 mod npcs;
 mod quests;
+mod realm;
 mod rng;
 mod save;
 mod skills;
 mod sounds;
+mod stockui;
 mod ui;
 mod units;
 
@@ -50,6 +52,9 @@ impl Plugin for HearthmoorPlugin {
     fn build(&self, app: &mut App) {
         let zone = data::Zone::load_or_empty();
         let save = save::read();
+        let book = quests::Book::northshire();
+        let zone_items = data::Zone(zone.0.clone());
+        let name = save.name.clone().unwrap_or_else(|| "Recruit".into());
         // Present before `OnEnter(InWorld)`, where the UI lifecycle decides not to load FrameXML.
         app.insert_resource(crate::run_mode::CaptureMode)
             .insert_resource(zone)
@@ -64,15 +69,16 @@ impl Plugin for HearthmoorPlugin {
             .init_resource::<creatures::Respawns>()
             .init_resource::<ui::Chronicle>()
             .insert_resource(skills::Skills::from_save(&save))
-            .insert_resource(quests::Quests::new(quests::Book::northshire(), &save))
+            .insert_resource(save::belongings(&save, &book, &zone_items))
+            .insert_resource(realm::roster(&name))
+            .init_resource::<stockui::StockCalls>()
+            .insert_resource(quests::Quests::new(book, &save))
             .add_message::<quests::Killed>()
             .add_message::<quests::AbilityLanded>()
             .add_plugins(devrun::plugin)
-            .add_systems(
-                Startup,
-                (ui::setup, dialog::setup, guide::setup, hero::spawn_hero).chain(),
-            )
+            .add_systems(Startup, (ui::setup, dialog::setup, guide::setup).chain())
             .add_systems(Update, daylight)
+            .add_systems(Update, stockui::trim.run_if(crate::ui_script::ingame_ui_up))
             // Last, so it sees an exit asked for anywhere in the frame.
             .add_systems(Last, (save::autosave, ui::play_cues))
             .add_systems(
@@ -91,6 +97,8 @@ impl Plugin for HearthmoorPlugin {
             .add_systems(
                 Update,
                 (
+                    realm::serve,
+                    hero::adopt,
                     creatures::spawn_zone,
                     npcs::spawn_npcs,
                     creatures::respawn,
@@ -104,7 +112,7 @@ impl Plugin for HearthmoorPlugin {
                     combat::reap,
                     combat::hero_vitals,
                     dialog::track,
-                    hero::dress,
+                    realm::sync_stats,
                 )
                     .chain()
                     .after(WorldStage::Input)
