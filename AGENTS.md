@@ -52,3 +52,6 @@ switches at the top of `crates/hearthmoor-game/src/devrun.rs` (`HEARTHMOOR_AUTOQ
 WOW_NOSOUND=1` and `BENILLA_HOME` pointed at a scratch folder so the real save is untouched.
 
 Work happens on the `first-fight` branch. The roadmap is the owner's "Hearthmoor alpha plan".
+
+Every session routes its work by `AGENT_ROUTING.md`: which model plans, implements, reviews and
+writes text, and how children are briefed.
