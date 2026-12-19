@@ -138,7 +138,7 @@ const AGGRO_RADIUS: f32 = 7.5;
 const AGGRO_MIN: f32 = 3.0;
 const AGGRO_MAX: f32 = 12.0;
 
-fn aggro_radius(hero_level: u32, creature_level: u8) -> f32 {
+pub(super) fn aggro_radius(hero_level: u32, creature_level: u8) -> f32 {
     let gap = hero_level as f32 - f32::from(creature_level);
     (AGGRO_RADIUS - gap).clamp(AGGRO_MIN, AGGRO_MAX)
 }
