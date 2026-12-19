@@ -4,6 +4,11 @@
 //!   drinks a carried healing potion below 40% health.
 //! - `HEARTHMOOR_AUTOQUEST=1` plays the quests: talks, accepts, fights what each objective asks,
 //!   rests when hurt, hands in. `HEARTHMOOR_EXIT_WHEN_DONE=1` quits once every quest is done.
+//!   It pulls one foe at a time: it weighs every idle foe's aggro reach (and stroll), starts a pull
+//!   from the side of the target away from the rest, walks round their reach, waits a few seconds
+//!   for a stroller to clear a pull, tops up health before a pull (more before a named foe or a
+//!   crowd), never lets an area blow wake a foe that is not on the hero (outside the crowd quest)
+//!   and rests only where no idle foe's reach lies, moving off first. Log lines: `bot: pulls ...`.
 //! - `HEARTHMOOR_AUTOCRAFT=1` plays the trades, alone or with `HEARTHMOOR_AUTOQUEST=1`: buys a Mining
 //!   Pick from a vendor once the purse allows (alone, it first fights and loots for the copper),
 //!   mines the veins and gathers the herbs it passes through the real gathering cast, smelts the
@@ -447,6 +452,12 @@ pub(super) struct Bot {
     potions_drunk: u32,
     /// What the bot's fights cost, for the balance probe's kit columns.
     stats: KitStats,
+    /// The pull walk under way, if any.
+    route: Option<Route>,
+    /// Game seconds spent waiting for a strolling foe to clear a pull.
+    pull_wait: f32,
+    /// Where the bot is walking to rest out of every foe's reach.
+    rest_spot: Option<Vec2>,
 }
 
 /// Per-foe fight sample tracked while the foe is in reach until it dies.
@@ -549,6 +560,266 @@ impl Bot {
     }
 }
 
+// ---- Pulling one foe at a time, and resting out of sight ----
+//
+// A foe notices the hero inside its aggro radius (`creatures::aggro_radius`) while idle, so a pull
+// chains when another idle foe stands, or strolls, within that radius of where the hero walks or
+// fights. The bot weighs every idle foe as a `Threat` (a disk on the ground), starts a pull from a
+// point beside the target on the side away from the others, walks round the disks on the way, and
+// rests only where no disk reaches.
+
+/// Yards past a foe's aggro radius the bot keeps clear of it.
+const PULL_MARGIN: f32 = 1.0;
+/// The share of a foe's stroll radius counted as ground it may walk onto while the hero is near.
+const PATROL_SHARE: f32 = 0.5;
+/// How far from its target a pull starts, yards: inside the target's own aggro so it comes to the
+/// hero, but never far enough to be a long run at it.
+const PULL_RING_MIN: f32 = 3.5;
+const PULL_RING_MAX: f32 = 6.5;
+/// Foes weighed per decision, nearest first.
+const PULL_CANDIDATES: usize = 10;
+/// Game seconds the bot waits for a strolling foe to move off a pull before it takes the least bad.
+const PULL_WAIT_S: f32 = 6.0;
+/// Within this of a waypoint the bot has arrived, yards.
+const WAYPOINT_NEAR: f32 = 1.2;
+/// Off the walk's line by this much (an errand took the hero away), the walk is planned again.
+const ROUTE_STRAY: f32 = 4.0;
+/// Game seconds a pull walk may take before the bot drops it.
+const ROUTE_LIMIT_S: f32 = 45.0;
+/// Health share a foe is pulled at, and a named or elite one or a crowd: the bot tops up first.
+const PULL_HP: f32 = 0.8;
+const BOSS_PULL_HP: f32 = 0.9;
+
+fn xz(v: Vec3) -> Vec2 {
+    Vec2::new(v.x, v.z)
+}
+
+/// The ground an idle foe covers: where it would notice the hero, plus its stroll and a margin.
+#[derive(Clone, Copy, Debug)]
+struct Threat {
+    at: Vec2,
+    radius: f32,
+    /// It strolls, so the disk may be gone in a few seconds.
+    roams: bool,
+}
+
+impl Threat {
+    /// How far inside this disk `p` is, yards; 0 outside it.
+    fn depth(&self, p: Vec2) -> f32 {
+        (self.radius - p.distance(self.at)).max(0.0)
+    }
+}
+
+/// The threat an idle (or homeward) creature makes for a hero of `hero_level`.
+fn threat_of(zone: &Zone, c: &Creature, hero_level: u32) -> Option<Threat> {
+    if !matches!(c.mode, Mode::Idle | Mode::Return) {
+        return None;
+    }
+    let wander = zone.0.spawn.get(c.spawn).map_or(0.0, |s| s.wander);
+    Some(Threat {
+        at: xz(c.home),
+        radius: super::creatures::aggro_radius(hero_level, c.level)
+            + PATROL_SHARE * wander
+            + PULL_MARGIN,
+        roams: wander > 0.5,
+    })
+}
+
+fn dist_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    if len2 < 1e-6 {
+        return p.distance(a);
+    }
+    p.distance(a + ab * ((p - a).dot(ab) / len2).clamp(0.0, 1.0))
+}
+
+/// Whether walking `a` to `b` keeps out of every threat, or at least goes no deeper into one `a`
+/// already stands in.
+fn leg_clear(a: Vec2, b: Vec2, threats: &[Threat]) -> bool {
+    threats
+        .iter()
+        .all(|t| dist_to_segment(t.at, a, b) >= t.radius.min(a.distance(t.at)) - 0.05)
+}
+
+/// The deepest any threat reaches onto the walk `a` to `b`, yards.
+fn leg_depth(a: Vec2, b: Vec2, threats: &[Threat]) -> f32 {
+    threats
+        .iter()
+        .map(|t| (t.radius - dist_to_segment(t.at, a, b)).max(0.0))
+        .fold(0.0, f32::max)
+}
+
+fn path_len(from: Vec2, points: &[Vec2]) -> f32 {
+    points
+        .iter()
+        .fold((from, 0.0), |(at, sum), p| (*p, sum + at.distance(*p)))
+        .1
+}
+
+/// The shortest walk from `from` to `to`, as waypoints ending at `to`, that keeps clear of
+/// `threats`: straight, else round the foes in the way by one waypoint, else by two. `None` when
+/// the foes leave no way.
+fn clear_path(from: Vec2, to: Vec2, threats: &[Threat]) -> Option<Vec<Vec2>> {
+    if leg_clear(from, to, threats) {
+        return Some(vec![to]);
+    }
+    let mut blockers: Vec<&Threat> = threats
+        .iter()
+        .filter(|t| dist_to_segment(t.at, from, to) < t.radius)
+        .collect();
+    blockers.sort_by(|a, b| {
+        dist_to_segment(a.at, from, to).total_cmp(&dist_to_segment(b.at, from, to))
+    });
+    blockers.truncate(3);
+    let ring: Vec<Vec2> = blockers
+        .iter()
+        .flat_map(|t| {
+            (0..16).map(move |k| {
+                let a = k as f32 * std::f32::consts::TAU / 16.0;
+                t.at + Vec2::new(a.cos(), a.sin()) * (t.radius + 1.5)
+            })
+        })
+        .collect();
+    let one = ring
+        .iter()
+        .filter(|w| leg_clear(from, **w, threats) && leg_clear(**w, to, threats))
+        .min_by(|a, b| path_len(from, &[**a, to]).total_cmp(&path_len(from, &[**b, to])));
+    if let Some(w) = one {
+        return Some(vec![*w, to]);
+    }
+    let mut best: Option<(f32, [Vec2; 3])> = None;
+    for w1 in ring.iter().filter(|w| leg_clear(from, **w, threats)) {
+        for w2 in &ring {
+            if w1 == w2 || !leg_clear(*w1, *w2, threats) || !leg_clear(*w2, to, threats) {
+                continue;
+            }
+            let len = path_len(from, &[*w1, *w2, to]);
+            if best.as_ref().is_none_or(|(l, _)| len < *l) {
+                best = Some((len, [*w1, *w2, to]));
+            }
+        }
+    }
+    best.map(|(_, p)| p.to_vec())
+}
+
+/// How the bot will start a pull.
+#[derive(Clone, Debug)]
+struct Pull {
+    /// Waypoints, the last the pull point; empty when the hero pulls from where it stands.
+    path: Vec<Vec2>,
+    /// Yards walked before the pull.
+    len: f32,
+    /// How deep another foe's reach lies on the way or on the fight, yards; 0 is a clean pull.
+    depth: f32,
+    /// Something in the way strolls, so waiting may clear it.
+    roams: bool,
+}
+
+/// Plans the pull of the foe at `foe` (body radius `radius`, noticing at `aggro`) for a hero at
+/// `me`, with `others` the other idle foes: the cleanest start, from a point on the far side of the
+/// foe from the rest, reached by a walk that keeps out of their reach, and fought where no other
+/// foe's reach lies. When no start is clean, the one that reaches least into another foe.
+fn plan_pull(me: Vec2, foe: Vec2, radius: f32, aggro: f32, others: &[Threat]) -> Pull {
+    let ring = (aggro - 1.0).clamp(PULL_RING_MIN, PULL_RING_MAX);
+    let stance = combat::MELEE_REACH + radius;
+    let mut starts = Vec::with_capacity(25);
+    if me.distance(foe) <= ring + 1.5 {
+        starts.push(me);
+    }
+    for k in 0..24 {
+        let a = k as f32 * std::f32::consts::TAU / 24.0;
+        starts.push(foe + Vec2::new(a.cos(), a.sin()) * ring);
+    }
+    let mut clean: Option<Pull> = None;
+    let mut least: Option<Pull> = None;
+    for p in starts {
+        let toward = (p - foe).try_normalize().unwrap_or(Vec2::X);
+        // The hero ends up about a stance from the foe, on this side of it.
+        let fight = foe + toward * stance.min(p.distance(foe));
+        let stretch_depth = leg_depth(p, fight, others);
+        let walk = if p == me {
+            Some(Vec::new())
+        } else {
+            clear_path(me, p, others)
+        };
+        let roams_at = |a: Vec2, b: Vec2| {
+            others
+                .iter()
+                .any(|t| t.roams && dist_to_segment(t.at, a, b) < t.radius)
+        };
+        match (walk, stretch_depth <= 0.0) {
+            (Some(path), true) => {
+                let len = path_len(me, &path);
+                if clean.as_ref().is_none_or(|c| len < c.len) {
+                    clean = Some(Pull {
+                        path,
+                        len,
+                        depth: 0.0,
+                        roams: false,
+                    });
+                }
+            }
+            (walk, _) => {
+                let path = walk.unwrap_or_else(|| vec![p]);
+                let depth = stretch_depth.max(leg_depth(me, p, others));
+                let len = path_len(me, &path);
+                if least.as_ref().is_none_or(|l| {
+                    depth < l.depth - 0.01 || (depth < l.depth + 0.01 && len < l.len)
+                }) {
+                    least = Some(Pull {
+                        path,
+                        len,
+                        depth,
+                        roams: roams_at(p, fight) || roams_at(me, p),
+                    });
+                }
+            }
+        }
+    }
+    clean.or(least).unwrap_or(Pull {
+        path: Vec::new(),
+        len: 0.0,
+        depth: 0.0,
+        roams: false,
+    })
+}
+
+/// A spot near `at` where no idle foe is in reach or strolls into it: `None` when `at` is one
+/// already, or no spot within 35 yards is.
+fn calm_spot(at: Vec2, threats: &[Threat]) -> Option<Vec2> {
+    let calm = |p: Vec2| threats.iter().all(|t| t.depth(p) <= 0.0);
+    if calm(at) {
+        return None;
+    }
+    let margin = |p: Vec2| {
+        threats
+            .iter()
+            .map(|t| p.distance(t.at) - t.radius)
+            .fold(f32::MAX, f32::min)
+    };
+    [3.0, 5.0, 8.0, 11.0, 15.0, 20.0, 27.0, 35.0]
+        .into_iter()
+        .find_map(|r| {
+            (0..24)
+                .map(|k| {
+                    let a = k as f32 * std::f32::consts::TAU / 24.0;
+                    at + Vec2::new(a.cos(), a.sin()) * r
+                })
+                .filter(|p| calm(*p) && leg_clear(at, *p, threats))
+                .max_by(|a, b| margin(*a).total_cmp(&margin(*b)))
+        })
+}
+
+/// A pull walk under way: the foe, the waypoints, and where the walk's current leg began.
+struct Route {
+    foe: Entity,
+    points: Vec<Vec3>,
+    next: usize,
+    from: Vec2,
+    since: f32,
+}
+
 /// The open crowd objective's foe count, if the hero is working on one.
 fn crowd_goal(quests: &Quests, skills: &Skills) -> Option<u32> {
     quests.active().find_map(|q| {
@@ -637,12 +908,21 @@ fn plan_ability(
     in_reach: bool,
     in_fight: bool,
     near_within: impl Fn(f32) -> u32,
+    idle_within: impl Fn(f32) -> u32,
     crowd: Option<u32>,
 ) -> Plan {
     if state.abilities.iter().any(|a| a.pressed) {
         return Plan::Queued;
     }
-    match wanted_ability(state, target_fx, in_reach, in_fight, near_within, crowd) {
+    match wanted_ability(
+        state,
+        target_fx,
+        in_reach,
+        in_fight,
+        near_within,
+        idle_within,
+        crowd,
+    ) {
         None => Plan::Idle,
         Some(i) if state.resource >= state.abilities[i].def.cost => Plan::Press(i),
         Some(i) => Plan::Pool(i),
@@ -656,6 +936,7 @@ fn wanted_ability(
     in_reach: bool,
     in_fight: bool,
     near_within: impl Fn(f32) -> u32,
+    idle_within: impl Fn(f32) -> u32,
     crowd: Option<u32>,
 ) -> Option<usize> {
     let all = 0..state.abilities.len();
@@ -686,7 +967,10 @@ fn wanted_ability(
         if let Some(i) = all.clone().find(|&i| {
             free(i)
                 && def(i).requires_effect.is_none()
-                && def(i).radius.is_some_and(|r| near_within(r) >= need)
+                && def(i).radius.is_some_and(|r| {
+                    // Outside a crowd quest, an area blow never wakes a foe that is not on the hero.
+                    near_within(r) >= need && (crowd.is_some() || idle_within(r) == 0)
+                })
         }) {
             return Some(i);
         }
@@ -715,7 +999,7 @@ fn wanted_ability(
         if let Some(i) = all.clone().find(|&i| {
             free(i)
                 && def(i).requires_effect.is_none()
-                && def(i).radius.is_some()
+                && def(i).radius.is_some_and(|r| idle_within(r) == 0)
                 && sets_new(def(i))
         }) {
             return Some(i);
@@ -1107,7 +1391,6 @@ fn autoquest(
         return;
     }
     bot.reading = 0.0;
-
     // The stance a level objective needs (Strength 5 is trained Aggressive); once that lesson is
     // done, keep Attack and Strength balanced as a player using both stances would.
     let wanted = style_goal(&quests, &skills).unwrap_or_else(|| {
@@ -1204,12 +1487,24 @@ fn autoquest(
                 })
                 .count() as u32
         };
+        // Foes asleep (not on the hero) within an area blow's reach: it would wake them.
+        let idle_within = |r: f32| {
+            let reach = (r - 0.5).max(0.0);
+            creatures
+                .iter()
+                .filter(|(_, tf, c)| {
+                    matches!(c.mode, Mode::Idle | Mode::Return)
+                        && flat(tf.translation - me.translation).length() - c.radius <= reach
+                })
+                .count() as u32
+        };
         let plan = plan_ability(
             &state,
             target_fx,
             in_reach,
             target.attacking || hunted,
             near_within,
+            idle_within,
             crowd,
         );
         // What the fight costs the run's kit: time in reach, and how much of it the bot held an
@@ -1276,14 +1571,40 @@ fn autoquest(
     if bot.resting {
         if hunted {
             bot.resting = false;
+            if bot.rest_spot.take().is_some() {
+                order.0 = None;
+            }
         } else if state.hp >= state.max_hp * 0.95 {
             bot.resting = false;
+            if bot.rest_spot.take().is_some() {
+                order.0 = None;
+            }
             // Yield one calm frame so `autocraft` can gather/brew before the next pull.
             return;
         } else {
-            bot.say("rests".into());
+            bot.route = None;
             target.attacking = false;
-            order.0 = None;
+            // Rest where no idle foe is in reach or strolls into it: move off first.
+            let here = xz(me.translation);
+            let threats: Vec<Threat> = creatures
+                .iter()
+                .filter(|(_, _, c)| c.alive())
+                .filter_map(|(_, _, c)| threat_of(&zone, c, skills.combat_level()))
+                .collect();
+            let spot = bot
+                .rest_spot
+                .filter(|s| s.distance(here) > WAYPOINT_NEAR)
+                .filter(|s| threats.iter().all(|t| t.depth(*s) <= 0.0))
+                .or_else(|| calm_spot(here, &threats));
+            bot.rest_spot = spot;
+            if let Some(spot) = spot {
+                bot.say("moves off to rest out of the foes' reach".into());
+                talk.0 = None;
+                order.0 = Some(Vec3::new(spot.x, me.translation.y, spot.y));
+            } else {
+                bot.say("rests".into());
+                order.0 = None;
+            }
             return;
         }
     }
@@ -1299,6 +1620,23 @@ fn autoquest(
         .is_some_and(|(_, _, c)| c.alive());
     if fighting {
         return;
+    }
+    // Foes already on the hero come first: fight the nearest, whatever else was in hand.
+    if hunted {
+        let chaser = creatures
+            .iter()
+            .filter(|(_, _, c)| c.alive() && c.mode == Mode::Chase)
+            .map(|(e, tf, _)| (e, flat(tf.translation - me.translation).length()))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((e, d)) = chaser {
+            if let Ok((_, _, c)) = creatures.get(e) {
+                bot.say(format!("fights {} {} at {d:.0} yd on it", c.name, c.level));
+            }
+            bot.route = None;
+            target.engage(e);
+            order.0 = None;
+            return;
+        }
     }
 
     // Loot what lies near through the stock loot window: open it, look, then take everything
@@ -1469,50 +1807,185 @@ fn autoquest(
         bot.say(format!("waits to swap kit to {want_kit}"));
         return;
     }
-    // The nearest fitting foe; for a crowd, a small cluster (enough for the objective, not a
-    // lethal mob pile), otherwise prefer isolated targets over dense packs.
-    let pick = creatures
+    // A pull walk under way: on to its next waypoint, then the fight.
+    if let Some(route) = bot.route.as_mut() {
+        let here = xz(me.translation);
+        let foe_ok = creatures
+            .get(route.foe)
+            .is_ok_and(|(_, _, c)| c.alive() && c.mode != Mode::Chase);
+        let strayed = dist_to_segment(here, route.from, xz(route.points[route.next])) > ROUTE_STRAY;
+        if !foe_ok || strayed || game_now - route.since > ROUTE_LIMIT_S {
+            bot.route = None;
+            order.0 = None;
+        } else if flat(route.points[route.next] - me.translation).length() <= WAYPOINT_NEAR {
+            route.from = xz(route.points[route.next]);
+            route.next += 1;
+            if route.next >= route.points.len() {
+                let foe = route.foe;
+                bot.route = None;
+                target.engage(foe);
+                order.0 = None;
+            } else {
+                order.0 = Some(route.points[route.next]);
+                target.attacking = false;
+            }
+            return;
+        } else {
+            order.0 = Some(route.points[route.next]);
+            target.attacking = false;
+            return;
+        }
+    }
+    let hero_level = skills.combat_level();
+    let wanted_foes: Vec<(Entity, f32)> = creatures
         .iter()
-        .filter(|(_, _, c)| c.alive() && (foes.is_empty() || foes.contains(&c.entry)))
-        .map(|(e, tf, _)| {
-            let d = flat(tf.translation - me.translation).length();
-            let nearby = creatures
-                .iter()
-                .filter(|(_, o, c)| {
-                    c.alive() && flat(o.translation - tf.translation).length() < 9.0
-                })
-                .count() as u32;
-            let score = if let Some(need) = crowd {
-                if nearby >= need && nearby <= need + 1 {
+        .filter(|(_, _, c)| {
+            c.alive() && c.mode != Mode::Chase && (foes.is_empty() || foes.contains(&c.entry))
+        })
+        .map(|(e, tf, _)| (e, flat(tf.translation - me.translation).length()))
+        .collect();
+    // For a crowd, a small cluster (enough for the objective, not a lethal mob pile) as it is;
+    // otherwise one foe at a time, pulled clear of the rest.
+    let (pick, pull) = if let Some(need) = crowd {
+        let pick = wanted_foes
+            .iter()
+            .map(|&(e, d)| {
+                let at = creatures
+                    .get(e)
+                    .map_or(Vec3::ZERO, |(_, tf, _)| tf.translation);
+                let nearby = creatures
+                    .iter()
+                    .filter(|(_, o, c)| c.alive() && flat(o.translation - at).length() < 9.0)
+                    .count() as u32;
+                let score = if nearby >= need && nearby <= need + 1 {
                     d - 50.0
                 } else if nearby >= need {
                     d - 20.0 + (nearby - need) as f32 * 15.0
                 } else {
                     d
-                }
-            } else {
-                d + nearby.saturating_sub(1) as f32 * 12.0
-            };
-            (e, score)
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1));
-    if let Some((e, _)) = pick {
-        if !shop.is_open() {
-            if let Ok((_, _, c)) = creatures.get(e) {
-                if is_named_or_elite(&zone, c) {
-                    try_drink_elixir(
-                        &c.name,
-                        &state,
-                        &purse.inv,
-                        &cooldowns,
-                        &mut use_reqs,
-                        &mut bot,
-                    );
-                }
+                };
+                (e, score)
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(e, _)| e);
+        (pick, None)
+    } else {
+        let mut near = wanted_foes;
+        near.sort_by(|a, b| a.1.total_cmp(&b.1));
+        near.truncate(PULL_CANDIDATES);
+        let threats: Vec<(Entity, Threat)> = creatures
+            .iter()
+            .filter(|(_, _, c)| c.alive())
+            .filter_map(|(e, _, c)| threat_of(&zone, c, hero_level).map(|t| (e, t)))
+            .collect();
+        let here = xz(me.translation);
+        let mut plans: Vec<(Entity, Pull)> = near
+            .iter()
+            .filter_map(|&(e, _)| {
+                let (_, tf, c) = creatures.get(e).ok()?;
+                let at = xz(tf.translation);
+                // Only the foes near the walk and the fight can chain it.
+                let others: Vec<Threat> = threats
+                    .iter()
+                    .filter(|(o, t)| *o != e && dist_to_segment(t.at, here, at) < 45.0)
+                    .map(|(_, t)| *t)
+                    .collect();
+                let aggro = super::creatures::aggro_radius(hero_level, c.level);
+                Some((e, plan_pull(here, at, c.radius, aggro, &others)))
+            })
+            .collect();
+        let best = |plans: &mut Vec<(Entity, Pull)>| {
+            plans.sort_by(|a, b| {
+                (a.1.depth, a.1.len)
+                    .partial_cmp(&(b.1.depth, b.1.len))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            plans.first().cloned()
+        };
+        let chosen = best(&mut plans);
+        match chosen {
+            Some((_, p)) if p.depth > 0.0 && p.roams && bot.pull_wait < PULL_WAIT_S => {
+                // Every pull would chain, but a stroller is the cause: give it a moment.
+                bot.pull_wait += dt;
+                bot.say("waits for a clear pull".into());
+                return;
             }
+            Some((e, p)) => (Some(e), Some(p)),
+            None => (None, None),
         }
-        target.engage(e);
+    };
+    if let Some(e) = pick {
+        let Ok((_, _, c)) = creatures.get(e) else {
+            return;
+        };
+        let named = is_named_or_elite(&zone, c);
+        // A foe is pulled with health to spare; a named or elite one, or a crowd, with more.
+        let pull_hp = if named || crowd.is_some() {
+            BOSS_PULL_HP
+        } else {
+            PULL_HP
+        };
+        if state.hp < state.max_hp * pull_hp {
+            bot.resting = true;
+            return;
+        }
+        if named && !shop.is_open() {
+            try_drink_elixir(
+                &c.name,
+                &state,
+                &purse.inv,
+                &cooldowns,
+                &mut use_reqs,
+                &mut bot,
+            );
+        }
+        bot.pull_wait = 0.0;
         order.0 = None;
+        match pull {
+            Some(p) if !p.path.is_empty() => {
+                info!(
+                    "bot: pulls {} {} at ({:.0},{:.0}) from {} waypoint(s) ending ({:.0},{:.0}), {:.0} yd, {}",
+                    c.name,
+                    c.level,
+                    c.home.x,
+                    c.home.z,
+                    p.path.len(),
+                    p.path.last().map_or(0.0, |w| w.x),
+                    p.path.last().map_or(0.0, |w| w.y),
+                    p.len,
+                    if p.depth > 0.0 {
+                        format!("chained {:.1} yd deep", p.depth)
+                    } else {
+                        "clear".to_string()
+                    }
+                );
+                let y = me.translation.y;
+                let points: Vec<Vec3> = p.path.iter().map(|w| Vec3::new(w.x, y, w.y)).collect();
+                order.0 = Some(points[0]);
+                target.attacking = false;
+                bot.route = Some(Route {
+                    foe: e,
+                    points,
+                    next: 0,
+                    from: xz(me.translation),
+                    since: game_now,
+                });
+            }
+            Some(p) => {
+                info!(
+                    "bot: pulls {} {} from here, {}",
+                    c.name,
+                    c.level,
+                    if p.depth > 0.0 {
+                        format!("chained {:.1} yd deep", p.depth)
+                    } else {
+                        "clear".to_string()
+                    }
+                );
+                target.engage(e);
+            }
+            None => target.engage(e),
+        }
     }
 }
 
@@ -3780,7 +4253,15 @@ mod tests {
         near_within: impl Fn(f32) -> u32,
         crowd: Option<u32>,
     ) -> Option<usize> {
-        match plan_ability(state, target_fx, in_reach, in_fight, near_within, crowd) {
+        match plan_ability(
+            state,
+            target_fx,
+            in_reach,
+            in_fight,
+            near_within,
+            |_| 0,
+            crowd,
+        ) {
             Plan::Press(i) => Some(i),
             _ => None,
         }
@@ -4031,7 +4512,7 @@ mod tests {
         }
         // At 0 rage it pools for the first linked ability instead of pressing.
         assert_eq!(
-            plan_ability(&state, None, true, true, |_| 2, None),
+            plan_ability(&state, None, true, true, |_| 2, |_| 0, None),
             Plan::Pool(1)
         );
         state.resource = state.kit.max;
@@ -4088,6 +4569,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_area_blow_waits_while_a_foe_not_on_the_hero_stands_in_its_reach() {
+        let mut state = HeroState::default();
+        for a in &mut state.abilities {
+            a.unlocked = true;
+        }
+        state.resource = state.kit.max;
+        let key = |p: Plan| match p {
+            Plan::Press(i) | Plan::Pool(i) => Some(state.abilities[i].def.key.as_str()),
+            _ => None,
+        };
+        // Two foes in reach, one of them asleep: Thunder Clap would wake it, so something else.
+        let held = plan_ability(&state, None, true, true, |_| 2, |_| 1, None);
+        assert_ne!(key(held), Some("thunder_clap"), "{held:?}");
+        // Nothing asleep in reach: it opens with Thunder Clap, as before.
+        let free = plan_ability(&state, None, true, true, |_| 2, |_| 0, None);
+        assert_eq!(key(free), Some("thunder_clap"));
+        // The crowd quest wants the sleepers woken.
+        let crowd = plan_ability(&state, None, true, true, |_| 2, |_| 1, Some(2));
+        assert_eq!(key(crowd), Some("thunder_clap"));
+        // One foe alone, an idle one beside it: no Thunder Clap to Daze it either.
+        let single = plan_ability(&state, None, true, true, |_| 1, |_| 1, None);
+        assert_ne!(key(single), Some("thunder_clap"), "{single:?}");
+    }
+
     /// A rogue with every ability unlocked and `energy` to spend.
     fn rogue(energy: f32) -> HeroState {
         let kit = abilities::book().kit("rogue").unwrap();
@@ -4107,7 +4613,7 @@ mod tests {
     }
 
     fn plan(state: &HeroState, fx: &Effects) -> Plan {
-        plan_ability(state, Some(fx), true, true, |_| 1, None)
+        plan_ability(state, Some(fx), true, true, |_| 1, |_| 0, None)
     }
 
     fn named(state: &HeroState, p: Plan) -> Option<&str> {
@@ -4844,5 +5350,76 @@ stackable = 5
         assert_eq!(resolve_give_entry("minor_healing_potion"), Some(118));
         assert_eq!(resolve_give_entry("elixir_of_lions_strength"), Some(2454));
         assert_eq!(resolve_give_entry("elixir_of_minor_defense"), Some(5997));
+    }
+
+    fn foe(x: f32, y: f32, radius: f32) -> Threat {
+        Threat {
+            at: Vec2::new(x, y),
+            radius,
+            roams: false,
+        }
+    }
+
+    #[test]
+    fn a_walk_may_leave_a_reach_it_stands_in_but_not_go_deeper() {
+        let t = [foe(0.0, 0.0, 8.0)];
+        assert!(leg_clear(Vec2::new(5.0, 0.0), Vec2::new(12.0, 0.0), &t));
+        assert!(!leg_clear(Vec2::new(5.0, 0.0), Vec2::ZERO, &t));
+        assert!(!leg_clear(Vec2::new(-20.0, 0.0), Vec2::new(20.0, 0.0), &t));
+    }
+
+    #[test]
+    fn a_walk_goes_round_a_foe_in_the_way() {
+        let t = [foe(0.0, 0.0, 7.0)];
+        let from = Vec2::new(-20.0, 0.0);
+        let to = Vec2::new(20.0, 0.0);
+        let path = clear_path(from, to, &t).expect("a way round");
+        assert!(path.len() >= 2);
+        assert_eq!(*path.last().unwrap(), to);
+        let mut at = from;
+        for w in &path {
+            assert!(leg_clear(at, *w, &t));
+            at = *w;
+        }
+    }
+
+    #[test]
+    fn a_pull_starts_on_the_side_away_from_the_foe_beside_it() {
+        // Padfoot (5.1 yards from a thug whose reach is 7.5): the pull comes from the far side.
+        let thug = Threat {
+            at: Vec2::new(5.1, 0.0),
+            radius: 7.5,
+            roams: false,
+        };
+        let me = Vec2::new(-30.0, 3.0);
+        let pull = plan_pull(me, Vec2::ZERO, 1.0, 7.5, &[thug]);
+        assert_eq!(pull.depth, 0.0, "{pull:?}");
+        let start = *pull.path.last().expect("a start point");
+        assert!(start.x < 0.0, "pulls from the thug's side: {start:?}");
+        assert!(thug.depth(start) <= 0.0);
+        // The fight, a stance from the foe on that side, stays out of the thug's reach too.
+        let fight = Vec2::ZERO + (start - Vec2::ZERO).normalize() * (combat::MELEE_REACH + 1.0);
+        assert!(thug.depth(fight) <= 0.0);
+    }
+
+    #[test]
+    fn a_pull_with_no_clean_start_reaches_least_into_the_others() {
+        // Foes all round the target, each reaching onto it: none is clean, and the plan says so.
+        let ring: Vec<Threat> = (0..8)
+            .map(|k| {
+                let a = k as f32 * std::f32::consts::TAU / 8.0;
+                foe(a.cos() * 4.0, a.sin() * 4.0, 7.0)
+            })
+            .collect();
+        let pull = plan_pull(Vec2::new(-30.0, 0.0), Vec2::ZERO, 1.0, 7.5, &ring);
+        assert!(pull.depth > 0.0);
+    }
+
+    #[test]
+    fn rest_moves_out_of_a_foes_reach_and_stays_where_none_reaches() {
+        let t = [foe(0.0, 0.0, 8.0)];
+        let spot = calm_spot(Vec2::new(2.0, 0.0), &t).expect("a calm spot");
+        assert!(t[0].depth(spot) <= 0.0);
+        assert!(calm_spot(Vec2::new(30.0, 0.0), &t).is_none());
     }
 }
