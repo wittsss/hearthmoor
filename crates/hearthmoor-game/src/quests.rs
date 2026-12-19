@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 use super::abilities;
 use super::craft;
+use super::inventory::{Change, Inventory};
 use super::rng::Rng;
 use super::save::{QuestSave, SaveFile};
 use super::skills::{Skill, Skills};
@@ -109,6 +110,21 @@ pub(super) enum Objective {
         skill: String,
         level: u32,
     },
+    /// Hand over `count` of an item already in the pack; the turn-in takes them.
+    Deliver {
+        /// An item key in `recipes.toml`'s `[item_map]`.
+        item: String,
+        count: u32,
+        /// The item as the log names it: "Copper Bar".
+        label: String,
+    },
+    /// Craft `count` of a recipe after taking the quest, counted from each craft.
+    Craft {
+        /// A recipe's key in `recipes.toml`.
+        recipe: String,
+        count: u32,
+        label: String,
+    },
 }
 
 fn one() -> u32 {
@@ -121,7 +137,9 @@ impl Objective {
         match self {
             Objective::Kill { count, .. }
             | Objective::Collect { count, .. }
-            | Objective::Use { count, .. } => *count,
+            | Objective::Use { count, .. }
+            | Objective::Deliver { count, .. }
+            | Objective::Craft { count, .. } => *count,
             Objective::Level { level, .. } => *level,
         }
     }
@@ -130,7 +148,10 @@ impl Objective {
     pub(super) fn describe(&self, have: u32) -> String {
         let have = have.min(self.need());
         match self {
-            Objective::Kill { label, count, .. } | Objective::Use { label, count, .. } => {
+            Objective::Kill { label, count, .. }
+            | Objective::Use { label, count, .. }
+            | Objective::Deliver { label, count, .. }
+            | Objective::Craft { label, count, .. } => {
                 format!("{label}: {have}/{count}")
             }
             Objective::Collect { item, count, .. } => format!("{item}: {have}/{count}"),
@@ -144,7 +165,10 @@ impl Objective {
     /// What it asks, before any of it is done: "Young Wolf slain: 6".
     pub(super) fn goal(&self) -> String {
         match self {
-            Objective::Kill { label, count, .. } | Objective::Use { label, count, .. } => {
+            Objective::Kill { label, count, .. }
+            | Objective::Use { label, count, .. }
+            | Objective::Deliver { label, count, .. }
+            | Objective::Craft { label, count, .. } => {
                 format!("{label}: {count}")
             }
             Objective::Collect { item, count, .. } => format!("{item}: {count}"),
@@ -161,6 +185,16 @@ impl Objective {
             Objective::Kill { entry, .. } => std::slice::from_ref(entry),
             Objective::Collect { from, .. } => from,
             _ => &[],
+        }
+    }
+
+    /// The item entry and count a deliver goal takes from the pack.
+    pub(super) fn delivery(&self) -> Option<(u32, u32)> {
+        match self {
+            Objective::Deliver { item, count, .. } => {
+                craft::book().item_entry(item).map(|e| (e, *count))
+            }
+            _ => None,
         }
     }
 }
@@ -288,6 +322,12 @@ impl Book {
                     {
                         out.push(format!("{}: a collect needs a source and a chance", q.id));
                     }
+                    Objective::Deliver { item, .. } if craft::book().item_entry(item).is_none() => {
+                        out.push(format!("{}: no item `{item}` to deliver", q.id));
+                    }
+                    Objective::Craft { recipe, .. } if craft::book().recipe(recipe).is_none() => {
+                        out.push(format!("{}: no recipe `{recipe}` to craft", q.id));
+                    }
                     _ => {}
                 }
             }
@@ -348,12 +388,25 @@ impl Book {
             for foe in q.objective.iter().flat_map(Objective::foes) {
                 add(RefKind::Creature, *foe, format!("quest {} foes", q.id));
             }
+            for entry in q.objective.iter().filter_map(Objective::delivery) {
+                add(RefKind::Item, entry.0, format!("quest {} delivery", q.id));
+            }
             for item in &q.reward.items {
                 add(RefKind::Item, *item, format!("quest {} reward", q.id));
             }
         }
         out
     }
+}
+
+/// Takes what `q`'s deliver goals asked for out of the backpack at the turn-in; one [`Change`]
+/// per item, for the client.
+pub(super) fn take_deliveries(inv: &mut Inventory, q: &QuestDef) -> Vec<Change> {
+    q.objective
+        .iter()
+        .filter_map(Objective::delivery)
+        .map(|(entry, count)| craft::consume_from_pack(inv, entry, count))
+        .collect()
 }
 
 /// A kind of row in the zone files.
@@ -403,6 +456,9 @@ pub(super) struct Quests {
     /// Free backpack slots, as [`super::realm`] last counted them: a quest whose items will not fit
     /// waits to be handed in, as a server refuses it.
     pub(super) pack_room: u32,
+    /// How many of each delivered item the pack holds, as [`super::dialog::track`] last counted:
+    /// a deliver goal reads it live, as a level goal reads the skill.
+    carried: BTreeMap<u32, u32>,
 }
 
 impl Quests {
@@ -427,6 +483,7 @@ impl Quests {
             dirty: false,
             rev: 1,
             pack_room: u32::MAX,
+            carried: BTreeMap::new(),
         }
     }
 
@@ -483,6 +540,9 @@ impl Quests {
             (Some(Objective::Level { skill, .. }), Some(QState::Active(_))) => {
                 Skill::from_key(skill).map_or(0, |s| skills.level(s))
             }
+            (Some(o @ Objective::Deliver { .. }), Some(QState::Active(_))) => o
+                .delivery()
+                .map_or(0, |(e, _)| self.carried.get(&e).copied().unwrap_or(0)),
             (Some(_), Some(QState::Active(p))) => p.get(i).copied().unwrap_or(0),
             (Some(o), Some(QState::Done)) => o.need(),
             _ => 0,
@@ -601,6 +661,89 @@ impl Quests {
             }
         }
         notes
+    }
+
+    /// A craft: craft objectives for that recipe count it.
+    pub(super) fn on_craft(&mut self, recipe: &str, skills: &Skills) -> Vec<Note> {
+        let mut notes = Vec::new();
+        for qi in 0..self.book.quest.len() {
+            for i in 0..self.book.quest[qi].objective.len() {
+                let hit = matches!(
+                    &self.book.quest[qi].objective[i],
+                    Objective::Craft { recipe: r, .. } if r == recipe
+                );
+                if hit {
+                    notes.extend(self.bump(qi, i, skills, false));
+                }
+            }
+        }
+        notes
+    }
+
+    /// The pack's counts of every delivered item, through `count_of`. A deliver goal reads them
+    /// live; this notes the ones that grew, and the quest that became ready.
+    pub(super) fn on_pack(&mut self, count_of: impl Fn(u32) -> u32, skills: &Skills) -> Vec<Note> {
+        let wanted: Vec<u32> = self
+            .book
+            .quest
+            .iter()
+            .flat_map(|q| q.objective.iter().filter_map(Objective::delivery))
+            .map(|(e, _)| e)
+            .collect();
+        let mut notes = Vec::new();
+        for entry in wanted {
+            let now = count_of(entry);
+            let before = self.carried.insert(entry, now).unwrap_or(0);
+            if now == before {
+                continue;
+            }
+            self.rev = self.rev.wrapping_add(1);
+            if now < before {
+                continue;
+            }
+            for q in self.active() {
+                for (i, o) in q.objective.iter().enumerate() {
+                    if o.delivery().is_some_and(|(e, _)| e == entry) {
+                        notes.push(Note::Progress {
+                            text: o.describe(self.have(q, i, skills)),
+                            item: false,
+                        });
+                        let was = before >= o.need()
+                            && (0..q.objective.len())
+                                .filter(|j| *j != i)
+                                .all(|j| self.have(q, j, skills) >= q.objective[j].need());
+                        if self.ready(q, skills) && !was {
+                            notes.push(Note::Ready { id: q.id.clone() });
+                        }
+                    }
+                }
+            }
+        }
+        notes
+    }
+
+    /// What the quests under way will take from the pack at the turn-in: item entry and count.
+    pub(super) fn deliveries(&self) -> Vec<(u32, u32)> {
+        self.active()
+            .flat_map(|q| q.objective.iter().filter_map(Objective::delivery))
+            .collect()
+    }
+
+    /// The recipes (by key) that taken quests still want crafted.
+    pub(super) fn open_crafts(&self, skills: &Skills) -> Vec<&str> {
+        self.active()
+            .flat_map(|q| {
+                q.objective
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(i, o)| match o {
+                        Objective::Craft { recipe, .. } if self.have(q, i, skills) < o.need() => {
+                            Some(recipe.as_str())
+                        }
+                        _ => None,
+                    })
+            })
+            .collect()
     }
 
     /// Level goals are read live; this notices the moment one is reached.
@@ -856,6 +999,7 @@ mod tests {
                 q.accept(id);
                 let def = q.book.quest(id).unwrap();
                 let objectives = def.objective.clone();
+                stock(&mut q, &objectives, &s);
                 for o in &objectives {
                     match o {
                         Objective::Kill { entry, .. } => {
@@ -874,6 +1018,12 @@ mod tests {
                         Objective::Level { skill, level } => {
                             let sk = Skill::from_key(skill).unwrap();
                             s.add(sk, super::super::skills::xp_for_level(*level) as f32);
+                        }
+                        Objective::Deliver { .. } => {}
+                        Objective::Craft { recipe, count, .. } => {
+                            for _ in 0..*count {
+                                q.on_craft(recipe, &s);
+                            }
                         }
                     }
                 }
@@ -902,6 +1052,268 @@ mod tests {
             })
             .collect();
         assert_eq!(uses, ["heroic_strike", "thunder_clap"]);
+    }
+
+    /// Puts into the pack what `objectives`' deliver goals ask for, and nothing else.
+    fn stock(q: &mut Quests, objectives: &[Objective], s: &Skills) {
+        let wants: Vec<(u32, u32)> = objectives.iter().filter_map(Objective::delivery).collect();
+        if !wants.is_empty() {
+            q.on_pack(
+                |e| wants.iter().find(|(w, _)| *w == e).map_or(0, |(_, c)| *c),
+                s,
+            );
+        }
+    }
+
+    /// Walks the chain up to `upto`, which it takes and leaves open, as the other tests do.
+    fn through(q: &mut Quests, s: &mut Skills, upto: &str) {
+        let mut rng = Rng::default();
+        let ids: Vec<String> = q.book.quest.iter().map(|d| d.id.clone()).collect();
+        for id in ids {
+            q.accept(&id);
+            if id == upto {
+                return;
+            }
+            let objectives = q.book.quest(&id).unwrap().objective.clone();
+            stock(q, &objectives, s);
+            for o in &objectives {
+                match o {
+                    Objective::Kill { entry, count, .. } => {
+                        for _ in 0..*count {
+                            q.on_kill(*entry, &mut rng, s);
+                        }
+                    }
+                    Objective::Collect { from, count, .. } => {
+                        for _ in 0..count * 40 {
+                            q.on_kill(from[0], &mut rng, s);
+                        }
+                    }
+                    Objective::Use {
+                        ability,
+                        count,
+                        min_targets,
+                        ..
+                    } => {
+                        for _ in 0..*count {
+                            q.on_ability(ability, *min_targets, s);
+                        }
+                    }
+                    Objective::Level { skill, level } => {
+                        let sk = Skill::from_key(skill).unwrap();
+                        s.add(sk, super::super::skills::xp_for_level(*level) as f32);
+                    }
+                    Objective::Deliver { .. } => {}
+                    Objective::Craft { recipe, count, .. } => {
+                        for _ in 0..*count {
+                            q.on_craft(recipe, s);
+                        }
+                    }
+                }
+            }
+            q.complete(&id, s);
+        }
+    }
+
+    const BAR: u32 = 2840;
+    const PEACEBLOOM: u32 = 2447;
+    const SILVERLEAF: u32 = 765;
+
+    #[test]
+    fn a_deliver_goal_reads_the_pack_and_says_ready_when_it_fills() {
+        let (mut q, mut s) = fresh();
+        through(&mut q, &mut s, "bars");
+        let def = q.book.quest("bars").unwrap();
+        assert_eq!(def.objective[0].delivery(), Some((BAR, 4)));
+        assert_eq!(q.have(def, 0, &s), 0);
+        assert!(!q.complete("bars", &s), "nothing in the pack");
+        let notes = q.on_pack(|e| if e == BAR { 3 } else { 0 }, &s);
+        assert_eq!(
+            notes,
+            [Note::Progress {
+                text: "Copper Bar: 3/4".into(),
+                item: false
+            }]
+        );
+        assert!(!q.complete("bars", &s), "three of four");
+        let notes = q.on_pack(|e| if e == BAR { 5 } else { 0 }, &s);
+        assert_eq!(
+            notes,
+            [
+                Note::Progress {
+                    text: "Copper Bar: 4/4".into(),
+                    item: false
+                },
+                Note::Ready { id: "bars".into() }
+            ]
+        );
+        // More than asked for stays one ready; a loss is silent and unreadies it.
+        assert!(q
+            .on_pack(|e| if e == BAR { 6 } else { 0 }, &s)
+            .iter()
+            .all(|n| !matches!(n, Note::Ready { .. })));
+        assert!(q.on_pack(|e| if e == BAR { 2 } else { 0 }, &s).is_empty());
+        assert!(!q.ready(q.book.quest("bars").unwrap(), &s));
+        q.on_pack(|e| if e == BAR { 4 } else { 0 }, &s);
+        assert!(q.complete("bars", &s));
+    }
+
+    #[test]
+    fn a_quest_with_two_deliver_goals_needs_both_items() {
+        let (mut q, mut s) = fresh();
+        through(&mut q, &mut s, "herbs");
+        let count = |bloom: u32, leaf: u32| {
+            move |e: u32| match e {
+                PEACEBLOOM => bloom,
+                SILVERLEAF => leaf,
+                _ => 0,
+            }
+        };
+        q.on_pack(count(3, 1), &s);
+        assert!(!q.ready(q.book.quest("herbs").unwrap(), &s));
+        let notes = q.on_pack(count(3, 2), &s);
+        assert!(
+            notes.contains(&Note::Ready { id: "herbs".into() }),
+            "{notes:?}"
+        );
+        assert_eq!(
+            q.deliveries(),
+            [(PEACEBLOOM, 3), (SILVERLEAF, 2)],
+            "what the turn-in takes"
+        );
+    }
+
+    #[test]
+    fn the_turn_in_takes_the_delivered_items_and_nothing_else() {
+        let (q, _) = fresh();
+        let herbs = q.book.quest("herbs").unwrap();
+        let defs = test_item_defs();
+        let mut inv = Inventory::default();
+        inv.add(&defs, PEACEBLOOM, 4).unwrap();
+        inv.add(&defs, SILVERLEAF, 2).unwrap();
+        inv.add(&defs, BAR, 3).unwrap();
+        let changes = take_deliveries(&mut inv, herbs);
+        assert_eq!(changes.len(), 2, "one change per delivered item");
+        assert_eq!(inv.count_of(PEACEBLOOM), 1, "only three Peacebloom go");
+        assert_eq!(inv.count_of(SILVERLEAF), 0);
+        assert_eq!(inv.count_of(BAR), 3, "the bars stay");
+        assert!(take_deliveries(&mut inv, q.book.quest("welcome").unwrap()).is_empty());
+    }
+
+    fn test_item_defs() -> Vec<super::super::data::ItemDef> {
+        [PEACEBLOOM, SILVERLEAF, BAR]
+            .into_iter()
+            .map(|entry| {
+                toml::from_str(&format!(
+                    "entry = {entry}\nname = \"x\"\nclass = 7\nsubclass = 0\ndisplay = 1\nquality = 1\ninventory_type = 0\nstackable = 20\n"
+                ))
+                .expect("a minimal item row")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_craft_goal_counts_crafts_made_after_taking_the_quest() {
+        let (mut q, mut s) = fresh();
+        through(&mut q, &mut s, "draught");
+        // Before it was taken, a brew counted for nothing.
+        let early = Quests::new(book(), &SaveFile::default());
+        assert!(early.open_crafts(&s).is_empty());
+        assert_eq!(q.open_crafts(&s), ["minor_healing_potion"]);
+        assert!(
+            q.on_craft("elixir_of_minor_defense", &s).is_empty(),
+            "wrong recipe"
+        );
+        assert_eq!(
+            q.on_craft("minor_healing_potion", &s),
+            [Note::Progress {
+                text: "Minor Healing Potion brewed: 1/2".into(),
+                item: false
+            }]
+        );
+        assert!(!q.complete("draught", &s));
+        let notes = q.on_craft("minor_healing_potion", &s);
+        assert!(
+            notes.contains(&Note::Ready {
+                id: "draught".into()
+            }),
+            "{notes:?}"
+        );
+        assert!(
+            q.on_craft("minor_healing_potion", &s).is_empty(),
+            "no third"
+        );
+        assert!(q.open_crafts(&s).is_empty());
+        assert!(q.complete("draught", &s));
+    }
+
+    #[test]
+    fn craft_progress_survives_the_save_file_and_a_deliver_is_recounted() {
+        let (mut q, mut s) = fresh();
+        through(&mut q, &mut s, "draught");
+        q.on_craft("minor_healing_potion", &s);
+        let mut save = SaveFile::default();
+        q.write_save(&mut save);
+        let back: SaveFile = toml::from_str(&toml::to_string(&save).unwrap()).unwrap();
+        let mut r = Quests::new(book(), &back);
+        assert_eq!(r.state("draught"), Some(&QState::Active(vec![1])));
+        assert!(r.on_craft("minor_healing_potion", &s).len() == 2);
+        // An open deliver goal comes back from the pack, not the save.
+        let mut open = Quests::new(book(), &SaveFile::default());
+        open.state
+            .insert("herbs".into(), QState::Active(vec![0, 0]));
+        let herbs = open.book.quest("herbs").unwrap();
+        assert_eq!(open.have(herbs, 0, &s), 0);
+        open.on_pack(|e| if e == PEACEBLOOM { 2 } else { 0 }, &s);
+        assert_eq!(open.have(open.book.quest("herbs").unwrap(), 0, &s), 2);
+    }
+
+    #[test]
+    fn the_trade_quests_name_real_items_recipes_and_skills() {
+        let b = book();
+        let ids: Vec<&str> = b.quest.iter().skip(11).map(|q| q.id.as_str()).collect();
+        assert_eq!(ids, ["bars", "dagger", "herbs", "draught", "craftsman"]);
+        // Every delivered item is a reference the zone file must hold.
+        let items: Vec<u32> = b
+            .references()
+            .into_iter()
+            .filter(|r| r.by.ends_with("delivery"))
+            .map(|r| r.entry)
+            .collect();
+        assert_eq!(items, [BAR, PEACEBLOOM, SILVERLEAF]);
+        // The rewards are small beside the skill curve (level 2 is 83 XP, level 5 is 388).
+        for q in b.quest.iter().skip(11) {
+            for (skill, xp) in &q.reward.xp {
+                assert!(*xp <= 60, "{}: {xp} {skill} XP is not small", q.id);
+            }
+        }
+        // The last quest asks for both trades to level 3, which nothing else teaches.
+        assert!(matches!(
+            b.quest("craftsman").unwrap().objective[..],
+            [
+                Objective::Level { ref skill, level: 3 },
+                Objective::Level { skill: ref other, level: 3 },
+            ] if skill == "blacksmithing" && other == "alchemy"
+        ));
+    }
+
+    #[test]
+    fn a_goal_naming_an_unknown_item_or_recipe_is_a_problem() {
+        let mut b = book();
+        b.quest[3].objective = vec![
+            Objective::Deliver {
+                item: "mithril_bar".into(),
+                count: 1,
+                label: "x".into(),
+            },
+            Objective::Craft {
+                recipe: "mithril_sword".into(),
+                count: 1,
+                label: "x".into(),
+            },
+        ];
+        let problems = b.problems().join("\n");
+        assert!(problems.contains("no item `mithril_bar`"), "{problems}");
+        assert!(problems.contains("no recipe `mithril_sword`"), "{problems}");
     }
 
     #[test]

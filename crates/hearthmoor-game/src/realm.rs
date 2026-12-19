@@ -661,6 +661,25 @@ pub(super) fn serve(
         for id in quests.done_ids().collect::<Vec<_>>() {
             if paid.insert(id.clone()) {
                 if let Some(q) = quests.book.quest(&id) {
+                    // The turn-in takes what the quest asked for from the pack.
+                    let taken = super::quests::take_deliveries(&mut b.inv, q);
+                    if !taken.is_empty() {
+                        info!(
+                            "hearthmoor: quest {id} took {} from the pack",
+                            q.objective
+                                .iter()
+                                .filter(|o| o.delivery().is_some())
+                                .map(|o| o.goal())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    }
+                    for change in taken {
+                        for ev in change_events(&change, &b, &zone) {
+                            send(ev);
+                        }
+                        changed = true;
+                    }
                     grants.extend(
                         q.reward
                             .items

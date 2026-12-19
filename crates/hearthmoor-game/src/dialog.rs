@@ -579,6 +579,8 @@ pub(super) fn draw_tracker(
 pub(super) fn track(
     mut kills: MessageReader<super::quests::Killed>,
     mut uses: MessageReader<super::quests::AbilityLanded>,
+    mut crafts: MessageReader<super::craft::CraftEvent>,
+    belongings: Res<super::realm::Belongings>,
     mut rng: ResMut<super::rng::Rng>,
     zone: Res<Zone>,
     mut quests: ResMut<Quests>,
@@ -595,6 +597,10 @@ pub(super) fn track(
     for u in uses.read() {
         notes.extend(quests.on_ability(&u.ability, u.targets, &skills));
     }
+    for c in crafts.read() {
+        notes.extend(quests.on_craft(&c.recipe_key, &skills));
+    }
+    notes.extend(quests.on_pack(|e| super::craft::pack_count(&belongings.inv, e), &skills));
     let levels = Skill::ALL.map(|s| skills.level(s));
     if let Some(before) = *last_levels {
         for (i, s) in Skill::ALL.iter().enumerate() {

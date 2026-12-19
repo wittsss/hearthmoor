@@ -1634,6 +1634,8 @@ const ERRAND_LIMIT_S: f32 = 60.0;
 /// Game seconds a node the bot gave up on stays off its list (shorter when a mob chased it).
 const SKIP_VEIN_S: f32 = 90.0;
 const SKIP_AGGRO_S: f32 = 20.0;
+/// How far, yards, the bot goes for a herb a taken quest's deliver goal is still short of.
+const OWED_REACH: f32 = 120.0;
 /// Yards around a gathering node within which live creatures count as guarding it.
 const NODE_GUARD_RADIUS: f32 = 10.0;
 /// Minimum healing potions kept in the pack before preferring elixirs (and never sold below).
@@ -1707,6 +1709,10 @@ struct CraftView {
     bars: u32,
     /// A recipe the bars and the level allow.
     smithable: bool,
+    /// A taken quest's craft goal wants a Blacksmithing recipe the pack and the level allow now.
+    quest_smith: bool,
+    /// A taken quest's deliver goal wants more Copper Bars than the pack holds, and ore is in it.
+    quest_smelt: bool,
     /// Worn gear needs mending and the bars and the Blacksmithing level allow it at the Anvil.
     repairable: bool,
     free_slots: usize,
@@ -1748,6 +1754,13 @@ fn choose_step(v: &CraftView) -> CraftStep {
     }
     if v.brewable {
         return CraftStep::Brew;
+    }
+    // What a taken quest asks for comes before the stations' usual batch.
+    if v.stations && v.quest_smith {
+        return CraftStep::Smith;
+    }
+    if v.stations && v.quest_smelt {
+        return CraftStep::Smelt;
     }
     if v.vendor
         && v.spare_count > 0
@@ -1791,6 +1804,75 @@ fn bars_needed(r: &RecipeDef) -> u32 {
         .filter(|i| i.item == "copper_bar")
         .map(|i| i.count)
         .sum()
+}
+
+/// The pack as the craft bot may spend it: what taken quests will take at their turn-in (a
+/// deliver goal's bars or herbs) is held back, so the bot neither smiths the bars away nor brews
+/// the herbs.
+fn spendable(inv: &Inventory, quests: &Quests) -> Inventory {
+    let mut free = inv.clone();
+    for (entry, count) in quests.deliveries() {
+        craft::consume_from_pack(&mut free, entry, count);
+    }
+    free
+}
+
+/// The recipe of `skill` a taken quest's craft goal still wants, when `inv`, the level and the
+/// station allow it now: made ahead of the XP-best pick so the goal fills.
+fn quest_recipe<'a>(
+    book: &'a RecipeBook,
+    quests: &Quests,
+    known: &KnownRecipes,
+    skills: &Skills,
+    inv: &Inventory,
+    defs: &[super::data::ItemDef],
+    skill: Skill,
+) -> Option<&'a RecipeDef> {
+    let count_in_inv = |k: &str| book.item_entry(k).map_or(0, |e| craft::pack_count(inv, e));
+    quests
+        .open_crafts(skills)
+        .into_iter()
+        .filter_map(|key| book.recipe(key))
+        .filter(|r| r.skill == skill.key())
+        .find(|r| {
+            craft::can_craft(
+                r,
+                known.knows(&r.key),
+                skills.level(skill),
+                r.station,
+                count_in_inv,
+                craft::has_pack_room(book, r, inv, defs),
+            )
+            .is_ok()
+        })
+}
+
+/// The Blacksmithing recipe to smith from `inv`: a quest's, else [`best_smith`] on its bars.
+fn smith_pick<'a>(
+    book: &'a RecipeBook,
+    quests: &Quests,
+    known: &KnownRecipes,
+    skills: &Skills,
+    inv: &Inventory,
+    defs: &[super::data::ItemDef],
+) -> Option<&'a RecipeDef> {
+    quest_recipe(book, quests, known, skills, inv, defs, Skill::Blacksmithing).or_else(|| {
+        let bars = book.item_entry("copper_bar").map_or(0, |b| inv.count_of(b));
+        best_smith(book, known, skills.level(Skill::Blacksmithing), bars)
+    })
+}
+
+/// The Alchemy recipe to brew from `inv`: a quest's, else [`best_brew`].
+fn brew_pick<'a>(
+    book: &'a RecipeBook,
+    quests: &Quests,
+    known: &KnownRecipes,
+    skills: &Skills,
+    inv: &Inventory,
+    defs: &[super::data::ItemDef],
+) -> Option<&'a RecipeDef> {
+    quest_recipe(book, quests, known, skills, inv, defs, Skill::Alchemy)
+        .or_else(|| best_brew(book, known, skills.level(Skill::Alchemy), inv, defs))
 }
 
 /// The Blacksmithing recipe to smith with `bars` at `level`: the best XP per bar among those known,
@@ -2391,8 +2473,20 @@ fn autocraft(
 fn craft_view(cx: &CraftCx, craft: &CraftBot, has_pick: bool, pick: u32, me: Vec3) -> CraftView {
     let book = craft::book();
     let inv = &cx.belongings.inv;
-    let ore = book.item_entry("copper_ore").map_or(0, |e| inv.count_of(e));
-    let bars = book.item_entry("copper_bar").map_or(0, |e| inv.count_of(e));
+    let spend = spendable(inv, &cx.quests);
+    let ore = book
+        .item_entry("copper_ore")
+        .map_or(0, |e| spend.count_of(e));
+    let bar_entry = book.item_entry("copper_bar").unwrap_or(0);
+    let bars = spend.count_of(bar_entry);
+    let owed = owed_items(&cx.quests, inv);
+    let owed_bars: u32 = cx
+        .quests
+        .deliveries()
+        .iter()
+        .filter(|(e, _)| *e == bar_entry)
+        .map(|(_, c)| *c)
+        .sum();
     let vial = book.item_entry("empty_vial").unwrap_or(0);
     let vials = if vial != 0 {
         craft::pack_count(inv, vial)
@@ -2422,14 +2516,41 @@ fn craft_view(cx: &CraftCx, craft: &CraftBot, has_pick: bool, pick: u32, me: Vec
         vials,
         vial_price: cx.zone.item(vial).map_or(u32::MAX, |d| d.buy_price),
         vial_vendor: vendors.iter().any(|v| v.sells_vial),
-        herbs_for_brews: brews_from_herbs(book, &cx.known, alch_level, inv),
-        brewable: best_brew(book, &cx.known, alch_level, inv, &cx.zone.0.item).is_some(),
+        herbs_for_brews: brews_from_herbs(book, &cx.known, alch_level, &spend),
+        brewable: brew_pick(
+            book,
+            &cx.quests,
+            &cx.known,
+            &cx.skills,
+            &spend,
+            &cx.zone.0.item,
+        )
+        .is_some(),
         vendor: !vendors.is_empty(),
         spare_count: spare.len(),
         spare_value: spare.iter().map(|(_, _, v)| *v).sum(),
         ore,
         bars,
-        smithable: best_smith(book, &cx.known, smith_level, bars).is_some(),
+        smithable: smith_pick(
+            book,
+            &cx.quests,
+            &cx.known,
+            &cx.skills,
+            &spend,
+            &cx.zone.0.item,
+        )
+        .is_some(),
+        quest_smith: quest_recipe(
+            book,
+            &cx.quests,
+            &cx.known,
+            &cx.skills,
+            &spend,
+            &cx.zone.0.item,
+            Skill::Blacksmithing,
+        )
+        .is_some(),
+        quest_smelt: owed_bars > inv.count_of(bar_entry) && ore > 0,
         repairable: super::durability::anvil_ready(
             super::durability::rules(),
             cx.tables.as_deref(),
@@ -2450,8 +2571,16 @@ fn craft_view(cx: &CraftCx, craft: &CraftBot, has_pick: bool, pick: u32, me: Vec
                 .iter()
                 .any(|(_, _, s)| s.kind == gather::StationKind::Anvil),
         near_stations: near(gather::StationKind::Forge) || near(gather::StationKind::Anvil),
-        vein_in_reach: nearest_node(cx, craft, me, reach, cx.time.elapsed_secs(), Some("mining"))
-            .is_some(),
+        vein_in_reach: nearest_node(
+            cx,
+            craft,
+            me,
+            reach,
+            cx.time.elapsed_secs(),
+            Some("mining"),
+            &[],
+        )
+        .is_some(),
         herb_in_reach: nearest_node(
             cx,
             craft,
@@ -2459,8 +2588,20 @@ fn craft_view(cx: &CraftCx, craft: &CraftBot, has_pick: bool, pick: u32, me: Vec
             reach,
             cx.time.elapsed_secs(),
             Some("herbalism"),
+            &[],
         )
-        .is_some(),
+        .is_some()
+            || (!owed.is_empty()
+                && nearest_node(
+                    cx,
+                    craft,
+                    me,
+                    OWED_REACH,
+                    cx.time.elapsed_secs(),
+                    Some("herbalism"),
+                    &owed,
+                )
+                .is_some()),
     }
 }
 
@@ -2504,9 +2645,22 @@ fn vendors(cx: &CraftCx) -> Vec<VendorInfo> {
         .collect()
 }
 
+/// The items (by entry) that taken quests will take from the pack and it does not yet hold enough of.
+fn owed_items(quests: &Quests, inv: &Inventory) -> Vec<u32> {
+    let mut want: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+    for (entry, count) in quests.deliveries() {
+        *want.entry(entry).or_default() += count;
+    }
+    want.into_iter()
+        .filter(|(entry, count)| inv.count_of(*entry) < *count)
+        .map(|(entry, _)| entry)
+        .collect()
+}
+
 /// The nearest live, usable gathering node within `reach` yards that the bot has not given up on
 /// and that is not guarded by a multi-mob pack (optionally filtered to one skill key such as
-/// `"mining"` or `"herbalism"`).
+/// `"mining"` or `"herbalism"`, and, when `owed` is not empty, to nodes yielding one of those
+/// item entries).
 fn nearest_node(
     cx: &CraftCx,
     craft: &CraftBot,
@@ -2514,6 +2668,7 @@ fn nearest_node(
     reach: f32,
     now: f32,
     skill: Option<&str>,
+    owed: &[u32],
 ) -> Option<(Entity, f32)> {
     let inv = &cx.belongings.inv;
     cx.nodes
@@ -2526,6 +2681,11 @@ fn nearest_node(
                         .node(&node.key)
                         .is_some_and(|def| def.skill == want)
                 })
+                && (owed.is_empty()
+                    || gather::book()
+                        .node(&node.key)
+                        .and_then(|def| gather::book().item_entry(&def.yield_item))
+                        .is_some_and(|e| owed.contains(&e)))
                 && cx
                     .creatures
                     .iter()
@@ -2568,7 +2728,18 @@ fn begin_errand(
             } else {
                 MINE_REACH_ALONE
             };
-            errand.target = Some(nearest_node(cx, craft, me, reach, now, None)?.0);
+            // A herb a taken quest is short of comes first, from further off.
+            let owed = owed_items(&cx.quests, &cx.belongings.inv);
+            let wanted = if owed.is_empty() {
+                None
+            } else {
+                nearest_node(cx, craft, me, OWED_REACH, now, None, &owed)
+            };
+            errand.target = Some(
+                wanted
+                    .or_else(|| nearest_node(cx, craft, me, reach, now, None, &[]))?
+                    .0,
+            );
         }
         CraftStep::Smelt | CraftStep::Smith | CraftStep::Repair => {
             let kind = if step == CraftStep::Smelt {
@@ -2664,11 +2835,13 @@ fn run_errand(
     match e.step {
         CraftStep::Brew => {
             let book = craft::book();
-            let Some(recipe) = best_brew(
+            let spend = spendable(&cx.belongings.inv, &cx.quests);
+            let Some(recipe) = brew_pick(
                 book,
+                &cx.quests,
                 &cx.known,
-                cx.skills.level(Skill::Alchemy),
-                &cx.belongings.inv,
+                &cx.skills,
+                &spend,
                 &cx.zone.0.item,
             ) else {
                 return Progress::Done;
@@ -2771,10 +2944,15 @@ fn run_errand(
             let recipe = if e.step == CraftStep::Smelt {
                 book.recipe("smelt_copper")
             } else {
-                let bars = book
-                    .item_entry("copper_bar")
-                    .map_or(0, |b| cx.belongings.inv.count_of(b));
-                best_smith(book, &cx.known, cx.skills.level(Skill::Blacksmithing), bars)
+                let spend = spendable(&cx.belongings.inv, &cx.quests);
+                smith_pick(
+                    book,
+                    &cx.quests,
+                    &cx.known,
+                    &cx.skills,
+                    &spend,
+                    &cx.zone.0.item,
+                )
             };
             let Some(recipe) = recipe else {
                 return Progress::Done;
@@ -4544,6 +4722,228 @@ stackable = 5
             5,
             "bracers, vest, dagger, mace, chain vest"
         );
+    }
+
+    /// Walks the quest chain to `upto` (taken, with what each earlier quest asked done).
+    fn quests_at(upto: &str, skills: &mut Skills) -> Quests {
+        let mut q = Quests::new(
+            super::super::quests::Book::northshire(),
+            &super::super::save::SaveFile::default(),
+        );
+        let mut rng = super::super::rng::Rng::default();
+        let ids: Vec<String> = q.book.quest.iter().map(|d| d.id.clone()).collect();
+        for id in ids {
+            q.accept(&id);
+            if id == upto {
+                break;
+            }
+            let objectives = q.book.quest(&id).unwrap().objective.clone();
+            let wants: Vec<(u32, u32)> =
+                objectives.iter().filter_map(Objective::delivery).collect();
+            q.on_pack(
+                |x| wants.iter().find(|(w, _)| *w == x).map_or(0, |(_, c)| *c),
+                skills,
+            );
+            for o in objectives {
+                match &o {
+                    Objective::Kill { entry, count, .. } => {
+                        for _ in 0..*count {
+                            q.on_kill(*entry, &mut rng, skills);
+                        }
+                    }
+                    Objective::Collect { from, .. } => {
+                        for _ in 0..400 {
+                            q.on_kill(from[0], &mut rng, skills);
+                        }
+                    }
+                    Objective::Use {
+                        ability,
+                        count,
+                        min_targets,
+                        ..
+                    } => {
+                        for _ in 0..*count {
+                            q.on_ability(ability, *min_targets, skills);
+                        }
+                    }
+                    Objective::Level { skill, level } => {
+                        let sk = Skill::from_key(skill).unwrap();
+                        skills.add(sk, super::super::skills::xp_for_level(*level) as f32);
+                    }
+                    Objective::Deliver { .. } => {}
+                    Objective::Craft { recipe, count, .. } => {
+                        for _ in 0..*count {
+                            q.on_craft(recipe, skills);
+                        }
+                    }
+                }
+            }
+            assert!(q.complete(&id, skills), "{id} did not finish");
+        }
+        q
+    }
+
+    #[test]
+    fn a_taken_deliver_goal_holds_its_bars_and_herbs_back_from_the_craft_bot() {
+        let zone = craft_zone();
+        let book = craft::book();
+        let known = KnownRecipes::seeded(book);
+        let mut skills = Skills::from_save(&super::super::save::SaveFile::default());
+        let mut inv = Inventory::default();
+        inv.add(&zone.0.item, 2840, 6).unwrap(); // 6 Copper Bars
+        let q = quests_at("bars", &mut skills);
+        // The bars quest is taken and asks for four: two bars are the bot's to smith.
+        assert_eq!(spendable(&inv, &q).count_of(2840), 2);
+        assert_eq!(
+            smith_pick(
+                book,
+                &q,
+                &known,
+                &skills,
+                &spendable(&inv, &q),
+                &zone.0.item
+            )
+            .map(|r| r.key.as_str()),
+            Some("rough_copper_vest")
+        );
+        inv.remove_entry(2840, 3);
+        assert_eq!(spendable(&inv, &q).count_of(2840), 0);
+        assert!(smith_pick(
+            book,
+            &q,
+            &known,
+            &skills,
+            &spendable(&inv, &q),
+            &zone.0.item
+        )
+        .is_none());
+        // Herbs: the herbs quest holds three Peacebloom and two Silverleaf back, so no brew.
+        let q = quests_at("herbs", &mut skills);
+        let mut herbs = Inventory::default();
+        herbs.add(&zone.0.item, 2447, 3).unwrap();
+        herbs.add(&zone.0.item, 765, 2).unwrap();
+        herbs.add(&zone.0.item, 3371, 5).unwrap();
+        let spend = spendable(&herbs, &q);
+        assert_eq!(spend.count_of(2447) + spend.count_of(765), 0);
+        assert!(brew_pick(book, &q, &known, &skills, &spend, &zone.0.item).is_none());
+        herbs.add(&zone.0.item, 2447, 1).unwrap();
+        herbs.add(&zone.0.item, 765, 1).unwrap();
+        let spend = spendable(&herbs, &q);
+        assert!(brew_pick(book, &q, &known, &skills, &spend, &zone.0.item).is_some());
+    }
+
+    #[test]
+    fn the_herbs_a_taken_quest_is_short_of_are_the_ones_the_bot_goes_for() {
+        let zone = craft_zone();
+        let mut skills = Skills::from_save(&super::super::save::SaveFile::default());
+        let q = quests_at("herbs", &mut skills);
+        let mut inv = Inventory::default();
+        assert_eq!(owed_items(&q, &inv), [765, 2447], "both, in entry order");
+        inv.add(&zone.0.item, 2447, 3).unwrap();
+        assert_eq!(owed_items(&q, &inv), [765], "the Peacebloom is in");
+        inv.add(&zone.0.item, 765, 2).unwrap();
+        assert!(owed_items(&q, &inv).is_empty());
+        let none = Quests::new(
+            super::super::quests::Book::northshire(),
+            &super::super::save::SaveFile::default(),
+        );
+        assert!(
+            owed_items(&none, &Inventory::default()).is_empty(),
+            "nothing taken"
+        );
+    }
+
+    #[test]
+    fn a_craft_goal_picks_its_recipe_over_the_best_xp_one() {
+        let zone = craft_zone();
+        let book = craft::book();
+        let mut known = KnownRecipes::seeded(book);
+        known.learn("copper_dagger");
+        let mut skills = Skills::from_save(&super::super::save::SaveFile::default());
+        let q = quests_at("dagger", &mut skills);
+        let mut inv = Inventory::default();
+        inv.add(&zone.0.item, 2840, 1).unwrap();
+        // One bar: the dagger takes two, so the bracers are the pick.
+        let key = |inv: &Inventory| {
+            smith_pick(book, &q, &known, &skills, inv, &zone.0.item).map(|r| r.key.clone())
+        };
+        assert_eq!(key(&inv).as_deref(), Some("flimsy_chain_bracers"));
+        assert!(quest_recipe(
+            book,
+            &q,
+            &known,
+            &skills,
+            &inv,
+            &zone.0.item,
+            Skill::Blacksmithing
+        )
+        .is_none());
+        inv.add(&zone.0.item, 2840, 1).unwrap();
+        // Two bars: the vest ties the dagger per bar, but the quest's recipe comes first.
+        assert_eq!(key(&inv).as_deref(), Some("copper_dagger"));
+        // Unknown recipe: no pick for the quest, whatever the pack holds.
+        let unknown = KnownRecipes::seeded(book);
+        assert!(quest_recipe(
+            book,
+            &q,
+            &unknown,
+            &skills,
+            &inv,
+            &zone.0.item,
+            Skill::Blacksmithing
+        )
+        .is_none());
+        // Once the dagger is made the goal is met and the usual pick returns.
+        let mut q = q;
+        q.on_craft("copper_dagger", &skills);
+        assert!(quest_recipe(
+            book,
+            &q,
+            &known,
+            &skills,
+            &inv,
+            &zone.0.item,
+            Skill::Blacksmithing
+        )
+        .is_none());
+        // The brewing goal prefers the healing potion even with two elixirs' herbs in the pack.
+        let q = quests_at("draught", &mut skills);
+        let mut herbs = Inventory::default();
+        for (e, n) in [(2447, 1), (765, 3), (2449, 1), (3371, 3)] {
+            herbs.add(&zone.0.item, e, n).unwrap();
+        }
+        herbs.add(&zone.0.item, 118, 2).unwrap(); // the usual pick would now be an elixir
+        assert_eq!(
+            best_brew(book, &known, 1, &herbs, &zone.0.item).map(|r| r.key.as_str()),
+            Some("elixir_of_lions_strength")
+        );
+        assert_eq!(
+            brew_pick(book, &q, &known, &skills, &herbs, &zone.0.item).map(|r| r.key.as_str()),
+            Some("minor_healing_potion")
+        );
+    }
+
+    #[test]
+    fn a_quests_smithing_or_bars_go_to_the_stations_before_the_usual_batch() {
+        let mut v = CraftView {
+            vein_in_reach: true,
+            near_stations: false,
+            ore: 1,
+            ..base_view()
+        };
+        // One ore is not worth the walk from afar...
+        assert_eq!(choose_step(&v), CraftStep::Gather);
+        // ...until a deliver goal is owed bars, or a craft goal waits on the Anvil.
+        v.quest_smelt = true;
+        assert_eq!(choose_step(&v), CraftStep::Smelt);
+        v.quest_smelt = false;
+        v.bars = 2;
+        v.smithable = true;
+        v.quest_smith = true;
+        assert_eq!(choose_step(&v), CraftStep::Smith);
+        // Without stations there is nowhere to go.
+        v.stations = false;
+        assert_eq!(choose_step(&v), CraftStep::Gather);
     }
 
     #[test]

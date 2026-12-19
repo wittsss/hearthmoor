@@ -1733,7 +1733,9 @@ mod tests {
                             quests.on_ability(&ability, min_targets, &skills);
                         }
                     }
-                    super::super::quests::Objective::Level { .. } => {}
+                    super::super::quests::Objective::Level { .. }
+                    | super::super::quests::Objective::Deliver { .. }
+                    | super::super::quests::Objective::Craft { .. } => {}
                 }
             }
             assert!(quests.complete(id, &skills), "failed to complete {id}");
