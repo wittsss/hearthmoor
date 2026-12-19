@@ -39,6 +39,7 @@ use super::combat::{self, HeroState, Target};
 use super::creatures::{Creature, Mode};
 use super::data::Zone;
 use super::dialog::{self, Action, Dialog, Page};
+use super::effects::{Afflictions, Effects};
 use super::hero::{Hero, MoveOrder};
 use super::npcs::{Npc, TalkOrder};
 use super::quests::{Killed, Objective, Quests};
@@ -286,6 +287,96 @@ fn style_goal(quests: &Quests, skills: &Skills) -> Option<CombatStyle> {
     })
 }
 
+/// Picks the next ability for the bot to press, at most one at a time so a setup lands before its
+/// payoff. Uses only each ability's data, never a kit's names:
+/// 1. A reactive payoff whose required effect is on the hero (e.g. Revenge during an Opening).
+/// 2. An area ability when enough foes are near (2+, or the open crowd quest's count).
+/// 3. A single-target ability that applies an effect the target lacks (e.g. Rend when not bleeding).
+/// 4. An area setup on a single foe in reach when no crowd quest is holding it and it sets a new
+///    effect (e.g. Thunder Clap to Daze before Heroic Strike).
+/// 5. A payoff ability whose target effect is up (e.g. Heroic Strike on a Dazed or Bleeding foe).
+/// 6. Any plain single-target blow in reach (e.g. Heroic Strike before setups unlock or while they
+///    cool).
+fn choose_ability(
+    state: &HeroState,
+    target_fx: Option<&Effects>,
+    in_reach: bool,
+    in_fight: bool,
+    near_within: impl Fn(f32) -> u32,
+    crowd: Option<u32>,
+) -> Option<usize> {
+    if state.abilities.iter().any(|a| a.pressed) {
+        return None;
+    }
+    let ready = |i: usize| {
+        let a = &state.abilities[i];
+        a.unlocked && a.left == 0.0 && state.resource >= a.def.cost
+    };
+    let sets_new = |def: &super::abilities::AbilityDef| {
+        !def.applies.is_empty()
+            && def
+                .applies
+                .iter()
+                .any(|ap| target_fx.is_none_or(|fx| !fx.has(ap.effect)))
+    };
+
+    // 1. Reactive payoff (needs an effect on the hero, e.g. Revenge during an Opening).
+    if in_reach {
+        if let Some(i) = (0..state.abilities.len()).find(|&i| {
+            let def = state.abilities[i].def;
+            ready(i) && def.requires_effect.is_some() && def.missing(&state.effects).is_none()
+        }) {
+            return Some(i);
+        }
+    }
+    // 2. Area ability on a group (2+, or the open crowd quest's count).
+    let need = crowd.unwrap_or(2);
+    if crowd.is_some() || in_fight {
+        if let Some(i) = (0..state.abilities.len()).find(|&i| {
+            let def = state.abilities[i].def;
+            ready(i)
+                && def.requires_effect.is_none()
+                && def.radius.is_some_and(|r| near_within(r) >= need)
+        }) {
+            return Some(i);
+        }
+    }
+    if !in_reach {
+        return None;
+    }
+    // 3. Single-target setup that puts a new effect on the target (e.g. Rend when not bleeding).
+    if let Some(i) = (0..state.abilities.len()).find(|&i| {
+        let def = state.abilities[i].def;
+        ready(i) && def.requires_effect.is_none() && def.radius.is_none() && sets_new(def)
+    }) {
+        return Some(i);
+    }
+    // 4. Area setup on one foe when no crowd quest is saving it (e.g. Thunder Clap to Daze).
+    if crowd.is_none() {
+        if let Some(i) = (0..state.abilities.len()).find(|&i| {
+            let def = state.abilities[i].def;
+            ready(i) && def.requires_effect.is_none() && def.radius.is_some() && sets_new(def)
+        }) {
+            return Some(i);
+        }
+    }
+    // 5. Payoff whose target effect is up (e.g. Heroic Strike on Dazed or Bleeding).
+    if let Some(i) = (0..state.abilities.len()).find(|&i| {
+        let def = state.abilities[i].def;
+        ready(i)
+            && def.requires_effect.is_none()
+            && def.radius.is_none()
+            && def.payoff(&state.effects, target_fx)
+    }) {
+        return Some(i);
+    }
+    // 6. Fallback plain blow (e.g. Heroic Strike before setups unlock or while they cool).
+    (0..state.abilities.len()).find(|&i| {
+        let def = state.abilities[i].def;
+        ready(i) && def.requires_effect.is_none() && def.radius.is_none() && def.hit.is_some()
+    })
+}
+
 /// Logs the worn gear's durability and the purse whenever either changes (a death, a repair, a
 /// sale, loot), so a run's wear and repair bills can be read from its log.
 fn log_gear(zone: Res<Zone>, b: Res<Belongings>, mut last: Local<String>) {
@@ -410,7 +501,12 @@ fn autoquest(
     mut chronicle: ResMut<Chronicle>,
     mut state: ResMut<HeroState>,
     mut target: ResMut<Target>,
-    (mut talk, mut order, mut style): (ResMut<TalkOrder>, ResMut<MoveOrder>, ResMut<CombatStyle>),
+    (mut talk, mut order, mut style, afflictions): (
+        ResMut<TalkOrder>,
+        ResMut<MoveOrder>,
+        ResMut<CombatStyle>,
+        Res<Afflictions>,
+    ),
     hero: Query<(Entity, &Transform), With<Hero>>,
     npcs: Query<(Entity, &Npc, &Transform), Without<Hero>>,
     creatures: Query<(Entity, &Transform, &Creature), Without<Hero>>,
@@ -497,41 +593,46 @@ fn autoquest(
         *style = wanted;
     }
 
-    // Abilities: pressed as a player would, the moment each is ready and a fight is on; a crowd
-    // clap waits for the crowd.
+    // Abilities: pressed in linked order, one at a time, so setups land before payoffs.
     let crowd = crowd_goal(&quests, &skills);
-    let near = creatures
-        .iter()
-        .filter(|(_, tf, c)| c.alive() && flat(tf.translation - me.translation).length() < 7.5)
-        .count() as u32;
-    // A single-target ability waits until the target is in swing reach, as a player's press would.
-    let in_reach = target.attacking
-        && target
-            .entity
-            .and_then(|e| creatures.get(e).ok())
-            .is_some_and(|(_, tf, c)| {
-                flat(tf.translation - me.translation).length() - c.radius <= combat::MELEE_REACH
-            });
-    for a in &mut state.abilities {
-        if !a.unlocked || a.left > 0.0 {
-            continue;
-        }
-        match (a.def.key.as_str(), crowd) {
-            ("thunder_clap", Some(n)) => {
-                if near >= n {
-                    a.pressed = true;
-                }
+    let hunted = creatures.iter().any(|(_, _, c)| c.mode == Mode::Chase);
+    if !bot.resting {
+        let in_reach = target.attacking
+            && target
+                .entity
+                .and_then(|e| creatures.get(e).ok())
+                .is_some_and(|(_, tf, c)| {
+                    flat(tf.translation - me.translation).length() - c.radius <= combat::MELEE_REACH
+                });
+        let target_fx = target.entity.and_then(|e| afflictions.get(e));
+        let near_within = |r: f32| {
+            let reach = (r - 0.5).max(0.0);
+            creatures
+                .iter()
+                .filter(|(_, tf, c)| {
+                    c.alive() && flat(tf.translation - me.translation).length() - c.radius <= reach
+                })
+                .count() as u32
+        };
+        if let Some(i) = choose_ability(
+            &state,
+            target_fx,
+            in_reach,
+            target.attacking || hunted,
+            near_within,
+            crowd,
+        ) {
+            let def = state.abilities[i].def;
+            if let Some(r) = def.radius {
+                info!("bot: presses {} ({} near)", def.name, near_within(r));
+            } else {
+                info!("bot: presses {}", def.name);
             }
-            _ => {
-                if in_reach {
-                    a.pressed = true;
-                }
-            }
+            state.abilities[i].pressed = true;
         }
     }
 
     // Rest when hurt and nothing is on the hero.
-    let hunted = creatures.iter().any(|(_, _, c)| c.mode == Mode::Chase);
     if !hunted && state.hp < state.max_hp * 0.5 {
         bot.resting = true;
     }
@@ -1593,5 +1694,65 @@ mod tests {
         std::env::set_var("HM_TEST_SECS", "40, 70,x,100");
         assert_eq!(env_secs("HM_TEST_SECS"), vec![40.0, 70.0, 100.0]);
         assert!(env_secs("HM_TEST_SECS_UNSET").is_empty());
+    }
+
+    #[test]
+    fn the_bot_presses_abilities_in_linked_order() {
+        use super::super::effects::Effect;
+        let mut state = HeroState::default();
+        for a in &mut state.abilities {
+            a.unlocked = true;
+        }
+        let key = |s: &HeroState, i: Option<usize>| i.map(|k| s.abilities[k].def.key.as_str());
+
+        // Group of 2+: opens with Thunder Clap before Heroic Strike or Rend.
+        assert_eq!(
+            key(
+                &state,
+                choose_ability(&state, None, true, true, |_| 2, None)
+            ),
+            Some("thunder_clap")
+        );
+        // Once Thunder Clap cools and the target is Dazed, Rend still opens a bleed first, or
+        // Heroic Strike pays off the Dazed target when Rend is already on cooldown.
+        state.abilities[1].left = 5.0; // thunder_clap cooling
+        let mut dazed = Effects::default();
+        dazed.apply(Effect::Dazed, 0.0);
+        assert_eq!(
+            key(
+                &state,
+                choose_ability(&state, Some(&dazed), true, true, |_| 1, None)
+            ),
+            Some("rend")
+        );
+        // Target already Bleeding: Rend is skipped, Heroic Strike pays it off.
+        let mut bleeding = Effects::default();
+        bleeding.apply(Effect::Bleeding, 20.0);
+        assert_eq!(
+            key(
+                &state,
+                choose_ability(&state, Some(&bleeding), true, true, |_| 1, None)
+            ),
+            Some("heroic_strike")
+        );
+        // With Heroic Strike, Thunder Clap and Rend cooling, Revenge is NOT pressed without Opening.
+        state.abilities[0].left = 3.0;
+        state.abilities[2].left = 3.0;
+        assert_eq!(
+            key(
+                &state,
+                choose_ability(&state, Some(&bleeding), true, true, |_| 1, None)
+            ),
+            None
+        );
+        // During an Opening, Revenge fires first.
+        state.effects.apply(Effect::Opening, 0.0);
+        assert_eq!(
+            key(
+                &state,
+                choose_ability(&state, Some(&bleeding), true, true, |_| 1, None)
+            ),
+            Some("revenge")
+        );
     }
 }

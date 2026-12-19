@@ -356,8 +356,8 @@ pub(super) fn draw_dialog(
     });
 }
 
-/// Pays a quest's reward: XP and a new ability. Its items come from [`super::realm`], which sees
-/// the quest done.
+/// Pays a quest's XP reward. Its items come from [`super::realm`], and any ability it teaches
+/// unlocks and announces itself once in [`super::combat::sync_unlocks`].
 fn pay(
     q: &QuestDef,
     skills: &mut Skills,
@@ -376,17 +376,6 @@ fn pay(
             chronicle.say(format!("{} reached level {level}!", s.name()), 0xF2CF6B);
             chronicle.cue(sounds::LEVEL_UP);
         }
-    }
-    if let Some(a) = q
-        .reward
-        .unlock
-        .as_deref()
-        .and_then(|k| super::abilities::book().ability(k))
-    {
-        chronicle.say(
-            format!("You learned {} (press {})!", a.name, a.slot),
-            0xA8C8F0,
-        );
     }
 }
 

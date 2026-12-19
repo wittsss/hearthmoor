@@ -53,6 +53,12 @@ impl Chronicle {
         self.changed = true;
     }
 
+    /// The lines said so far, oldest first.
+    #[cfg(test)]
+    pub(super) fn said(&self) -> Vec<&str> {
+        self.lines.iter().map(|(t, _)| t.as_str()).collect()
+    }
+
     /// Plays an interface sound, a `SoundEntries` name ([`super::sounds`]).
     pub(super) fn cue(&mut self, name: &'static str) {
         if !self.cues.contains(&name) {
@@ -538,6 +544,7 @@ pub(super) fn refresh_bar(
     mut sweeps: Query<(&mut Node, &SlotCooldown), Without<HpFill>>,
     mut cd_texts: Query<(&mut Text, &SlotCooldownText), Without<HpText>>,
     mut levels: Query<(&mut Text, &SlotLevel), (Without<HpText>, Without<SlotCooldownText>)>,
+    mut shown: Local<[Option<LockState>; 4]>,
 ) {
     let share = if state.max_hp > 0.0 {
         (state.hp / state.max_hp).clamp(0.0, 1.0)
@@ -562,8 +569,8 @@ pub(super) fn refresh_bar(
     let target_fx = target.entity.and_then(|e| afflictions.get(e));
     for (mut border, mut fill, b) in &mut buttons {
         let a = &state.abilities[b.0];
-        // Glows while it is ready and what it pays off is there.
-        let glowing = a.unlocked && a.left == 0.0 && a.def.payoff(&state.effects, target_fx);
+        // Glows while it is ready, affordable, and what it pays off is there.
+        let glowing = state.glows(b.0, target_fx);
         let (edge, back) = if glowing {
             (rgb(GLOW), rgb(GLOW_FILL).with_alpha(0.92))
         } else if a.is_buffered() {
@@ -599,17 +606,38 @@ pub(super) fn refresh_bar(
         };
         set_text(&mut t, now);
     }
+    // The lock label is built only when a slot's lock state changes, not every frame.
     for (mut t, s) in &mut levels {
         let a = &state.abilities[s.0];
-        let now = if a.unlocked {
-            String::new()
+        let lock = if a.unlocked {
+            LockState::Open
         } else if a.def.unlocked_at(skills.level(a.def.unlock.skill)) {
-            "Not yet learned".into()
+            LockState::Untaught
         } else {
-            a.def.needs()
+            LockState::NeedsLevel
+        };
+        if shown.get(s.0).is_some_and(|k| *k == Some(lock)) {
+            continue;
+        }
+        let now = match lock {
+            LockState::Open => String::new(),
+            LockState::Untaught => "Not yet learned".into(),
+            LockState::NeedsLevel => a.def.needs(),
         };
         set_text(&mut t, now);
+        if let Some(k) = shown.get_mut(s.0) {
+            *k = Some(lock);
+        }
     }
+}
+
+/// Why an action-bar slot is locked, which is all its label depends on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LockState {
+    Open,
+    /// The skill level is there; the trainer's quest is not done.
+    Untaught,
+    NeedsLevel,
 }
 
 /// Writes `now` into `t` only when it differs, so an unchanged label is not flagged `Changed`

@@ -206,6 +206,26 @@ impl HeroState {
         self.resource = self.kit.after_dealt(self.resource, damage);
     }
 
+    /// Damage the hero's effects dealt (a bleed): combat, so health stays put and rage holds; a
+    /// dead hero gains nothing from a wound still running on a foe.
+    fn bled(&mut self, damage: f32) {
+        if self.dead() {
+            return;
+        }
+        self.calm_t = 0.0;
+        self.dealt(damage);
+    }
+
+    /// Whether slot `i`'s button glows: it is ready, affordable, and what it pays off is there.
+    pub(super) fn glows(&self, i: usize, target: Option<&Effects>) -> bool {
+        self.abilities.get(i).is_some_and(|a| {
+            a.unlocked
+                && a.left == 0.0
+                && self.resource >= a.def.cost
+                && a.def.payoff(&self.effects, target)
+        })
+    }
+
     /// The hero took `damage`.
     fn took(&mut self, damage: f32) {
         self.resource = self.kit.after_taken(self.resource, damage);
@@ -351,8 +371,8 @@ pub(super) fn sync_unlocks(
     if !quests.is_changed() && !skills.is_changed() && !state.is_added() {
         return;
     }
-    // A trainer's quest tells of the ability it teaches; a skill level tells of its own here.
-    let tell = *synced && !quests.is_changed();
+    // What the save already held is not news; every ability unlocked after that is told once.
+    let tell = *synced;
     for a in &mut state.abilities {
         let def = a.def;
         let now = def.unlocked_at(skills.level(def.unlock.skill)) && quests.unlocked(&def.key);
@@ -488,7 +508,7 @@ pub(super) fn cast_abilities(
             continue;
         };
         if let Some(need) = def.missing(&state.effects) {
-            let why = format!("{}: needs an {}.", def.name, need.name());
+            let why = format!("{}: needs {}.", def.name, need.name());
             state.abilities[i].refuse(&mut chronicle, why);
             continue;
         }
@@ -498,12 +518,29 @@ pub(super) fn cast_abilities(
             continue;
         }
         // Who it lands on.
-        let foes: Vec<(Entity, f32)> = creatures
-            .iter()
-            .filter(|(_, _, _, c, _)| c.alive())
-            .map(|(e, _, tf, c, _)| (e, flat(tf.translation - me_pos).length() - c.radius))
-            .collect();
-        let hits = def.pick(&foes, target.entity, MELEE_REACH);
+        let area;
+        let one;
+        let hits: &[Entity] = if def.radius.is_some() {
+            let foes: Vec<(Entity, f32)> = creatures
+                .iter()
+                .filter(|(_, _, _, c, _)| c.alive())
+                .map(|(e, _, tf, c, _)| (e, flat(tf.translation - me_pos).length() - c.radius))
+                .collect();
+            area = def.pick(&foes, target.entity, MELEE_REACH);
+            &area
+        } else if let Some((e, ..)) =
+            target
+                .entity
+                .and_then(|e| creatures.get(e).ok())
+                .filter(|(_, _, tf, c, _)| {
+                    c.alive() && flat(tf.translation - me_pos).length() - c.radius <= MELEE_REACH
+                })
+        {
+            one = [e];
+            &one
+        } else {
+            &[]
+        };
         if hits.is_empty() {
             let why = format!("{}: nothing in reach.", def.name);
             state.abilities[i].refuse(&mut chronicle, why);
@@ -512,12 +549,12 @@ pub(super) fn cast_abilities(
         state.abilities[i].left = def.cooldown;
         state.resource = (state.resource - def.cost).max(0.0);
         state.calm_t = 0.0;
-        fx.cast(hero_e, def.spell, &hits);
+        fx.cast(hero_e, def.spell, hits);
         let swing = swing_damage(skills.level(Skill::Strength), weapon);
         let level = skills.levels();
         let mut dealt = 0.0;
         let mut connected = 0;
-        for e in hits {
+        for &e in hits {
             let Ok((_, c_guid, _, mut c, mut store)) = creatures.get_mut(e) else {
                 continue;
             };
@@ -531,7 +568,7 @@ pub(super) fn cast_abilities(
             // The bonus reads the target as it stands, before this ability sets anything on it.
             let mult = def.damage_mult(afflictions.on(e));
             let result = def.land(afflictions.on(e), swing, level);
-            for effect in result.applied.iter().chain(&result.extended) {
+            for effect in &result.applied {
                 fx.word(e, effect.name().to_string(), units::COLOR_EFFECT);
             }
             match def.hit_damage(swing, level) {
@@ -601,7 +638,7 @@ pub(super) fn tick_effects(
                 target.attacking = false;
             }
         }
-        state.dealt(landed);
+        state.bled(landed);
         let reached = skills.train_dealt(*style, landed);
         announce_level(reached, &mut fx, &mut chronicle, hero_e);
     }
@@ -904,6 +941,116 @@ mod tests {
             .filter(|_| creature_dodges(rng.unit(), &mut hero))
             .count();
         assert!((dodges as f32 / n as f32 - 0.05).abs() < 0.01, "{dodges}");
+    }
+
+    /// A bleed the hero set is the hero's combat: it holds off regeneration, and it feeds the
+    /// kit's resource, but never while the hero lies dead.
+    #[test]
+    fn a_bleed_tick_is_combat_and_grants_nothing_to_the_dead() {
+        let mut hero = HeroState {
+            calm_t: REGEN_DELAY,
+            ..Default::default()
+        };
+        hero.bled(10.0);
+        assert_eq!(hero.calm_t, 0.0, "a foe bleeding is a fight");
+        assert_eq!(hero.resource, hero.kit.after_dealt(0.0, 10.0));
+        assert!(hero.resource > 0.0);
+
+        let mut dead = HeroState {
+            dead_t: Some(1.0),
+            calm_t: 3.0,
+            ..Default::default()
+        };
+        dead.bled(10.0);
+        assert_eq!(dead.resource, 0.0, "nothing is granted to the dead");
+        assert_eq!(dead.calm_t, 3.0);
+    }
+
+    fn leaked_ability(cost: f32) -> &'static AbilityDef {
+        let def: AbilityDef = toml::from_str(&format!(
+            r#"
+            key = "probe"
+            name = "Probe"
+            kit = "{}"
+            spell = 1
+            slot = 1
+            unlock = {{ skill = "attack", level = 1 }}
+            cooldown = 1.0
+            cost = {cost}
+            hit = {{ flat = 1.0, level_skill = "attack" }}
+            bonus_vs = [{{ effect = "dazed", mult = 1.5 }}]
+            "#,
+            abilities::HERO_KIT
+        ))
+        .expect("a probe ability parses");
+        Box::leak(Box::new(def))
+    }
+
+    /// A button glows only for an ability that is ready, paid for, and has its payoff up.
+    #[test]
+    fn a_button_glows_only_while_it_can_be_afforded() {
+        let mut dazed = Effects::default();
+        dazed.apply(Effect::Dazed, 0.0);
+        let mut hero = HeroState::default();
+        hero.abilities[0] = Ability::new(leaked_ability(30.0));
+        hero.abilities[0].unlocked = true;
+
+        hero.resource = 10.0;
+        assert!(
+            !hero.glows(0, Some(&dazed)),
+            "the payoff is there but it costs 30"
+        );
+        hero.resource = 30.0;
+        assert!(hero.glows(0, Some(&dazed)), "paid for");
+        assert!(!hero.glows(0, Some(&Effects::default())), "no payoff");
+        assert!(!hero.glows(0, None), "no target");
+        hero.abilities[0].left = 1.0;
+        assert!(!hero.glows(0, Some(&dazed)), "cooling down");
+        hero.abilities[0].left = 0.0;
+        hero.abilities[0].unlocked = false;
+        assert!(!hero.glows(0, Some(&dazed)), "locked");
+        assert!(!hero.glows(9, Some(&dazed)), "no such slot");
+    }
+
+    /// An ability that unlocks by skill level alone is told when it does, even on the frame a quest
+    /// moves too, and each only once.
+    #[test]
+    fn a_level_unlock_is_told_once_whatever_else_changed() {
+        use crate::save::SaveFile;
+        let save = SaveFile::default();
+        let mut app = App::new();
+        app.insert_resource(Quests::new(crate::quests::Book::northshire(), &save))
+            .insert_resource(Skills::from_save(&save))
+            .init_resource::<HeroState>()
+            .init_resource::<Chronicle>()
+            .add_systems(Update, sync_unlocks);
+        let told = |app: &App| {
+            app.world()
+                .resource::<Chronicle>()
+                .said()
+                .iter()
+                .filter(|l| l.contains("You can now use Rend"))
+                .count()
+        };
+        app.update();
+        assert_eq!(told(&app), 0, "what the save held is not news");
+        let rend = |app: &App| app.world().resource::<HeroState>().abilities[2].unlocked;
+        assert!(!rend(&app));
+
+        // Attack reaches 10 on the very frame a quest changes.
+        let xp = crate::skills::xp_for_level(10) as f32;
+        app.world_mut()
+            .resource_mut::<Skills>()
+            .add(Skill::Attack, xp);
+        app.world_mut().resource_mut::<Quests>().set_changed();
+        app.update();
+        assert!(rend(&app));
+        assert_eq!(told(&app), 1);
+
+        app.world_mut().resource_mut::<Quests>().set_changed();
+        app.update();
+        app.update();
+        assert_eq!(told(&app), 1, "once");
     }
 
     #[test]

@@ -101,11 +101,12 @@ impl Effects {
         self.active.is_empty()
     }
 
-    /// Sets `e` on the unit. A new application refreshes the time; a stacking effect gains a stack
-    /// up to its cap; `power` is a bleed's total damage over [`BLEED_S`].
+    /// Sets `e` on the unit. A new application refreshes the time, never cutting short what an
+    /// extension added; a stacking effect gains a stack up to its cap; `power` is a bleed's total
+    /// damage over [`BLEED_S`].
     pub(super) fn apply(&mut self, e: Effect, power: f32) {
         if let Some(a) = self.active.iter_mut().find(|a| a.effect == e) {
-            a.left = e.duration();
+            a.left = a.left.max(e.duration());
             a.stacks = (a.stacks + 1).min(e.max_stacks());
             if e == Effect::Bleeding {
                 a.power = power;
@@ -254,6 +255,21 @@ mod tests {
         }
         // 14 s are left and a tick is due in 1: ticks at 1, 3, ... 13 s, 10 each.
         assert!((total - 70.0).abs() < 0.01, "{total}");
+    }
+
+    #[test]
+    fn reapplying_keeps_the_longer_time() {
+        let mut fx = Effects::default();
+        fx.apply(Effect::Bleeding, 60.0);
+        fx.tick(2.0);
+        assert!(fx.extend(Effect::Bleeding, 3.0));
+        // 13 s left of a 15 s bleed: a new Rend must not cut it back to 12.
+        fx.apply(Effect::Bleeding, 60.0);
+        assert!((fx.left(Effect::Bleeding) - (BLEED_S - 2.0 + 3.0)).abs() < 1e-4);
+        // Past the extension's end, a fresh application still refreshes to the full time.
+        fx.tick(10.0);
+        fx.apply(Effect::Bleeding, 60.0);
+        assert!((fx.left(Effect::Bleeding) - BLEED_S).abs() < 1e-4);
     }
 
     #[test]

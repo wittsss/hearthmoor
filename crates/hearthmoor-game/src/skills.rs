@@ -254,6 +254,7 @@ mod tests {
         assert_eq!(xp_for_level(5), 388);
         assert_eq!(xp_for_level(10), 1_154);
         assert_eq!(xp_for_level(50), 101_333);
+        assert_eq!(xp_for_level(92), 6_517_253);
         assert_eq!(xp_for_level(99), 13_034_431);
     }
 
