@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use benilla_world::build_id::BuildId;
+use bevy::ecs::system::{EntityCommands, SystemParam};
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
 use bevy::window::PrimaryWindow;
@@ -42,10 +43,84 @@ use super::ui::Chronicle;
 const KEY: KeyCode = KeyCode::F12;
 
 /// A Chronicle line's colour: the log's grey-blue.
-const SAID: u32 = 0xA8C8F0;
+pub(super) const SAID: u32 = 0xA8C8F0;
 
-fn env_f32(key: &str) -> Option<f32> {
+pub(super) fn env_f32(key: &str) -> Option<f32> {
     std::env::var(key).ok().and_then(|v| v.parse().ok())
+}
+
+/// Spawns a primary-window screenshot request so callers share the capture path.
+pub(super) fn spawn_screenshot<'a>(commands: &'a mut Commands) -> EntityCommands<'a> {
+    commands.spawn(Screenshot::primary_window())
+}
+
+/// One quest's state in a live snapshot.
+#[derive(Clone, Debug)]
+pub(super) struct QuestEntry {
+    pub(super) id: String,
+    pub(super) done: bool,
+    pub(super) progress: Vec<u32>,
+}
+
+/// Live game snapshot shared by the F12 bug report and the dev-only F1 note chat.
+pub(super) struct Snapshot {
+    pub(super) build: BuildId,
+    pub(super) unix: u64,
+    pub(super) zone: String,
+    pub(super) window: Option<(u32, u32)>,
+    /// WoW coordinates.
+    pub(super) hero_at: Option<[f32; 3]>,
+    pub(super) hp: f32,
+    pub(super) max_hp: f32,
+    pub(super) quests: Vec<QuestEntry>,
+    pub(super) log: Vec<String>,
+}
+
+/// Queries and resources needed to capture a [`Snapshot`].
+#[derive(SystemParam)]
+pub(super) struct SnapshotParams<'w, 's> {
+    build: Res<'w, BuildId>,
+    zone: Res<'w, Zone>,
+    state: Res<'w, HeroState>,
+    quests: Res<'w, Quests>,
+    window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    hero: Query<'w, 's, &'static Transform, With<Hero>>,
+}
+
+impl SnapshotParams<'_, '_> {
+    pub(super) fn capture(&self) -> Snapshot {
+        let mut qsave = SaveFile::default();
+        self.quests.write_save(&mut qsave);
+        let quests = qsave
+            .quests
+            .into_iter()
+            .map(|(id, q)| QuestEntry {
+                id,
+                done: q.done,
+                progress: q.progress,
+            })
+            .collect();
+        Snapshot {
+            build: *self.build,
+            unix: unix_now(),
+            zone: self.zone.0.name.clone(),
+            window: self.window.single().ok().map(|w| {
+                (
+                    w.resolution.physical_width(),
+                    w.resolution.physical_height(),
+                )
+            }),
+            hero_at: self.hero.single().ok().map(|t| {
+                // The inverse of `units::wow_to_bevy`.
+                let p = t.translation;
+                [-p.z, -p.x, p.y]
+            }),
+            hp: self.state.hp,
+            max_hp: self.state.max_hp,
+            quests,
+            log: benilla_world::log_ring::recent(),
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -67,23 +142,18 @@ pub(super) fn plugin(app: &mut App) {
 
 /// Everything `info.txt` says, gathered so formatting is pure.
 struct Info<'a> {
-    build: &'a BuildId,
-    unix: u64,
+    snap: &'a Snapshot,
     uptime_s: f32,
-    zone: &'a str,
-    window: Option<(u32, u32)>,
-    /// WoW coordinates.
-    hero_at: Option<[f32; 3]>,
-    hp: f32,
-    max_hp: f32,
-    save: &'a SaveFile,
+    purse: u32,
+    save_version: u32,
     /// When the save on disk was last written, if there is one.
     disk_save_unix: Option<u64>,
 }
 
 fn info_text(i: &Info<'_>) -> String {
     let mut out = String::new();
-    let b = i.build;
+    let s = i.snap;
+    let b = &s.build;
     let _ = writeln!(out, "hearthmoor bug report");
     let _ = writeln!(out, "build:    {}", b.summary());
     let _ = writeln!(out, "version:  {}", b.version);
@@ -103,13 +173,13 @@ fn info_text(i: &Info<'_>) -> String {
     );
     let _ = writeln!(out, "date:     {}", b.date);
     let _ = writeln!(out, "profile:  {}", b.profile);
-    let _ = writeln!(out, "time:     {} UTC", utc_iso(i.unix));
+    let _ = writeln!(out, "time:     {} UTC", utc_iso(s.unix));
     let _ = writeln!(out, "uptime:   {:.1} s", i.uptime_s);
-    let _ = writeln!(out, "zone:     {}", i.zone);
-    if let Some((w, h)) = i.window {
+    let _ = writeln!(out, "zone:     {}", s.zone);
+    if let Some((w, h)) = s.window {
         let _ = writeln!(out, "window:   {w}x{h}");
     }
-    match i.hero_at {
+    match s.hero_at {
         Some([x, y, z]) => {
             let _ = writeln!(out, "hero at:  {x:.1}, {y:.1}, {z:.1} (WoW x, y, z)");
         }
@@ -117,11 +187,11 @@ fn info_text(i: &Info<'_>) -> String {
             let _ = writeln!(out, "hero at:  (no hero in the world)");
         }
     }
-    let _ = writeln!(out, "health:   {:.0} / {:.0}", i.hp, i.max_hp);
+    let _ = writeln!(out, "health:   {:.0} / {:.0}", s.hp, s.max_hp);
     let _ = writeln!(
         out,
         "purse:    {} copper; save version {}",
-        i.save.money, i.save.version
+        i.purse, i.save_version
     );
     match i.disk_save_unix {
         Some(t) => {
@@ -135,25 +205,53 @@ fn info_text(i: &Info<'_>) -> String {
             let _ = writeln!(out, "disk save: none yet (save.toml here is the state now)");
         }
     }
-    let active: Vec<_> = i.save.quests.iter().filter(|(_, q)| !q.done).collect();
-    let done = i.save.quests.values().filter(|q| q.done).count();
+    let active: Vec<_> = s.quests.iter().filter(|q| !q.done).collect();
+    let done = s.quests.iter().filter(|q| q.done).count();
     let _ = writeln!(out, "quests:   {} active, {done} done", active.len());
-    for (id, q) in active {
-        let _ = writeln!(out, "  {id}: active, progress {:?}", q.progress);
+    for q in active {
+        let _ = writeln!(out, "  {}: active, progress {:?}", q.id, q.progress);
     }
     out
 }
 
 /// `YYYYMMDD-HHMMSS` in UTC, the folder's name.
-fn folder_stamp(unix: u64) -> String {
+pub(super) fn folder_stamp(unix: u64) -> String {
     let (y, mo, d, h, mi, s) = civil(unix);
     format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
 }
 
 /// `YYYY-MM-DD HH:MM:SS` in UTC.
-fn utc_iso(unix: u64) -> String {
+pub(super) fn utc_iso(unix: u64) -> String {
     let (y, mo, d, h, mi, s) = civil(unix);
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` in UTC (RFC 3339).
+#[cfg(feature = "dev")]
+pub(super) fn utc_rfc3339(unix: u64) -> String {
+    let (y, mo, d, h, mi, s) = civil(unix);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
+/// WARN and ERROR lines from a log-ring slice (`+{:9.3}s {:5} target: msg`).
+#[cfg(feature = "dev")]
+pub(super) fn recent_errors(log: &[String]) -> Vec<String> {
+    log.iter()
+        .filter(|line| is_warn_or_error(line))
+        .cloned()
+        .collect()
+}
+
+#[cfg(feature = "dev")]
+fn is_warn_or_error(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('+') else {
+        return false;
+    };
+    let Some((_, after_time)) = rest.split_once("s ") else {
+        return false;
+    };
+    let level = after_time.trim_start();
+    level.starts_with("WARN ") || level.starts_with("ERROR ")
 }
 
 /// A Unix time as year, month, day, hour, minute, second in UTC (Hinnant's civil-from-days).
@@ -174,7 +272,7 @@ fn civil(unix: u64) -> (i64, i64, i64, u64, u64, u64) {
 
 /// The first of `base`, `base-2`, `base-3`... that `taken` says is free, so two reports in one
 /// second keep both.
-fn free_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+pub(super) fn free_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
     if !taken(base) {
         return base.to_owned();
     }
@@ -213,7 +311,7 @@ fn bug_reports_dir() -> Option<PathBuf> {
     benilla_app::config_dir().map(|h| h.join("hearthmoor").join("bug-reports"))
 }
 
-fn unix_now() -> u64 {
+pub(super) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -242,14 +340,9 @@ fn report(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time<Real>>,
     mut timed_at: ResMut<TimedReport>,
-    build: Res<BuildId>,
-    zone: Res<Zone>,
-    state: Res<HeroState>,
+    snapshot: SnapshotParams,
     skills: Res<Skills>,
-    quests: Res<Quests>,
     b: Res<Belongings>,
-    window: Query<&Window, With<PrimaryWindow>>,
-    hero: Query<&Transform, With<Hero>>,
     mut chronicle: ResMut<Chronicle>,
     mut commands: Commands,
 ) {
@@ -264,41 +357,24 @@ fn report(
     let Some(root) = bugreports_dir_or_say(&mut chronicle) else {
         return;
     };
-    let unix = unix_now();
-    let save = live_save(&skills, &quests, &b);
+    // Capture before the Chronicle line below adds its own to the ring.
+    let snap = snapshot.capture();
+    let save = live_save(&skills, &snapshot.quests, &b);
     let Ok(save_text) = toml::to_string(&save) else {
         chronicle.say("Bug report not saved: the game would not serialize.", SAID);
         return;
     };
     let disk_save_unix = save_disk_time();
     let info = info_text(&Info {
-        build: &build,
-        unix,
+        snap: &snap,
         uptime_s: uptime,
-        zone: &zone.0.name,
-        window: window.single().ok().map(|w| {
-            (
-                w.resolution.physical_width(),
-                w.resolution.physical_height(),
-            )
-        }),
-        hero_at: hero.single().ok().map(|t| {
-            // The inverse of `units::wow_to_bevy`.
-            let p = t.translation;
-            [-p.z, -p.x, p.y]
-        }),
-        hp: state.hp,
-        max_hp: state.max_hp,
-        save: &save,
+        purse: save.money,
+        save_version: save.version,
         disk_save_unix,
     });
-    // Before the Chronicle line below adds its own to the ring.
-    let log = benilla_world::log_ring::recent();
-    match write_folder(&root, unix, &save_text, &log, &info) {
+    match write_folder(&root, snap.unix, &save_text, &snap.log, &info) {
         Ok(dir) => {
-            commands
-                .spawn(Screenshot::primary_window())
-                .observe(save_to_disk(dir.join("screenshot.png")));
+            spawn_screenshot(&mut commands).observe(save_to_disk(dir.join("screenshot.png")));
             chronicle.say(format!("Bug report saved to {}", dir.display()), SAID);
         }
         Err(e) => {
@@ -334,7 +410,6 @@ fn save_disk_time() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::save::QuestSave;
 
     const BUILD: BuildId = BuildId {
         version: "0.2.0",
@@ -366,35 +441,33 @@ mod tests {
 
     #[test]
     fn info_says_the_build_the_place_the_hero_and_the_open_quests() {
-        let mut save = SaveFile {
-            version: save::CURRENT,
-            money: 42,
-            ..default()
-        };
-        save.quests.insert(
-            "wolves".into(),
-            QuestSave {
-                done: false,
-                progress: vec![3],
-            },
-        );
-        save.quests.insert(
-            "intro".into(),
-            QuestSave {
-                done: true,
-                progress: vec![],
-            },
-        );
-        let text = info_text(&Info {
-            build: &BUILD,
+        let snap = Snapshot {
+            build: BUILD,
             unix: 1_797_599_109,
-            uptime_s: 30.04,
-            zone: "northshire",
+            zone: "northshire".into(),
             window: Some((1280, 720)),
             hero_at: Some([-8913.2, -133.5, 82.3]),
             hp: 40.0,
             max_hp: 55.0,
-            save: &save,
+            quests: vec![
+                QuestEntry {
+                    id: "wolves".into(),
+                    done: false,
+                    progress: vec![3],
+                },
+                QuestEntry {
+                    id: "intro".into(),
+                    done: true,
+                    progress: vec![],
+                },
+            ],
+            log: Vec::new(),
+        };
+        let text = info_text(&Info {
+            snap: &snap,
+            uptime_s: 30.04,
+            purse: 42,
+            save_version: save::CURRENT,
             disk_save_unix: None,
         });
         for needle in [

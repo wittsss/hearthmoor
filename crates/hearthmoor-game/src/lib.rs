@@ -16,6 +16,8 @@ mod combat;
 mod craft;
 mod creatures;
 mod data;
+#[cfg(feature = "dev")]
+mod devchat;
 mod devrun;
 mod dialog;
 mod durability;
@@ -118,100 +120,102 @@ impl Plugin for HearthmoorPlugin {
             .add_message::<craft::CraftEvent>()
             .add_message::<craft::OpenCraftPanel>()
             .add_plugins(devrun::plugin)
-            .add_plugins(bugreport::plugin)
-            .add_systems(
-                Startup,
-                (ui::setup, dialog::setup, craft::setup, guide::setup).chain(),
+            .add_plugins(bugreport::plugin);
+        #[cfg(feature = "dev")]
+        app.add_plugins(devchat::plugin);
+        app.add_systems(
+            Startup,
+            (ui::setup, dialog::setup, craft::setup, guide::setup).chain(),
+        )
+        .add_systems(Update, daylight)
+        .add_systems(
+            Update,
+            stockui::trim.run_if(benilla_app::host::ingame_ui_up),
+        )
+        // Last, so it sees an exit asked for anywhere in the frame and applies settings after
+        // engine CVar startup sync.
+        .add_systems(Last, (save::autosave, settings::apply_live, ui::play_cues))
+        .add_systems(
+            Update,
+            (
+                camera::cursor_ground,
+                npcs::label_clicks,
+                settings::handle_input,
+                hero::read_input,
+                combat::ability_keys,
+                // Here, the frame after a swing's impact key, so its number, both flashes and
+                // the client's flinch (armed by its animation driver after this stage) land on
+                // one frame.
+                combat::land_swings,
+                hero::drive_hero,
+                camera::place_camera,
             )
-            .add_systems(Update, daylight)
-            .add_systems(
-                Update,
-                stockui::trim.run_if(benilla_app::host::ingame_ui_up),
-            )
-            // Last, so it sees an exit asked for anywhere in the frame and applies settings after
-            // engine CVar startup sync.
-            .add_systems(Last, (save::autosave, settings::apply_live, ui::play_cues))
-            .add_systems(
-                Update,
+                .chain()
+                .in_set(WorldStage::Input),
+        )
+        .add_systems(
+            Update,
+            (
+                realm::serve,
+                hero::adopt,
                 (
-                    camera::cursor_ground,
-                    npcs::label_clicks,
-                    settings::handle_input,
-                    hero::read_input,
-                    combat::ability_keys,
-                    // Here, the frame after a swing's impact key, so its number, both flashes and
-                    // the client's flinch (armed by its animation driver after this stage) land on
-                    // one frame.
-                    combat::land_swings,
-                    hero::drive_hero,
-                    camera::place_camera,
+                    creatures::spawn_zone,
+                    npcs::spawn_npcs,
+                    gather::spawn_world_objects,
                 )
-                    .chain()
-                    .in_set(WorldStage::Input),
+                    .chain(),
+                (creatures::respawn, gather::respawn_nodes).chain(),
+                creatures::think,
+                (npcs::settle, gather::settle_objects).chain(),
+                npcs::reach_talk,
+                combat::sync_unlocks,
+                combat::hero_attacks,
+                (combat::cast_abilities, combat::tick_effects).chain(),
+                combat::creature_attacks,
+                loot::roll_deaths,
+                loot::serve_loot,
+                vendor::serve_shop,
+                combat::reap,
+                combat::hero_vitals,
+                durability::wear_on_death,
+                gather::tick_gathering,
+                dialog::track,
+                realm::sync_stats,
             )
-            .add_systems(
-                Update,
+                .chain()
+                .after(WorldStage::Input)
+                .run_if(|l: Res<benilla_app::host::LoadingScreen>| !l.covering()),
+        )
+        .add_systems(
+            Update,
+            (
+                ui::action_clicks,
+                ui::style_clicks,
+                ui::kit_clicks,
+                ui::settings_clicks,
+                ui::refresh_style,
+                ui::refresh_kit,
+                ui::refresh_settings,
+                dialog::dialog_actions,
+                ui::refresh_skills,
+                ui::refresh_bar,
+                ui::refresh_target,
+                ui::refresh_chronicle,
+                dialog::draw_dialog,
+                dialog::draw_tracker,
                 (
-                    realm::serve,
-                    hero::adopt,
-                    (
-                        creatures::spawn_zone,
-                        npcs::spawn_npcs,
-                        gather::spawn_world_objects,
-                    )
-                        .chain(),
-                    (creatures::respawn, gather::respawn_nodes).chain(),
-                    creatures::think,
-                    (npcs::settle, gather::settle_objects).chain(),
-                    npcs::reach_talk,
-                    combat::sync_unlocks,
-                    combat::hero_attacks,
-                    (combat::cast_abilities, combat::tick_effects).chain(),
-                    combat::creature_attacks,
-                    loot::roll_deaths,
-                    loot::serve_loot,
-                    vendor::serve_shop,
-                    combat::reap,
-                    combat::hero_vitals,
-                    durability::wear_on_death,
-                    gather::tick_gathering,
-                    dialog::track,
-                    realm::sync_stats,
+                    craft::sync_quest_recipes,
+                    craft::panel_input,
+                    craft::panel_actions,
+                    craft::apply_profession_xp,
+                    craft::draw_panel,
                 )
-                    .chain()
-                    .after(WorldStage::Input)
-                    .run_if(|l: Res<benilla_app::host::LoadingScreen>| !l.covering()),
+                    .chain(),
+                npcs::place_labels,
+                guide::point_the_way,
             )
-            .add_systems(
-                Update,
-                (
-                    ui::action_clicks,
-                    ui::style_clicks,
-                    ui::kit_clicks,
-                    ui::settings_clicks,
-                    ui::refresh_style,
-                    ui::refresh_kit,
-                    ui::refresh_settings,
-                    dialog::dialog_actions,
-                    ui::refresh_skills,
-                    ui::refresh_bar,
-                    ui::refresh_target,
-                    ui::refresh_chronicle,
-                    dialog::draw_dialog,
-                    dialog::draw_tracker,
-                    (
-                        craft::sync_quest_recipes,
-                        craft::panel_input,
-                        craft::panel_actions,
-                        craft::apply_profession_xp,
-                        craft::draw_panel,
-                    )
-                        .chain(),
-                    npcs::place_labels,
-                    guide::point_the_way,
-                )
-                    .after(WorldStage::Input),
-            );
+                .after(WorldStage::Input),
+        );
     }
 }
 

@@ -46,3 +46,6 @@ __pycache__/
 # Hearthmoor zone data exported from a VMaNGOS world database (GPL): generated locally by
 # scripts/hearthmoor-export.ps1, never committed.
 /hearthmoor-data/
+
+# Hearthmoor in-game developer notes (dev builds only); screenshots contain Blizzard art.
+/.devnotes/

@@ -3797,7 +3797,9 @@ dependencies = [
  "benilla-protocol",
  "benilla-world",
  "bevy",
+ "image",
  "serde",
+ "serde_json",
  "toml",
 ]
 

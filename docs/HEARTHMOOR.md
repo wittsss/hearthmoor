@@ -50,6 +50,7 @@ corrupt).
 | Right-click an item in the bags | Wear it (or take it off, from the character window) |
 | Drag an item out of the bags | Destroy it |
 | F12 | Save a bug report (`benilla-config/hearthmoor/bug-reports/`) |
+| F1 *(dev builds only)* | Open the developer note chat: captures the frame first, then saves a `.png` + `.json` pair under `.devnotes/` (`devchat.rs`) |
 
 ### Skills, styles and abilities
 
@@ -172,6 +173,12 @@ mended.
 - `HEARTHMOOR_PANIC_AT=<s>` panics on purpose at that many real seconds, to prove the crash
   report: `benilla-config/Diagnostics/crash-<unix>.txt` holds the message, a backtrace and the
   last 200 log lines.
+- `HEARTHMOOR_DEVNOTES_DIR=<dir>` *(dev builds only)* overrides where F1 developer notes save
+  (default: `<repo root>/.devnotes/`).
+- `HEARTHMOOR_DEVNOTE_AT=<s>` and `HEARTHMOOR_DEVNOTE_TEXT=<text>` *(dev builds only)* inject F1,
+  type `<text>` (default `"devchat test wwww"`), and press Enter at that many real seconds in-world.
+- `HEARTHMOOR_DEVNOTE_ESC_AT=<s>` *(dev builds only)* injects F1 and then Esc, and logs whether the
+  stock `GameMenuFrame` is shown afterward.
 - `BENILLA_HOME=<dir>` keeps a test run's save apart from yours.
 - `HEARTHMOOR_BALANCE=<dir>` (with `HEARTHMOOR_AUTOQUEST`) makes the run a balance probe; see
   below. `1` means `target/balance/`.
