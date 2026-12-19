@@ -41,9 +41,9 @@ rules are the owner's decisions and bind every agent working on it:
   gives nothing until it is repaired. An armorer repairs it for money at vanilla's price for its
   level, type and quality. A Blacksmith can instead repair worn gear at an anvil by spending
   metal bars (Copper Bars at first): the bar cost is that same vanilla price turned into bars
-  (`content/repair.toml`, at least one bar), the item's level and type gate it by Blacksmithing
-  level (plate, mail and weapons ask more than cloth and leather), and every repair trains
-  Blacksmithing.
+  (`content/repair.toml`; repairing several items at once sums their price first), the item's
+  level and type gate it by Blacksmithing level (plate, mail and weapons ask more than cloth and
+  leather), and every repair trains Blacksmithing.
 
 Gates before a commit: `cargo fmt -p hearthmoor-game`, `cargo clippy -p hearthmoor-game
 --all-targets -- -D warnings` (add `-p benilla-app` when it changes), `cargo test -p

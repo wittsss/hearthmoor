@@ -233,6 +233,12 @@ pub(super) struct Quote {
     pub(super) need_skill: u32,
 }
 
+/// The bars a batch of repairs costs: their vanilla prices summed, then turned into bars once, so
+/// a repair-all of many lightly worn pieces costs what their copper adds up to, not a bar apiece.
+pub(super) fn batch_bars(rules: &RepairRules, quotes: &[Quote]) -> u32 {
+    rules.bars_for(quotes.iter().map(|q| q.copper).sum())
+}
+
 /// A quote for every worn item that has lost durability, by slot.
 pub(super) fn quotes(
     rules: &RepairRules,
@@ -298,7 +304,7 @@ pub(super) fn anvil_ready(
         .into_iter()
         .filter(|q| q.need_skill <= skill)
         .collect();
-    let need: u32 = doable.iter().map(|q| q.bars).sum();
+    let need = batch_bars(rules, &doable);
     let have = super::craft::book()
         .item_entry(&rules.bar)
         .map_or(0, |e| super::craft::pack_count(inv, e));
@@ -306,7 +312,7 @@ pub(super) fn anvil_ready(
 }
 
 /// Mends worn gear at an anvil for bars: the item in `slot`, or (`None`) every worn item the
-/// hero's Blacksmithing `skill` allows. All or nothing: if the pack lacks the bars for the whole
+/// hero's Blacksmithing `skill` allows, priced as one batch (`batch_bars`). All or nothing: if the pack lacks the bars for the whole
 /// request, nothing is mended and no bar is spent.
 pub(super) fn anvil_repair(
     rules: &RepairRules,
@@ -333,7 +339,7 @@ pub(super) fn anvil_repair(
             current: skill,
         });
     }
-    let need: u32 = doable.iter().map(|q| q.bars).sum();
+    let need = batch_bars(rules, &doable);
     let bar = super::craft::book().item_entry(&rules.bar);
     let have = bar.map_or(0, |e| super::craft::pack_count(&b.inv, e));
     let Some(bar) = bar.filter(|_| have >= need) else {
@@ -672,6 +678,27 @@ stackable = 20
         assert_eq!(all.skipped[0].entry, 28);
         assert_eq!(b.inv.get(MAIN_HAND).unwrap().lost, 0);
         assert!(b.inv.get(0).unwrap().lost > 0);
+    }
+
+    #[test]
+    fn repairing_all_prices_the_summed_copper_not_a_bar_apiece() {
+        let rules = smith_rules();
+        let zone = anvil_zone();
+        let tables = tables();
+        let mut b = smith(&zone, 10);
+        b.inv.place(4, 27, 1).unwrap();
+        b.inv.wear(&zone.0.item, DEATH_WEAR);
+        let doable: Vec<Quote> = quotes(&rules, Some(&tables), &zone, &b.inv)
+            .into_iter()
+            .filter(|q| q.need_skill <= 5)
+            .collect();
+        assert_eq!(doable.len(), 2);
+        let copper: u32 = doable.iter().map(|q| q.copper).sum();
+        let apiece: u32 = doable.iter().map(|q| q.bars).sum();
+        assert_eq!(batch_bars(&rules, &doable), rules.bars_for(copper));
+        assert!(batch_bars(&rules, &doable) <= apiece);
+        let all = anvil_repair(&rules, Some(&tables), &zone, &mut b, 5, None).unwrap();
+        assert_eq!(all.bars, rules.bars_for(copper));
     }
 
     #[test]

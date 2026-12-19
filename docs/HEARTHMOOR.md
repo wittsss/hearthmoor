@@ -237,7 +237,9 @@ takes, the Blacksmithing level it asks, and a button per item plus one to repair
 are data in `content/repair.toml`:
 
 - **Bars.** The vanilla repair price above (what the armorer would charge) divided by
-  `copper_per_bar` (20), rounded up, at least 1 bar. The bar is a Copper Bar.
+  `copper_per_bar` (20), rounded up, at least 1 bar. Repair all sums the copper of everything it
+  mends and turns that into bars once, so lightly worn pieces don't cost a bar apiece. The bar is
+  a Copper Bar.
 - **Gate.** Blacksmithing level `ceil(item level / 2)`, at least 1, plus an extra by kind:
   weapons +1, shields +1, mail +1, plate +2; cloth, leather and anything else +0. Repair all
   mends what the hero's level allows and names the rest; one refused item changes nothing.

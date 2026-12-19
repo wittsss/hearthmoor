@@ -1026,11 +1026,12 @@ fn draw_repair(
         p.spawn(text(f, "Nothing you wear needs repair.", 14.0, DIM));
         return;
     }
-    let doable: u32 = quotes
+    let doable_quotes: Vec<_> = quotes
         .iter()
         .filter(|q| q.need_skill <= level)
-        .map(|q| q.bars)
-        .sum();
+        .copied()
+        .collect();
+    let doable = durability::batch_bars(rules, &doable_quotes);
     for q in &quotes {
         let name = zone.item(q.entry).map_or("?", |d| d.name.as_str());
         let skilled = level >= q.need_skill;
