@@ -14,11 +14,11 @@ use super::skills::{CombatStyle, Skill, Skills};
 
 const PANEL: u32 = 0x18110B;
 const PANEL_ALPHA: f32 = 0.86;
-const EDGE: u32 = 0x8A6A3A;
+pub(super) const EDGE: u32 = 0x8A6A3A;
 pub(super) const GOLD: u32 = 0xF2CF6B;
 pub(super) const TEXT: u32 = 0xE8DFCF;
 pub(super) const DIM: u32 = 0x9A8F80;
-const BAR_BG: u32 = 0x0B0806;
+pub(super) const BAR_BG: u32 = 0x0B0806;
 const HEALTH: u32 = 0x3FB04A;
 const ENEMY_HEALTH: u32 = 0xC8382E;
 /// An ability button whose payoff is ready: a bright edge over a warm fill.

@@ -11,7 +11,13 @@ workspace = true
 [features]
 # As `benilla-app`: `--no-default-features` is the player build.
 default = ["dev"]
-dev = ["benilla-app/dev", "benilla-formats/dev", "benilla-world/dev"]
+dev = [
+    "benilla-app/dev",
+    "benilla-formats/dev",
+    "benilla-world/dev",
+    "dep:image",
+    "dep:serde_json",
+]
 
 [dependencies]
 benilla-app = { path = "../benilla-app", default-features = false }
@@ -19,5 +25,7 @@ benilla-formats = { path = "../benilla-formats", default-features = false }
 benilla-protocol = { path = "../benilla-protocol" }
 benilla-world = { path = "../benilla-world", default-features = false }
 bevy.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", optional = true }
 toml = "0.8"

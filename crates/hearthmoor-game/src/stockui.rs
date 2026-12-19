@@ -71,6 +71,10 @@ for _, key in ipairs({
 end
 "#;
 
+/// Frees F1 (`TARGETSELF` in stock 1.12) for the dev-only note chat, session-only and never saved.
+#[cfg(feature = "dev")]
+const DEV_TRIM: &str = r#"SetBinding("F1")"#;
+
 /// Trims the stock UI once it is up (run under [`benilla_app::host::ingame_ui_up`]), then runs
 /// what Hearthmoor's buttons queue.
 pub(super) fn trim(mut vm: HostedVm, mut calls: ResMut<StockCalls>, mut done: Local<bool>) {
@@ -80,7 +84,13 @@ pub(super) fn trim(mut vm: HostedVm, mut calls: ResMut<StockCalls>, mut done: Lo
         if !*done && s.run("assert(MainMenuBar and ContainerFrame1)").is_ok() {
             *done = true;
             match s.run(TRIM) {
-                Ok(_) => info!("hearthmoor: stock UI trimmed to bags and character"),
+                Ok(_) => {
+                    info!("hearthmoor: stock UI trimmed to bags and character");
+                    #[cfg(feature = "dev")]
+                    if let Err(e) = s.run(DEV_TRIM) {
+                        warn!("hearthmoor: dev key trim failed: {e}");
+                    }
+                }
                 Err(e) => warn!("hearthmoor: stock UI trim failed: {e}"),
             }
         }
