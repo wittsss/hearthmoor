@@ -77,7 +77,7 @@ impl Plugin for HearthmoorPlugin {
         let name = save.name.clone().unwrap_or_else(|| "Recruit".into());
         let belongings = save::belongings(&save, &book, &zone_items);
         let quests = quests::Quests::new(book, &save);
-        let mut known_recipes = craft::KnownRecipes::seeded(craft::book());
+        let mut known_recipes = craft::KnownRecipes::from_saved(&save.recipes);
         known_recipes.sync_from_quests(&quests);
         // Present before `OnEnter(InWorld)`, where the UI lifecycle decides not to load FrameXML.
         app.insert_resource(benilla_app::host::CaptureMode)
@@ -193,6 +193,7 @@ impl Plugin for HearthmoorPlugin {
                         craft::sync_quest_recipes,
                         craft::panel_input,
                         craft::panel_actions,
+                        craft::apply_profession_xp,
                         craft::draw_panel,
                     )
                         .chain(),

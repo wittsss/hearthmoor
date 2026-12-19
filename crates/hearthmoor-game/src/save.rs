@@ -412,7 +412,7 @@ fn write(save: &SaveFile) {
     }
 }
 
-fn snapshot(
+pub(super) fn snapshot(
     skills: &Skills,
     style: CombatStyle,
     quests: &Quests,
@@ -487,38 +487,42 @@ pub(super) fn belongings(
     Belongings::new(inv, name, save.money)
 }
 
-/// Writes the game when a quest or the style moved, a while after a skill did, and on the way out.
+/// Writes the game when a quest, recipe list, or style moved, a while after a skill did, and on
+/// the way out.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn autosave(
     time: Res<Time<Real>>,
     mut since: Local<f32>,
     mut saved_style: Local<Option<CombatStyle>>,
+    mut saved_recipes_rev: Local<Option<u32>>,
     mut exits: MessageReader<AppExit>,
     lock: Res<SaveLock>,
     style: Res<CombatStyle>,
+    recipes: Res<super::craft::KnownRecipes>,
     mut skills: ResMut<Skills>,
     mut quests: ResMut<Quests>,
     mut b: ResMut<Belongings>,
 ) {
     *since += time.delta_secs();
-    // The style as loaded counts as saved, so a start alone writes nothing.
+    // The style and recipes as loaded count as saved, so a start alone writes nothing.
     let style_moved = *saved_style.get_or_insert(*style) != *style;
+    let recipes_moved = *saved_recipes_rev.get_or_insert(recipes.rev) != recipes.rev;
     let exiting = exits.read().count() > 0;
-    let due =
-        quests.dirty || b.dirty || style_moved || (skills.dirty && *since >= SKILL_SAVE_EVERY);
+    let due = quests.dirty
+        || b.dirty
+        || style_moved
+        || recipes_moved
+        || (skills.dirty && *since >= SKILL_SAVE_EVERY);
     if !(due || exiting && skills.dirty) {
         return;
     }
     if lock.writable {
-        write(&snapshot(
-            &skills,
-            *style,
-            &quests,
-            &b,
-            &lock.preserved_recipes,
-        ));
+        let mut combined = lock.preserved_recipes.clone();
+        combined.extend(recipes.to_saved());
+        write(&snapshot(&skills, *style, &quests, &b, &combined));
     }
     *saved_style = Some(*style);
+    *saved_recipes_rev = Some(recipes.rev);
     skills.dirty = false;
     quests.dirty = false;
     b.dirty = false;

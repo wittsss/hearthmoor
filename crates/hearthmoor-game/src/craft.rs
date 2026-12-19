@@ -13,12 +13,15 @@ use bevy::prelude::*;
 use serde::Deserialize;
 
 use super::data::{ItemDef, Zone};
+use super::gather::{self, CraftingStation, GatherEvent, StationClicked};
+use super::hero::Hero;
 use super::inventory::{Change, Inventory, PACK_FIRST};
 use super::quests::Quests;
 use super::realm::{self, Belongings};
 use super::skills::{Skill, Skills};
 use super::sounds;
 use super::ui::{panel, rgb, text, Chronicle, DIM, GOLD, TEXT};
+use super::units::{self, Fx};
 
 const DATA: &str = include_str!("content/recipes.toml");
 
@@ -53,6 +56,22 @@ impl StationKind {
         match self {
             StationKind::Forge => "Forge — Smelting",
             StationKind::Anvil => "Anvil — Smithing",
+        }
+    }
+
+    pub(super) fn to_gather(self) -> gather::StationKind {
+        match self {
+            StationKind::Forge => gather::StationKind::Forge,
+            StationKind::Anvil => gather::StationKind::Anvil,
+        }
+    }
+}
+
+impl From<gather::StationKind> for StationKind {
+    fn from(kind: gather::StationKind) -> Self {
+        match kind {
+            gather::StationKind::Forge => StationKind::Forge,
+            gather::StationKind::Anvil => StationKind::Anvil,
         }
     }
 }
@@ -594,13 +613,20 @@ pub(super) fn sync_quest_recipes(
     }
 }
 
-/// Opens the panel on [`OpenCraftPanel`] messages, toggles on `K`, and closes on `Escape`.
+/// Opens the panel on [`OpenCraftPanel`] or [`StationClicked`] messages, toggles on `K`, and
+/// closes on `Escape`.
 pub(super) fn panel_input(
     keys: Res<ButtonInput<KeyCode>>,
     mut open_events: MessageReader<OpenCraftPanel>,
+    mut station_clicks: MessageReader<StationClicked>,
     mut panel: ResMut<CraftPanel>,
     mut last_station: Local<Option<StationKind>>,
 ) {
+    for ev in station_clicks.read() {
+        let station: StationKind = ev.kind.into();
+        *last_station = Some(station);
+        panel.open(station);
+    }
     for ev in open_events.read() {
         *last_station = Some(ev.station);
         panel.open(ev.station);
@@ -612,13 +638,46 @@ pub(super) fn panel_input(
     }
 }
 
+/// Applies Mining and Blacksmithing XP from [`GatherEvent`] and [`CraftEvent`] messages and
+/// announces any level-ups.
+pub(super) fn apply_profession_xp(
+    mut gather_events: MessageReader<GatherEvent>,
+    mut craft_events: MessageReader<CraftEvent>,
+    mut skills: ResMut<Skills>,
+    mut fx: Fx,
+    mut chronicle: ResMut<Chronicle>,
+    hero: Query<Entity, With<Hero>>,
+) {
+    let hero_e = hero.single().ok();
+    let mut award = |skill: Skill, xp: f32| {
+        if let Some((_, level)) = skills.add(skill, xp) {
+            if let Some(e) = hero_e {
+                fx.word(e, format!("{} {level}!", skill.name()), units::COLOR_LEVEL);
+            }
+            chronicle.say(format!("{} reached level {level}!", skill.name()), 0xF2CF6B);
+            chronicle.cue(sounds::LEVEL_UP);
+        }
+    };
+    for ev in gather_events.read() {
+        award(Skill::Mining, ev.xp);
+    }
+    for ev in craft_events.read() {
+        if let Some(skill) = Skill::from_key(&ev.skill_key) {
+            award(skill, ev.xp);
+        }
+    }
+}
+
 /// Handles clicks inside the crafting panel and executes crafting atomically.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn panel_actions(
     actions: Query<(&Interaction, &CraftAction), Changed<Interaction>>,
     link: Option<Res<OfflineLink>>,
     zone: Res<Zone>,
     skills: Res<Skills>,
     known: Res<KnownRecipes>,
+    hero: Query<&Transform, With<Hero>>,
+    stations: Query<(&Transform, &CraftingStation)>,
     mut panel: ResMut<CraftPanel>,
     mut belongings: ResMut<Belongings>,
     mut chronicle: ResMut<Chronicle>,
@@ -642,13 +701,16 @@ pub(super) fn panel_actions(
                 chronicle.say("Unknown recipe.", ERR_COLOR);
                 return;
             };
+            let near = hero.single().ok().is_some_and(|tf| {
+                gather::near_station(tf.translation, station.to_gather(), stations)
+            });
             let lv = skill_level(&skills, &recipe.skill);
             match execute_craft(
                 recipe_book,
                 recipe,
                 known.knows(&recipe.key),
                 lv,
-                Some(station),
+                near.then_some(station),
                 &mut belongings.inv,
                 &zone.0.item,
             ) {
@@ -686,7 +748,9 @@ pub(super) fn panel_actions(
     }
 }
 
-/// Rebuilds the crafting panel whenever its state, known recipes, inventory, or skills change.
+/// Rebuilds the crafting panel whenever its state, known recipes, inventory, station proximity,
+/// or skills change.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_panel(
     mut commands: Commands,
     assets: Res<AssetServer>,
@@ -695,19 +759,21 @@ pub(super) fn draw_panel(
     known: Res<KnownRecipes>,
     belongings: Res<Belongings>,
     panel_state: Res<CraftPanel>,
+    hero: Query<&Transform, With<Hero>>,
+    stations: Query<(&Transform, &CraftingStation)>,
     mut shown: Local<Option<(u32, u32, u32, bool)>>,
     mut root: Query<(Entity, &mut Node), With<CraftPanelRoot>>,
 ) {
-    let stamp = (
-        panel_state.rev,
-        known.rev,
-        belongings.rev,
-        skills.is_changed(),
-    );
-    if !skills.is_changed() && *shown == Some((panel_state.rev, known.rev, belongings.rev, false)) {
+    let near = panel_state.station.is_some_and(|st| {
+        hero.single()
+            .ok()
+            .is_some_and(|tf| gather::near_station(tf.translation, st.to_gather(), stations))
+    });
+    let stamp = (panel_state.rev, known.rev, belongings.rev, near);
+    if !skills.is_changed() && *shown == Some(stamp) {
         return;
     }
-    *shown = Some((stamp.0, stamp.1, stamp.2, false));
+    *shown = Some(stamp);
 
     let Ok((root, mut node)) = root.single_mut() else {
         return;
@@ -814,7 +880,14 @@ pub(super) fn draw_panel(
                     .item_entry(&r.output.item)
                     .is_some_and(|e| trial.add(&zone.0.item, e, r.output.count).is_ok())
             };
-            let check = can_craft(r, true, sk_level, Some(station), count_in_inv, has_room);
+            let check = can_craft(
+                r,
+                true,
+                sk_level,
+                near.then_some(station),
+                count_in_inv,
+                has_room,
+            );
             let ready = check.is_ok();
             let out_label = item_label(recipe_book, &zone, &r.output.item);
 
@@ -1234,5 +1307,93 @@ mod tests {
         assert_eq!(ev.output_entry, 2840);
         assert_eq!(pack_count(&inv, 2770), 0);
         assert_eq!(pack_count(&inv, 2840), 1);
+    }
+
+    #[test]
+    fn full_2b_loop_mine_smelt_smith_equip_and_save() {
+        let b = book();
+        let mut defs = test_defs();
+        defs.push(test_item(2901, "Mining Pick", 1));
+        if let Some(dagger_def) = defs.iter_mut().find(|d| d.entry == 7166) {
+            dagger_def.inventory_type = 13; // One-Hand weapon
+        }
+        let mut skills = Skills::from_save(&super::super::save::SaveFile::default());
+        let mut inv = Inventory::default();
+        inv.add(&defs, 2901, 1).unwrap();
+        assert!(inv.has_item(2901), "hero carries a mining pick");
+
+        // 1. Mine 6 Copper Ore (3 veins x 2 ore @ 17.5 XP/ore = exact 105 Mining XP -> Lv 2).
+        for _ in 0..3 {
+            inv.add(&defs, 2770, 2).unwrap();
+            skills.add(Skill::Mining, 17.5 * 2.0);
+        }
+        assert_eq!(inv.count_of(2770), 6);
+        assert_eq!(skills.xp(Skill::Mining), 105);
+        assert_eq!(skills.level(Skill::Mining), 2);
+
+        // 2. Smelt 6 Copper Ore -> 6 Copper Bars at the Forge (6 x 12.5 = 75 Mining XP -> 180 XP).
+        let smelt = b.recipe("smelt_copper").unwrap();
+        for _ in 0..6 {
+            let (ev, _) = execute_craft(
+                b,
+                smelt,
+                true,
+                skills.level(Skill::Mining),
+                Some(StationKind::Forge),
+                &mut inv,
+                &defs,
+            )
+            .expect("smelt succeeds at forge");
+            skills.add(Skill::from_key(&ev.skill_key).unwrap(), ev.xp);
+        }
+        assert_eq!(inv.count_of(2770), 0);
+        assert_eq!(inv.count_of(2840), 6);
+        assert_eq!(skills.xp(Skill::Mining), 180);
+
+        // 3. Learn copper_dagger and smith it at the Anvil (+25 Blacksmithing XP).
+        let mut known = KnownRecipes::seeded(b);
+        assert!(known.learn("copper_dagger"));
+        let dagger = b.recipe("copper_dagger").unwrap();
+        let (ev, _) = execute_craft(
+            b,
+            dagger,
+            known.knows("copper_dagger"),
+            skills.level(Skill::Blacksmithing),
+            Some(StationKind::Anvil),
+            &mut inv,
+            &defs,
+        )
+        .expect("smith succeeds at anvil");
+        skills.add(Skill::from_key(&ev.skill_key).unwrap(), ev.xp);
+        assert_eq!(inv.count_of(2840), 0);
+        assert_eq!(inv.count_of(7166), 1);
+        assert_eq!(skills.xp(Skill::Blacksmithing), 25);
+
+        // 4. Equip the crafted Copper Dagger and verify save v5 snapshot preserves everything.
+        let dagger_slot = inv
+            .items()
+            .find(|(slot, s)| *slot >= PACK_FIRST && s.entry == 7166)
+            .map(|(slot, _)| slot)
+            .unwrap();
+        inv.auto_equip(&defs, dagger_slot, skills.combat_level())
+            .expect("crafted dagger equips");
+        assert!(inv.equipped().any(|(_, s)| s.entry == 7166));
+
+        let quests = Quests::new(
+            super::super::quests::Book::northshire(),
+            &super::super::save::SaveFile::default(),
+        );
+        let belongings = Belongings::new(inv, "Smith".into(), 0);
+        let snap = super::super::save::snapshot(
+            &skills,
+            super::super::skills::CombatStyle::default(),
+            &quests,
+            &belongings,
+            &known.to_saved(),
+        );
+        assert_eq!(snap.version, super::super::save::CURRENT);
+        assert!(snap.recipes.contains(&"copper_dagger".to_string()));
+        assert_eq!(snap.xp.get("mining"), Some(&180.0));
+        assert_eq!(snap.xp.get("blacksmithing"), Some(&25.0));
     }
 }
