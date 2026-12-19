@@ -1,0 +1,34 @@
+version = 4
+name = "Aldric"
+money = 245
+style = "aggressive"
+
+[xp]
+attack = 725
+defence = 174
+strength = 725
+
+[quests.wolves]
+done = true
+progress = []
+
+[quests.discipline]
+done = true
+progress = []
+
+[quests.scrap]
+done = true
+progress = []
+
+[quests.thunder]
+done = true
+progress = []
+
+[[items]]
+slot = 15
+entry = 1161
+lost = 4
+
+[[items]]
+slot = 23
+entry = 6070

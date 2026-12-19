@@ -29,7 +29,7 @@ const BUYBACK_SLOT_FIRST: u32 = 69;
 /// `DurabilityCosts.dbc` and `DurabilityQuality.dbc`, the client's repair prices; absent, every
 /// cost shows 0.
 #[derive(Resource)]
-pub(crate) struct RepairTables(pub(crate) benilla_formats::DurabilityTables);
+pub struct RepairTables(pub benilla_formats::DurabilityTables);
 
 /// The open vendor, the cell `[0xbddfa0]` a close clears, and the list cache `0xc4c4a0` of the
 /// last `SMSG_LIST_INVENTORY` with its guid `[0xc4d498]`, which every list writes (`0x5db9c7`) and

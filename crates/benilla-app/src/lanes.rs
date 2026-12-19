@@ -37,7 +37,7 @@ const DEPTH: usize = 4;
 /// items firing then, outermost first. Ordered as its path: a nested item after its cause and
 /// ahead of whatever was stamped after its cause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Stamp {
+pub struct Stamp {
     path: [u64; DEPTH],
     len: u8,
 }

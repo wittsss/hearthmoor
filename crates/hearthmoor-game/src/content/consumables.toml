@@ -1,0 +1,37 @@
+# Hearthmoor's consumable items: potions and elixirs.
+#
+# Game rules use semantic keys ("minor_healing_potion", "elixir_of_lions_strength",
+# "elixir_of_minor_defense") and cooldown/exclusivity groups ("potion", "battle_elixir",
+# "guardian_elixir"). WoW 1.12.1 item and spell ids live only in [client] so a future engine port
+# swaps the adapter table alone.
+
+[client.items]
+minor_healing_potion = 118
+elixir_of_lions_strength = 2454
+elixir_of_minor_defense = 5997
+
+[client.use_spells]
+minor_healing_potion = 439
+elixir_of_lions_strength = 2374
+elixir_of_minor_defense = 673
+
+[[consumable]]
+key = "minor_healing_potion"
+name = "Minor Healing Potion"
+group = "potion"
+cooldown_secs = 60.0
+effect = { kind = "heal", min = 70.0, max = 90.0 }
+
+[[consumable]]
+key = "elixir_of_lions_strength"
+name = "Elixir of Lion's Strength"
+group = "battle_elixir"
+cooldown_secs = 0.0
+effect = { kind = "buff", buff = "might", duration_secs = 300.0, amount = 0.10 }
+
+[[consumable]]
+key = "elixir_of_minor_defense"
+name = "Elixir of Minor Defense"
+group = "guardian_elixir"
+cooldown_secs = 0.0
+effect = { kind = "buff", buff = "fortified", duration_secs = 300.0, amount = 0.10 }

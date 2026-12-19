@@ -1,0 +1,146 @@
+# Hearthmoor's crafting recipes and semantic item mapping.
+#
+# Rules stay decoupled from client-specific IDs: recipes name items, skills, and stations by
+# semantic keys (`copper_bar`, `mining`, `forge`), while `[item_map]` is the one table mapping
+# those item keys to the client's `item_template` entries.
+#
+# Smelting trains Mining at a forge; smithing trains Blacksmithing at an anvil; brewing trains
+# Alchemy anywhere (no station required).
+# Recipes with `default_known = false` must be learned (for example, as a quest reward).
+#
+# Balance: bars per item climb 1-2 / 2 / 3 / 4 by tier, and XP per bar climbs ~16 / 18 / 20 / 21,
+# so a hero who mines along the Northshire quests (about two ore per vein, 60 s respawn) reaches
+# Blacksmithing 5 (388 XP) in about 22 bars and Blacksmithing 10 (1,154 XP) in about 60 more,
+# against RuneScape's curve (`skills::xp_for_level`). The wearing requirements (Attack, Defence)
+# come from the items themselves (`inventory::meets_requirement`), not from here.
+
+[item_map]
+copper_ore = 2770
+copper_bar = 2840
+flimsy_chain_bracers = 2651
+rough_copper_vest = 10421
+copper_dagger = 7166
+copper_mace = 2844
+copper_chain_vest = 3471
+peacebloom = 2447
+silverleaf = 765
+earthroot = 2449
+empty_vial = 3371
+minor_healing_potion = 118
+elixir_of_lions_strength = 2454
+elixir_of_minor_defense = 5997
+
+[[recipe]]
+key = "smelt_copper"
+name = "Smelt Copper"
+skill = "mining"
+level = 1
+station = "forge"
+default_known = true
+inputs = [{ item = "copper_ore", count = 1 }]
+output = { item = "copper_bar", count = 1 }
+xp = 12.5
+
+# Tier 1, Blacksmithing 1: one or two bars, all known from the start but the dagger, which the
+# `scrap` quest teaches.
+[[recipe]]
+key = "flimsy_chain_bracers"
+name = "Flimsy Chain Bracers"
+skill = "blacksmithing"
+level = 1
+station = "anvil"
+default_known = true
+inputs = [{ item = "copper_bar", count = 1 }]
+output = { item = "flimsy_chain_bracers", count = 1 }
+xp = 16.0
+
+[[recipe]]
+key = "rough_copper_vest"
+name = "Rough Copper Vest"
+skill = "blacksmithing"
+level = 1
+station = "anvil"
+default_known = true
+inputs = [{ item = "copper_bar", count = 2 }]
+output = { item = "rough_copper_vest", count = 1 }
+xp = 36.0
+
+[[recipe]]
+key = "copper_dagger"
+name = "Copper Dagger"
+skill = "blacksmithing"
+level = 1
+station = "anvil"
+default_known = false
+inputs = [{ item = "copper_bar", count = 2 }]
+output = { item = "copper_dagger", count = 1 }
+xp = 36.0
+
+# Tier 2, Blacksmithing 5.
+[[recipe]]
+key = "copper_mace"
+name = "Copper Mace"
+skill = "blacksmithing"
+level = 5
+station = "anvil"
+default_known = true
+inputs = [{ item = "copper_bar", count = 3 }]
+output = { item = "copper_mace", count = 1 }
+xp = 60.0
+
+# Tier 3, Blacksmithing 10.
+[[recipe]]
+key = "copper_chain_vest"
+name = "Copper Chain Vest"
+skill = "blacksmithing"
+level = 10
+station = "anvil"
+default_known = true
+inputs = [{ item = "copper_bar", count = 4 }]
+output = { item = "copper_chain_vest", count = 1 }
+xp = 84.0
+
+# Alchemy, level 1: vanilla's starter brews need no station and are known from the start.
+# Balance: XP scales with herb scarcity (Peacebloom+Silverleaf 38, 2x Silverleaf 42,
+# Earthroot+Silverleaf 50), so ~10 brews along the Northshire quest path reach Alchemy 5 (388 XP)
+# near the end of the chain without grinding.
+[[recipe]]
+key = "minor_healing_potion"
+name = "Minor Healing Potion"
+skill = "alchemy"
+level = 1
+default_known = true
+inputs = [
+    { item = "peacebloom", count = 1 },
+    { item = "silverleaf", count = 1 },
+    { item = "empty_vial", count = 1 },
+]
+output = { item = "minor_healing_potion", count = 1 }
+xp = 38.0
+
+[[recipe]]
+key = "elixir_of_minor_defense"
+name = "Elixir of Minor Defense"
+skill = "alchemy"
+level = 1
+default_known = true
+inputs = [
+    { item = "silverleaf", count = 2 },
+    { item = "empty_vial", count = 1 },
+]
+output = { item = "elixir_of_minor_defense", count = 1 }
+xp = 42.0
+
+[[recipe]]
+key = "elixir_of_lions_strength"
+name = "Elixir of Lion's Strength"
+skill = "alchemy"
+level = 1
+default_known = true
+inputs = [
+    { item = "earthroot", count = 1 },
+    { item = "silverleaf", count = 1 },
+    { item = "empty_vial", count = 1 },
+]
+output = { item = "elixir_of_lions_strength", count = 1 }
+xp = 50.0

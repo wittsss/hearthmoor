@@ -1,0 +1,4917 @@
+//! Switches for a run nobody plays, to check the game from its log and its pictures:
+//!
+//! - `HEARTHMOOR_AUTOFIGHT=1` engages the nearest creature whenever the hero stands idle, and
+//!   drinks a carried healing potion below 40% health.
+//! - `HEARTHMOOR_AUTOQUEST=1` plays the quests: talks, accepts, fights what each objective asks,
+//!   rests when hurt, hands in. `HEARTHMOOR_EXIT_WHEN_DONE=1` quits once every quest is done.
+//! - `HEARTHMOOR_AUTOCRAFT=1` plays the trades, alone or with `HEARTHMOOR_AUTOQUEST=1`: buys a Mining
+//!   Pick from a vendor once the purse allows (alone, it first fights and loots for the copper),
+//!   mines the veins and gathers the herbs it passes through the real gathering cast, smelts the
+//!   ore at the Forge and smiths the best recipe it knows at the Anvil (the panel's own
+//!   `craft::craft_recipe`), buys Empty Vials from Brother Danil when it has herbs for a brew,
+//!   brews potions and elixirs anywhere (healing potions first, keeping 2 in the pack, then
+//!   elixirs), mends worn gear at the Anvil with bars when it has them and the Blacksmithing
+//!   level (`craft::repair_at_anvil`; after a death), wears what it may through the stock bag,
+//!   and sells the spares. In quest fights it
+//!   drinks a healing potion below 40% health and uses an elixir before a named or elite fight.
+//!   With the quest bot it takes a detour only in the gaps between the quest bot's own steps.
+//!   Milestones (`Mining 5`, `Blacksmithing 10`, `Herbalism 5`, `Alchemy 5`, ...) are logged with
+//!   the ore, herbs, bars, pieces and potions so far, and ride the balance CSV (below).
+//! - `HEARTHMOOR_TOUR=1` stands the hero beside each quest person in turn, logs whether they stand
+//!   indoors, and takes a picture of each, then quits.
+//! - `HEARTHMOOR_SPEED=<x>` runs game time `x` times as fast (0.1 to 16); the virtual clock's
+//!   `max_delta` shrinks above 4x (`(1.0 / x).min(0.25)`) because Bevy clamps raw real frame time
+//!   *before* multiplying by speed — keeping each hitch frame bounded to 1 game second.
+//! - `HEARTHMOOR_SEED=<n>` seeds the game's random rolls (wander points, damage). Frame timing is
+//!   still real, so a seeded run is similar to another, not identical.
+//! - `HEARTHMOOR_SHOTS=<dir>` writes pictures there: the first offer, the first hand-in, every
+//!   `HEARTHMOOR_SHOT_EVERY` seconds (default 90) and the end.
+//! - `HEARTHMOOR_SHOT=<png>` writes one picture at `HEARTHMOOR_SHOT_AT` seconds (default 30) and
+//!   quits two seconds later.
+//! - `HEARTHMOOR_MAX_S=<s>` quits after that many real seconds.
+//! - `HEARTHMOOR_DIE_AT=<s>[,<s>...]` drops the hero's health to nothing once at each of those
+//!   real seconds in (`40,70,100` kills three times; a single number kills once).
+//! - `HEARTHMOOR_OPEN=1` opens the stock bags and character window ten seconds in.
+//! - `HEARTHMOOR_GIVE=<key>:<count>[,...]` adds items to the hero's backpack once the world is up
+//!   (for example `minor_healing_potion:2,elixir_of_lions_strength:1`).
+//! - `HEARTHMOOR_KIT=warrior|rogue` (default `warrior`) sets the hero's kit once the world is up,
+//!   through the Skills panel's own swap (`HeroState::switch_kit`). The quest bot plays the kit's
+//!   abilities from their data and swaps out of combat to another kit only while an open `use`
+//!   objective names that kit's ability (the chain's Heroic Strike and Thunder Clap quests), then
+//!   back. The balance CSVs gain the kit, damage and ability-use columns.
+//! - `HEARTHMOOR_BALANCE=<dir>` (with `HEARTHMOOR_AUTOQUEST=1`) makes the run a balance probe: it
+//!   writes `<dir>/<timestamp>-quests.csv`, one row per quest handed in (game and real seconds from
+//!   accept to hand-in, deaths, kills, XP per skill, copper gained and spent in that span), and
+//!   `<dir>/<timestamp>-run.csv`, one row for the run (totals, XP and deaths per game hour, final
+//!   skill levels, the purse, copper spent on repairs). `1` means `target/balance/`; a relative
+//!   `<dir>` is relative to the working directory; the timestamp is UTC, `YYYYMMDD-HHMMSS`, of
+//!   the run clock's start. The run clock starts when the loading screen is down and the hero
+//!   stands in the world, and stops when every quest is done (`completed` 1) or the run is cut off
+//!   (`HEARTHMOOR_MAX_S`, a closed window: `completed` 0). A quest's span overlaps another's when
+//!   both are taken at once; its columns count everything that happened inside it.
+//!   `scripts/balance-run.ps1` plays several runs and `scripts/balance-report.py` reads them.
+//!   With `HEARTHMOOR_AUTOCRAFT` the run file gains columns after `repair_copper`: `ore_mined`,
+//!   `veins_mined`, `bars_smelted`, `items_crafted`, `items_equipped` (kinds of crafted piece
+//!   worn), `pick_bought_s`, the game seconds from the run clock's start to `mining_5_s`,
+//!   `mining_10_s`, `blacksmithing_5_s` and `blacksmithing_10_s`, then `herbs_gathered`,
+//!   `herbalism_5_s`, `herbalism_10_s`, `potions_brewed`, `potions_drunk`, `alchemy_5_s` and
+//!   `alchemy_10_s` (empty when not reached or off).
+
+use super::abilities::{self, AbilityDef};
+use super::craft::{self, CraftEvent, CraftPanel, KnownRecipes, RecipeBook, RecipeDef};
+use super::gather::{self, CraftingStation, GatherEvent, GatherNode, Gathering};
+use super::inventory::{Inventory, PACK_FIRST, SLOTS};
+use super::loot::{Loot, LootRequests, Looting};
+use super::realm::Belongings;
+use super::vendor::{Shop, VendorRequests};
+use benilla_app::host::{ClientCommand, OfflineLink, RepairTables};
+use benilla_world::world_point::WorldPoint;
+use bevy::ecs::system::SystemParam;
+use bevy::prelude::*;
+use bevy::render::view::screenshot::{save_to_disk, Screenshot};
+
+use super::combat::{self, HeroState, Target};
+use super::creatures::{Creature, Mode};
+use super::data::Zone;
+use super::dialog::{self, Action, Dialog, Page};
+use super::effects::{Afflictions, Effects};
+use super::hero::{Hero, MoveOrder};
+use super::npcs::{Npc, TalkOrder};
+use super::quests::{AbilityLanded, Killed, Objective, Quests};
+use super::skills::{CombatStyle, Skill, Skills};
+use super::ui::Chronicle;
+use super::units::{flat, Fx};
+
+fn env_on(key: &str) -> bool {
+    std::env::var(key).as_deref() == Ok("1")
+}
+
+fn env_f32(key: &str) -> Option<f32> {
+    std::env::var(key).ok().and_then(|v| v.parse().ok())
+}
+
+fn env_u64(key: &str) -> Option<u64> {
+    std::env::var(key).ok().and_then(|v| v.trim().parse().ok())
+}
+
+/// Fastest `HEARTHMOOR_SPEED`.
+const MAX_SPEED: f32 = 16.0;
+
+/// `HEARTHMOOR_SPEED` clamped to `0.1..=MAX_SPEED`.
+fn game_speed() -> Option<f32> {
+    env_f32("HEARTHMOOR_SPEED").map(|s| s.clamp(0.1, MAX_SPEED))
+}
+
+/// The longest raw real frame the virtual clock counts before multiplying by `speed`. Bevy's
+/// `Time<Virtual>` clamps raw delta first and scales second, so shrinking `max_delta` above 4x
+/// keeps a shader-compile or disk hitch bounded to 1.0 game second (matching 4x at Bevy's 0.25 s
+/// default) without throttling normal frames (>= `speed` FPS).
+fn max_delta(speed: f32) -> std::time::Duration {
+    std::time::Duration::from_secs_f32((1.0 / speed.max(0.1)).min(0.25))
+}
+
+/// A comma-separated list of seconds in `key` (`"40,70"`); unparsable entries are skipped.
+fn env_secs(key: &str) -> Vec<f32> {
+    std::env::var(key)
+        .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+pub(super) fn plugin(app: &mut App) {
+    let after_input = benilla_world::schedule::WorldStage::Input;
+    if env_on("HEARTHMOOR_AUTOFIGHT") {
+        app.add_systems(Update, autofight.after(after_input));
+    }
+    let quest_bot = env_on("HEARTHMOOR_AUTOQUEST");
+    let craft_bot = env_on("HEARTHMOOR_AUTOCRAFT");
+    if quest_bot {
+        app.init_resource::<Bot>().add_systems(
+            Update,
+            (autoquest.after(after_input), wear_rewards, log_gear),
+        );
+    }
+    if craft_bot {
+        // Before the quest bot, which holds still while a craft errand runs.
+        app.init_resource::<Bot>()
+            .insert_resource(CraftBot::new(quest_bot))
+            .add_systems(Update, autocraft.after(after_input).before(autoquest));
+        if !quest_bot {
+            app.add_systems(Update, (wear_rewards, log_gear));
+        }
+    }
+    if std::env::var("HEARTHMOOR_KIT").is_ok() {
+        if quest_bot {
+            app.add_systems(Update, start_kit.before(autoquest));
+        } else {
+            app.add_systems(Update, start_kit);
+        }
+    }
+    if env_on("HEARTHMOOR_OPEN") {
+        app.add_systems(Update, open_windows);
+    }
+    if let Ok(spec) = std::env::var("HEARTHMOOR_GIVE") {
+        let items = parse_give(&spec);
+        if !items.is_empty() {
+            app.add_systems(
+                Update,
+                move |loading: Res<benilla_app::host::LoadingScreen>,
+                      link: Option<Res<OfflineLink>>,
+                      zone: Res<Zone>,
+                      mut b: ResMut<Belongings>,
+                      hero: Query<(), With<Hero>>,
+                      mut done: Local<bool>| {
+                    give_items(
+                        &items,
+                        &loading,
+                        link.as_deref(),
+                        &zone,
+                        &mut b,
+                        &hero,
+                        &mut done,
+                    );
+                },
+            );
+        }
+    }
+    if env_on("HEARTHMOOR_TOUR") {
+        app.add_systems(Update, tour.after(after_input));
+    }
+    let mut die_at = env_secs("HEARTHMOOR_DIE_AT");
+    if !die_at.is_empty() {
+        die_at.sort_by(f32::total_cmp);
+        app.add_systems(
+            Update,
+            move |time: Res<Time<Real>>,
+                  mut state: ResMut<super::combat::HeroState>,
+                  mut next: Local<usize>| {
+                if let Some(&at) = die_at.get(*next) {
+                    if time.elapsed_secs() >= at {
+                        *next += 1;
+                        info!(
+                            "hearthmoor: the hero drops dead (HEARTHMOOR_DIE_AT {}/{})",
+                            *next,
+                            die_at.len()
+                        );
+                        state.hp = 0.0;
+                    }
+                }
+            },
+        );
+    }
+    if let Some(speed) = game_speed() {
+        app.add_systems(Startup, move |mut t: ResMut<Time<Virtual>>| {
+            t.set_relative_speed(speed);
+            t.set_max_delta(max_delta(speed));
+        });
+    }
+    if let Some(seed) = env_u64("HEARTHMOOR_SEED") {
+        // After the game's own `init_resource`, so this one wins.
+        app.insert_resource(super::rng::Rng::seeded(seed));
+    }
+    app.init_resource::<Shots>()
+        .add_systems(PostUpdate, (take_shots, deadline));
+    if let Some(dir) = balance_dir() {
+        if !quest_bot {
+            warn!("balance: HEARTHMOOR_BALANCE without HEARTHMOOR_AUTOQUEST: nothing plays the quests");
+        }
+        app.insert_resource(Balance::new(dir)).add_systems(
+            PostUpdate,
+            // After the exits, so it sees a time limit asked for in the same frame.
+            record_balance.after(take_shots).after(deadline),
+        );
+    }
+    if std::env::var("HEARTHMOOR_SHOT").is_ok() {
+        app.add_systems(Update, shoot_and_exit);
+    }
+}
+
+/// Corpses with loot on them.
+type Corpses<'w, 's> = Query<'w, 's, (Entity, &'static Transform), (With<Loot>, Without<Hero>)>;
+
+/// Free pack slots at or under which the bot sells its junk.
+const BOT_SELL_AT: usize = 1;
+
+/// What the bot loots and sells with: the looting state, corpses with loot, the pack and purse,
+/// the shop, and the two request queues it presses through.
+type Trade<'w, 's> = (
+    ResMut<'w, Looting>,
+    Corpses<'w, 's>,
+    Res<'w, Belongings>,
+    ResMut<'w, LootRequests>,
+    Res<'w, Shop>,
+    ResMut<'w, VendorRequests>,
+    Option<Res<'w, RepairTables>>,
+);
+/// Whether worn-out gear sends the bot to an armorer: only when the purse covers the bill or junk
+/// can be sold toward it, since a vendor repairs nothing for a bill the purse cannot pay.
+fn wants_repair_trip(worn_out: bool, bill: u32, money: u32, has_junk: bool) -> bool {
+    worn_out && (bill <= money || has_junk)
+}
+
+/// How far the bot goes out of its way for a corpse with loot, yards.
+const BOT_LOOT_RANGE: f32 = 15.0;
+/// Pictures asked for, by name, and when to quit.
+#[derive(Resource, Default)]
+pub(super) struct Shots {
+    queue: Vec<(f32, String)>,
+    taken: std::collections::HashSet<String>,
+    exit_at: Option<f32>,
+}
+
+impl Shots {
+    /// One picture called `name` (once per name), `delay` seconds from `now`.
+    fn ask(&mut self, now: f32, delay: f32, name: &str) {
+        if self.taken.insert(name.to_string()) {
+            self.queue.push((now + delay, name.to_string()));
+        }
+    }
+}
+
+fn take_shots(
+    time: Res<Time<Real>>,
+    mut shots: ResMut<Shots>,
+    mut commands: Commands,
+    mut exit: MessageWriter<AppExit>,
+    mut last_periodic: Local<f32>,
+) {
+    let now = time.elapsed_secs();
+    if let Ok(dir) = std::env::var("HEARTHMOOR_SHOTS") {
+        let every = env_f32("HEARTHMOOR_SHOT_EVERY").unwrap_or(90.0);
+        if now - *last_periodic >= every {
+            *last_periodic = now;
+            let name = format!("t{:04}", now as u32);
+            shots.ask(now, 0.0, &name);
+        }
+        let due: Vec<String> = shots
+            .queue
+            .iter()
+            .filter(|(t, _)| now >= *t)
+            .map(|(_, n)| n.clone())
+            .collect();
+        shots.queue.retain(|(t, _)| now < *t);
+        for name in due {
+            let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+            info!("hearthmoor: picture {}", path.display());
+            commands
+                .spawn(Screenshot::primary_window())
+                .observe(save_to_disk(path));
+        }
+    }
+    if shots.exit_at.is_some_and(|t| now >= t) {
+        exit.write(AppExit::Success);
+    }
+}
+
+fn deadline(time: Res<Time<Real>>, mut exit: MessageWriter<AppExit>) {
+    if env_f32("HEARTHMOOR_MAX_S").is_some_and(|m| time.elapsed_secs() >= m) {
+        info!("hearthmoor: time limit reached");
+        exit.write(AppExit::Success);
+    }
+}
+
+/// Parses `HEARTHMOOR_GIVE=<key>:<count>[,...]`.
+fn parse_give(spec: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (key, count) = match part.split_once(':') {
+            Some((k, c)) => match c.trim().parse::<u32>() {
+                Ok(n) if n > 0 => (k.trim(), n),
+                _ => {
+                    warn!("hearthmoor: HEARTHMOOR_GIVE skipping invalid entry {part:?}");
+                    continue;
+                }
+            },
+            None => (part, 1),
+        };
+        if !key.is_empty() {
+            out.push((key.to_string(), count));
+        }
+    }
+    out
+}
+
+fn resolve_give_entry(key: &str) -> Option<u32> {
+    super::consume::book()
+        .client_item_id(key)
+        .or_else(|| craft::book().item_entry(key))
+        .or_else(|| key.parse::<u32>().ok())
+}
+
+/// Gives `HEARTHMOOR_GIVE` items to the hero once the world is up.
+fn give_items(
+    items: &[(String, u32)],
+    loading: &benilla_app::host::LoadingScreen,
+    link: Option<&OfflineLink>,
+    zone: &Zone,
+    b: &mut Belongings,
+    hero: &Query<(), With<Hero>>,
+    done: &mut bool,
+) {
+    if *done || loading.covering() || hero.is_empty() {
+        return;
+    }
+    *done = true;
+    let mut changed = false;
+    for (key, count) in items {
+        let Some(entry) = resolve_give_entry(key) else {
+            warn!("hearthmoor: HEARTHMOOR_GIVE unknown item key {key:?}");
+            continue;
+        };
+        match b.inv.add(&zone.0.item, entry, *count) {
+            Ok(change) => {
+                if let Some(link) = link {
+                    for ev in super::realm::change_events(&change, b, zone) {
+                        let _ = link.events.send(ev);
+                    }
+                }
+                changed = true;
+                info!("hearthmoor: HEARTHMOOR_GIVE gave {count}x {key} (entry {entry})");
+            }
+            Err(r) => {
+                warn!(
+                    "hearthmoor: HEARTHMOOR_GIVE could not add {count}x {key} (entry {entry}): code {}",
+                    r.code
+                );
+            }
+        }
+    }
+    if changed {
+        b.dirty = true;
+        b.rev += 1;
+    }
+}
+
+/// With no fight and nowhere to go, engage the nearest live creature; drink a healing potion
+/// below 40% health when one is carried and off cooldown.
+#[allow(clippy::too_many_arguments)]
+fn autofight(
+    state: Res<HeroState>,
+    order: Res<MoveOrder>,
+    mut target: ResMut<Target>,
+    b: Res<Belongings>,
+    cooldowns: Res<super::consume::ConsumeCooldowns>,
+    mut use_reqs: ResMut<super::consume::ConsumeRequests>,
+    hero: Query<&Transform, With<Hero>>,
+    creatures: Query<(Entity, &Transform, &Creature), Without<Hero>>,
+) {
+    if state.dead() {
+        return;
+    }
+    if state.max_hp > 0.0 && state.hp / state.max_hp < 0.40 && use_reqs.0.is_empty() {
+        if let Some(slot) = super::consume::find_ready_heal_slot(&b.inv, &cooldowns) {
+            info!(
+                "bot: autofight drinking potion in slot {slot} at {:.0}/{:.0} hp",
+                state.hp, state.max_hp
+            );
+            use_reqs.0.push(ClientCommand::UseItem {
+                bag_index: super::inventory::BAG_PLAYER,
+                slot,
+                spell_index: 0,
+                target: benilla_protocol::messages::UseItemTarget::SelfImplicit,
+            });
+        }
+    }
+    if target.attacking || order.0.is_some() {
+        return;
+    }
+    let Ok(me) = hero.single() else { return };
+    let nearest = creatures
+        .iter()
+        .filter(|(_, _, c)| c.alive())
+        .map(|(e, tf, _)| (e, flat(tf.translation - me.translation).length()))
+        .filter(|(_, d)| *d < 60.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((e, _)) = nearest {
+        target.engage(e);
+    }
+}
+
+#[derive(Resource, Default)]
+pub(super) struct Bot {
+    /// Seconds the open window has been read for; the bot "reads" before it clicks.
+    reading: f32,
+    resting: bool,
+    was_dead: bool,
+    done_at: Option<f32>,
+    /// When the open loot window was first seen.
+    loot_window: Option<f32>,
+    /// Asked the open vendor for repairs already.
+    repair_asked: bool,
+    /// A log line once per decision, not per frame.
+    said: String,
+    /// A craft errand is under way (`autocraft`): the quest bot leaves the hero to it.
+    craft_hold: bool,
+    /// Potions and elixirs the bot drank during the run.
+    potions_drunk: u32,
+    /// What the bot's fights cost, for the balance probe's kit columns.
+    stats: KitStats,
+}
+
+/// Per-foe fight sample tracked while the foe is in reach until it dies.
+struct FightSample {
+    entity: Entity,
+    since: f32,
+    low_hp_pct: f32,
+    min_res: f32,
+}
+
+/// What the quest bot's fights did with the kit it plays (`HEARTHMOOR_KIT`), written into the run
+/// file and the log.
+#[derive(Default)]
+struct KitStats {
+    /// Kit swaps the bot made (to a kit an open `use` objective asks for, and back).
+    swaps: u32,
+    /// Game seconds spent in a kit other than the run's.
+    off_kit_s: f32,
+    /// Game seconds in reach of a foe in a fight, in the run's kit.
+    fight_s: f32,
+    /// Of those: seconds the bot held an ability it wanted because the kit lacked the resource.
+    starved_s: f32,
+    /// Of those: seconds with nothing worth pressing (cooldowns, no payoff).
+    idle_s: f32,
+    /// Abilities that landed, by key.
+    lands: std::collections::BTreeMap<String, u32>,
+    /// The foe in reach, when it first was, and the lowest hero HP % / resource seen in the fight.
+    fight: Option<FightSample>,
+}
+
+/// The kit the run plays: `HEARTHMOOR_KIT` when it names a kit, else the hero's own.
+fn run_kit() -> &'static str {
+    static KIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    KIT.get_or_init(|| parse_kit(std::env::var("HEARTHMOOR_KIT").ok().as_deref()))
+}
+
+fn parse_kit(v: Option<&str>) -> &'static str {
+    let Some(v) = v else {
+        return abilities::HERO_KIT;
+    };
+    match abilities::book().kit(&v.trim().to_ascii_lowercase()) {
+        Some(k) => k.id.as_str(),
+        None => {
+            warn!(
+                "hearthmoor: HEARTHMOOR_KIT={v:?} is no kit ({}); keeping {}",
+                abilities::book().kit_ids().join(", "),
+                abilities::HERO_KIT
+            );
+            abilities::HERO_KIT
+        }
+    }
+}
+
+/// Sets the hero's kit once the world is up, through the swap the Skills panel's button makes.
+fn start_kit(
+    loading: Res<benilla_app::host::LoadingScreen>,
+    skills: Res<Skills>,
+    quests: Res<Quests>,
+    mut state: ResMut<HeroState>,
+    hero: Query<(), With<Hero>>,
+    mut done: Local<bool>,
+) {
+    if *done || loading.covering() || hero.is_empty() {
+        return;
+    }
+    *done = true;
+    let want = run_kit();
+    if state.kit.id != want {
+        if let Some(kit) = abilities::book().kit(want) {
+            state.switch_kit(kit, &skills, &quests);
+        }
+    }
+    info!(
+        "hearthmoor: hero kit {} ({})",
+        state.kit.id,
+        state.kit.resource.name()
+    );
+}
+
+/// The kit an open `use` objective asks for, when the ability it names belongs to a kit: the
+/// chain's Heroic Strike and Thunder Clap quests are warrior's, so a rogue must swap to finish
+/// them.
+fn kit_goal(quests: &Quests, skills: &Skills) -> Option<&'static str> {
+    quests.active().find_map(|q| {
+        q.objective.iter().enumerate().find_map(|(i, o)| match o {
+            Objective::Use { ability, .. } if quests.have(q, i, skills) < o.need() => {
+                abilities::book().ability(ability).map(|a| a.kit.as_str())
+            }
+            _ => None,
+        })
+    })
+}
+
+impl Bot {
+    fn say(&mut self, what: String) {
+        if self.said != what {
+            info!("bot: {what}");
+            self.said = what;
+        }
+    }
+}
+
+/// The open crowd objective's foe count, if the hero is working on one.
+fn crowd_goal(quests: &Quests, skills: &Skills) -> Option<u32> {
+    quests.active().find_map(|q| {
+        q.objective.iter().enumerate().find_map(|(i, o)| match o {
+            Objective::Use {
+                ability,
+                min_targets,
+                ..
+            } if ability == "thunder_clap"
+                && *min_targets > 1
+                && quests.have(q, i, skills) < o.need() =>
+            {
+                Some(*min_targets)
+            }
+            _ => None,
+        })
+    })
+}
+
+/// The combat style that trains the skill an open level objective asks for, if there is one.
+fn style_goal(quests: &Quests, skills: &Skills) -> Option<CombatStyle> {
+    quests.active().find_map(|q| {
+        q.objective.iter().enumerate().find_map(|(i, o)| match o {
+            Objective::Level { skill, .. } if quests.have(q, i, skills) < o.need() => {
+                CombatStyle::ALL
+                    .into_iter()
+                    .find(|s| s.skill().key() == skill)
+            }
+            _ => None,
+        })
+    })
+}
+
+/// What the bot does about its abilities this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plan {
+    /// Press this slot now.
+    Press(usize),
+    /// This slot is what the bot wants next and it is off cooldown, but the kit cannot pay for it
+    /// yet: hold the resource for it rather than spend it on something less.
+    Pool(usize),
+    /// Nothing is worth pressing: cooldowns, or no payoff in sight.
+    Idle,
+    /// A press is already queued; it fires this frame or the next.
+    Queued,
+}
+
+/// Whether `def` is a finisher: a blow that spends (consumes) what other abilities built up.
+fn finisher(def: &AbilityDef) -> bool {
+    def.hit.is_some() && !def.consumes.is_empty()
+}
+
+/// Whether a finisher has enough to spend: three stacks of an effect it consumes, or two on a
+/// target that also has an effect the finisher hits harder against.
+fn finisher_ready(def: &AbilityDef, fx: &Effects) -> bool {
+    def.consumes.iter().any(|&e| {
+        let stacks = fx.stacks(e);
+        stacks >= 3
+            || (stacks >= 2
+                && def
+                    .bonus_vs
+                    .iter()
+                    .any(|b| b.effect != e && fx.has(b.effect)))
+    })
+}
+
+/// Picks the ability for the bot to press, at most one at a time so a setup lands before its
+/// payoff, and says when it is saving up the resource for one. Uses only each ability's data,
+/// never a kit's names:
+/// 1. A reactive payoff whose required effect is on the hero (e.g. Revenge during an Opening).
+/// 2. An area ability when enough foes are near (2+, or the open crowd quest's count).
+/// 3. A single-target setup that applies an effect the target lacks: pure setups (no blow of their
+///    own, e.g. Rend, Rupture) first, then setups with no payoff bonus of their own (e.g. Gouge),
+///    then builders that also pay off effects (e.g. Sinister Strike).
+/// 4. An area setup on a single foe in reach when no crowd quest is holding it and it sets a new
+///    effect (e.g. Thunder Clap to Daze before Heroic Strike).
+/// 5. A finisher once its target has the stacks to spend (e.g. Eviscerate on three Sundered).
+/// 6. A payoff ability whose target effect is up (e.g. Heroic Strike on a Dazed or Bleeding foe).
+/// 7. The kit's plain blow in reach (its quickest cooldown: Heroic Strike, Sinister Strike).
+///
+/// The first of these that is off cooldown is what the bot wants; when the kit cannot pay for it
+/// yet it waits ([`Plan::Pool`]) instead of spending on a lesser one.
+fn plan_ability(
+    state: &HeroState,
+    target_fx: Option<&Effects>,
+    in_reach: bool,
+    in_fight: bool,
+    near_within: impl Fn(f32) -> u32,
+    crowd: Option<u32>,
+) -> Plan {
+    if state.abilities.iter().any(|a| a.pressed) {
+        return Plan::Queued;
+    }
+    match wanted_ability(state, target_fx, in_reach, in_fight, near_within, crowd) {
+        None => Plan::Idle,
+        Some(i) if state.resource >= state.abilities[i].def.cost => Plan::Press(i),
+        Some(i) => Plan::Pool(i),
+    }
+}
+
+/// The ability the bot wants next, whatever it costs: see [`plan_ability`].
+fn wanted_ability(
+    state: &HeroState,
+    target_fx: Option<&Effects>,
+    in_reach: bool,
+    in_fight: bool,
+    near_within: impl Fn(f32) -> u32,
+    crowd: Option<u32>,
+) -> Option<usize> {
+    let all = 0..state.abilities.len();
+    let def = |i: usize| state.abilities[i].def;
+    let free = |i: usize| {
+        let a = &state.abilities[i];
+        a.unlocked && a.left == 0.0
+    };
+    let sets_new = |def: &AbilityDef| {
+        !def.applies.is_empty()
+            && def
+                .applies
+                .iter()
+                .any(|ap| target_fx.is_none_or(|fx| !fx.has(ap.effect)))
+    };
+
+    // 1. Reactive payoff (needs an effect on the hero, e.g. Revenge during an Opening).
+    if in_reach {
+        if let Some(i) = all.clone().find(|&i| {
+            free(i) && def(i).requires_effect.is_some() && def(i).missing(&state.effects).is_none()
+        }) {
+            return Some(i);
+        }
+    }
+    // 2. Area ability on a group (2+, or the open crowd quest's count).
+    let need = crowd.unwrap_or(2);
+    if crowd.is_some() || in_fight {
+        if let Some(i) = all.clone().find(|&i| {
+            free(i)
+                && def(i).requires_effect.is_none()
+                && def(i).radius.is_some_and(|r| near_within(r) >= need)
+        }) {
+            return Some(i);
+        }
+    }
+    if !in_reach {
+        return None;
+    }
+    // 3. Single-target setup that puts a new effect on the target: a pure setup (no blow of its
+    //    own) first, then a setup with no payoff bonus (e.g. Gouge to Daze before Sinister Strike),
+    //    then a builder that also pays off effects.
+    if let Some(i) = all
+        .clone()
+        .filter(|&i| {
+            free(i)
+                && def(i).requires_effect.is_none()
+                && def(i).radius.is_none()
+                && !finisher(def(i))
+                && sets_new(def(i))
+        })
+        .min_by_key(|&i| (def(i).hit.is_some(), !def(i).bonus_vs.is_empty(), i))
+    {
+        return Some(i);
+    }
+    // 4. Area setup on one foe when no crowd quest is saving it (e.g. Thunder Clap to Daze).
+    if crowd.is_none() {
+        if let Some(i) = all.clone().find(|&i| {
+            free(i)
+                && def(i).requires_effect.is_none()
+                && def(i).radius.is_some()
+                && sets_new(def(i))
+        }) {
+            return Some(i);
+        }
+    }
+    // 5. Finisher once the target has the stacks to spend.
+    if let Some(i) = all.clone().find(|&i| {
+        free(i)
+            && def(i).requires_effect.is_none()
+            && def(i).radius.is_none()
+            && finisher(def(i))
+            && target_fx.is_some_and(|fx| finisher_ready(def(i), fx))
+    }) {
+        return Some(i);
+    }
+    // 6. Payoff whose target effect is up (e.g. Heroic Strike on Dazed or Bleeding).
+    if let Some(i) = all.clone().find(|&i| {
+        free(i)
+            && def(i).requires_effect.is_none()
+            && def(i).radius.is_none()
+            && !finisher(def(i))
+            && def(i).payoff(&state.effects, target_fx)
+    }) {
+        return Some(i);
+    }
+    // 7. The plain blow: the unlocked blow with the quickest cooldown, when it is ready; its
+    //    slower cousins (a setup that already did its work) do not stand in for it.
+    all.clone()
+        .filter(|&i| {
+            state.abilities[i].unlocked
+                && def(i).requires_effect.is_none()
+                && def(i).radius.is_none()
+                && def(i).hit.is_some()
+                && !finisher(def(i))
+        })
+        .min_by(|&a, &b| def(a).cooldown.total_cmp(&def(b).cooldown))
+        .filter(|&i| free(i))
+}
+
+/// Logs the worn gear's durability and the purse whenever either changes (a death, a repair, a
+/// sale, loot), so a run's wear and repair bills can be read from its log.
+fn log_gear(zone: Res<Zone>, b: Res<Belongings>, mut last: Local<String>) {
+    let worn: Vec<String> = b
+        .inv
+        .equipped()
+        .filter_map(|(_, st)| {
+            let d = zone.item(st.entry).filter(|d| d.max_durability > 0)?;
+            Some(format!(
+                "{} {}/{}",
+                d.name,
+                d.max_durability.saturating_sub(st.lost),
+                d.max_durability
+            ))
+        })
+        .collect();
+    let now = format!("{} | {}c", worn.join(", "), b.money);
+    if *last != now {
+        info!(
+            "bot: gear [{}] purse {} ({}c)",
+            worn.join(", "),
+            super::loot::coins(b.money),
+            b.money
+        );
+        *last = now;
+    }
+}
+
+/// Opens the bags and the character window once, ten seconds in, for a picture of what is worn.
+fn open_windows(
+    real: Res<Time<Real>>,
+    mut calls: ResMut<super::stockui::StockCalls>,
+    mut done: Local<bool>,
+) {
+    if !*done && real.elapsed_secs() >= 10.0 {
+        *done = true;
+        calls
+            .0
+            .push("OpenAllBags() ToggleCharacter(\"PaperDollFrame\")".into());
+    }
+}
+/// The bot wears what it is given, as a player would: each new piece in the pack is right-clicked
+/// through the stock bag's own call, and the bags and character window are pictured open. A piece
+/// once worn is not put back on when a newer one sends it to the pack.
+fn wear_rewards(
+    real: Res<Time<Real>>,
+    zone: Res<Zone>,
+    skills: Res<Skills>,
+    b: Res<super::realm::Belongings>,
+    mut calls: ResMut<super::stockui::StockCalls>,
+    mut shots: ResMut<Shots>,
+    mut seen: Local<u32>,
+    mut wait: Local<Option<(f32, u32)>>,
+    mut known: Local<std::collections::HashSet<u32>>,
+    mut later: Local<Vec<(f32, String)>>,
+) {
+    let now = real.elapsed_secs();
+    // The clicks wait for the client to have the new item in its bag, as a player's would.
+    later.retain(|(t, call)| {
+        let due = now >= *t;
+        if due {
+            calls.0.push(call.clone());
+        }
+        !due
+    });
+    if *seen == b.rev {
+        // Close the windows a little after they were pictured.
+        if let Some((t, rev)) = *wait {
+            if now >= t {
+                *wait = None;
+                calls
+                    .0
+                    .push("CloseAllBags() HideUIPanel(CharacterFrame)".into());
+                info!("bot: closed the bags (rev {rev})");
+            }
+        }
+        return;
+    }
+    *seen = b.rev;
+    known.extend(
+        b.inv
+            .items()
+            .filter(|(slot, _)| *slot < super::inventory::EQUIP_END)
+            .map(|(_, s)| s.entry),
+    );
+    let wearable: Vec<u8> = b
+        .inv
+        .items()
+        .filter(|(slot, s)| {
+            *slot >= super::inventory::PACK_FIRST
+                && zone.item(s.entry).is_some_and(|d| {
+                    // A tool (the Mining Pick, class 2 subclass 14) is carried, not wielded.
+                    d.inventory_type != 0
+                        && !(d.class == 2 && d.subclass == 14)
+                        && super::inventory::meets_requirement(d, &skills).is_ok()
+                })
+                && known.insert(s.entry)
+        })
+        .map(|(slot, _)| slot)
+        .collect();
+    if wearable.is_empty() {
+        return;
+    }
+    calls
+        .0
+        .push("OpenAllBags() ToggleCharacter(\"PaperDollFrame\")".into());
+    shots.ask(now, 1.0, &format!("bags_r{}", b.rev));
+    for slot in wearable {
+        let n = slot - super::inventory::PACK_FIRST + 1;
+        info!("bot: wearing the piece in backpack slot {n}");
+        later.push((now + 1.2, format!("UseContainerItem(0, {n})")));
+    }
+    shots.ask(now, 2.2, &format!("worn_r{}", b.rev));
+    *wait = Some((now + 3.0, b.rev));
+}
+
+/// While a loot window is open: reads it a second, then takes everything and closes it. `true`
+/// while one is open (the bot does nothing else meanwhile).
+fn loot_window(
+    bot: &mut Bot,
+    looting: &Looting,
+    requests: &mut LootRequests,
+    shots: &mut Shots,
+    now: f32,
+    game_now: f32,
+) -> bool {
+    if !looting.is_open() {
+        bot.loot_window = None;
+        return false;
+    }
+    let opened = *bot.loot_window.get_or_insert(game_now);
+    shots.ask(now, 0.4, "loot_window");
+    if game_now - opened > 1.0 {
+        requests.0.push(ClientCommand::LootMoney);
+        for slot in 0..16 {
+            requests.0.push(ClientCommand::AutostoreLootItem { slot });
+        }
+        requests.0.push(ClientCommand::LootRelease { guid: 0 });
+        bot.loot_window = None;
+    }
+    true
+}
+
+/// Movement, talk, combat stance, afflictions, landed abilities and consumables read by
+/// [`autoquest`].
+type FightState<'w, 's> = (
+    ResMut<'w, TalkOrder>,
+    ResMut<'w, MoveOrder>,
+    ResMut<'w, CombatStyle>,
+    Res<'w, Afflictions>,
+    MessageReader<'w, 's, AbilityLanded>,
+    Res<'w, super::consume::ConsumeCooldowns>,
+    ResMut<'w, super::consume::ConsumeRequests>,
+);
+
+/// Whether `c` is a named (unique single-spawn) or elite/boss (`rank > 0`) creature in `zone`.
+fn is_named_or_elite(zone: &Zone, c: &Creature) -> bool {
+    zone.creature(c.entry).is_some_and(|d| d.rank > 0) || zone.spawn_count(c.entry) == 1
+}
+
+/// First backpack slot holding an elixir whose buff is not yet active on the hero and whose
+/// cooldown group is ready.
+fn find_ready_elixir_slot(
+    inv: &Inventory,
+    effects: &Effects,
+    cooldowns: &super::consume::ConsumeCooldowns,
+) -> Option<(u8, &'static str)> {
+    let catalog = super::consume::book();
+    (PACK_FIRST..SLOTS as u8).find_map(|slot| {
+        let st = inv.get(slot)?;
+        let def = catalog.by_client_item(st.entry)?;
+        match def.effect {
+            super::consume::ConsumableEffect::Buff { buff, .. }
+                if !effects.has(buff) && cooldowns.ready(&def.group) =>
+            {
+                Some((slot, def.name.as_str()))
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Queues drinking a ready healing potion from the pack when the hero is below 40% health.
+fn try_drink_heal(
+    zone: &Zone,
+    state: &HeroState,
+    inv: &Inventory,
+    cooldowns: &super::consume::ConsumeCooldowns,
+    use_reqs: &mut super::consume::ConsumeRequests,
+    bot: &mut Bot,
+) -> bool {
+    if state.dead()
+        || state.max_hp <= 0.0
+        || state.hp / state.max_hp >= 0.40
+        || !use_reqs.0.is_empty()
+    {
+        return false;
+    }
+    let Some(slot) = super::consume::find_ready_heal_slot(inv, cooldowns) else {
+        return false;
+    };
+    let name = inv
+        .get(slot)
+        .and_then(|st| zone.item(st.entry))
+        .map_or("healing potion", |d| d.name.as_str());
+    info!(
+        "bot: drinking {name} in slot {slot} at {:.0}/{:.0} hp",
+        state.hp, state.max_hp
+    );
+    use_reqs.0.push(ClientCommand::UseItem {
+        bag_index: super::inventory::BAG_PLAYER,
+        slot,
+        spell_index: 0,
+        target: benilla_protocol::messages::UseItemTarget::SelfImplicit,
+    });
+    bot.potions_drunk += 1;
+    true
+}
+
+/// Queues drinking a ready elixir from the pack before or during a named/elite fight.
+fn try_drink_elixir(
+    foe_name: &str,
+    state: &HeroState,
+    inv: &Inventory,
+    cooldowns: &super::consume::ConsumeCooldowns,
+    use_reqs: &mut super::consume::ConsumeRequests,
+    bot: &mut Bot,
+) -> bool {
+    if state.dead() || !use_reqs.0.is_empty() {
+        return false;
+    }
+    let Some((slot, name)) = find_ready_elixir_slot(inv, &state.effects, cooldowns) else {
+        return false;
+    };
+    info!("bot: drinking {name} in slot {slot} for {foe_name:?}");
+    use_reqs.0.push(ClientCommand::UseItem {
+        bag_index: super::inventory::BAG_PLAYER,
+        slot,
+        spell_index: 0,
+        target: benilla_protocol::messages::UseItemTarget::SelfImplicit,
+    });
+    bot.potions_drunk += 1;
+    true
+}
+
+/// Plays the quest chain.
+#[allow(clippy::too_many_arguments)]
+fn autoquest(
+    (real, game): (Res<Time<Real>>, Res<Time>),
+    zone: Res<Zone>,
+    mut bot: ResMut<Bot>,
+    mut shots: ResMut<Shots>,
+    mut dialog: ResMut<Dialog>,
+    mut quests: ResMut<Quests>,
+    mut skills: ResMut<Skills>,
+    mut fx: Fx,
+    mut chronicle: ResMut<Chronicle>,
+    mut state: ResMut<HeroState>,
+    mut target: ResMut<Target>,
+    (mut talk, mut order, mut style, afflictions, mut landed, cooldowns, mut use_reqs): FightState,
+    hero: Query<(Entity, &Transform), With<Hero>>,
+    npcs: Query<(Entity, &Npc, &Transform), Without<Hero>>,
+    creatures: Query<(Entity, &Transform, &Creature), Without<Hero>>,
+    (mut looting, corpses, purse, mut requests, shop, mut sales, tables): Trade,
+) {
+    let now = real.elapsed_secs();
+    let game_now = game.elapsed_secs();
+    for l in landed.read() {
+        *bot.stats.lands.entry(l.ability.clone()).or_default() += 1;
+        if l.bonus {
+            info!("bot: payoff {} as {}", l.ability, state.kit.id);
+        }
+    }
+    if quests.all_done() {
+        if bot.done_at.is_none() {
+            bot.done_at = Some(now);
+            info!("bot: every quest is done");
+            info!(
+                "bot: purse {}, pack {} stacks",
+                super::loot::coins(purse.money),
+                purse.inv.items().count()
+            );
+            shots.ask(now, 1.5, "done");
+            if env_on("HEARTHMOOR_EXIT_WHEN_DONE") {
+                shots.exit_at = Some(now + 4.0);
+            }
+        }
+        if dialog.open.is_some() {
+            dialog.close();
+        }
+        return;
+    }
+    let Ok((hero_e, me)) = hero.single() else {
+        return;
+    };
+    if state.dead() {
+        if !bot.was_dead {
+            bot.was_dead = true;
+            let on: Vec<String> = creatures
+                .iter()
+                .filter(|(_, _, c)| c.mode == Mode::Chase)
+                .map(|(_, _, c)| format!("{} {}", c.name, c.level))
+                .collect();
+            info!("bot: slain with {} on it: {}", on.len(), on.join(", "));
+        }
+        bot.resting = false;
+        bot.stats.fight = None;
+        return;
+    }
+    bot.was_dead = false;
+    // The craft bot has the hero out mining, smelting or trading: its errand first.
+    if bot.craft_hold {
+        return;
+    }
+
+    // A window open: read it, then press what a player would. Uses game time so higher
+    // HEARTHMOOR_SPEED does not inflate quest times with fixed real-second pauses.
+    if let Some(open) = &dialog.open {
+        bot.reading += game.delta_secs();
+        if bot.reading < 1.2 {
+            return;
+        }
+        bot.reading = 0.0;
+        let action = match &open.page {
+            Page::Menu => dialog::options(&quests, &skills, open.entry)
+                .into_iter()
+                .find(|p| !matches!(p, Page::Progress(_)))
+                .map_or(Action::Close, Action::Show),
+            Page::Offer(id) => {
+                shots.ask(now, 0.0, "offer");
+                Action::Accept(id.clone())
+            }
+            Page::Complete(id) => {
+                shots.ask(now, 0.0, "complete");
+                Action::Complete(id.clone())
+            }
+            Page::Progress(_) => Action::Close,
+        };
+        bot.say(format!("presses {}", describe(&action)));
+        dialog::run(
+            action,
+            &zone,
+            &mut dialog,
+            &mut quests,
+            &mut skills,
+            &mut fx,
+            &mut chronicle,
+            Some(hero_e),
+        );
+        return;
+    }
+    bot.reading = 0.0;
+
+    // The stance a level objective needs (Strength 5 is trained Aggressive); once that lesson is
+    // done, keep Attack and Strength balanced as a player using both stances would.
+    let wanted = style_goal(&quests, &skills).unwrap_or_else(|| {
+        if quests.is_done("thunder") && skills.xp(Skill::Strength) < skills.xp(Skill::Attack) {
+            CombatStyle::Aggressive
+        } else {
+            CombatStyle::Accurate
+        }
+    });
+    if *style != wanted {
+        *style = wanted;
+    }
+
+    // Abilities: pressed in linked order, one at a time, so setups land before payoffs.
+    let crowd = crowd_goal(&quests, &skills);
+    let hunted = creatures
+        .iter()
+        .any(|(_, _, c)| c.alive() && c.mode == Mode::Chase);
+    let in_fight = target.attacking || hunted;
+
+    // Consumables in quest fights: drink a healing potion below 40% HP, and drink any carried
+    // elixir before or while facing a named/elite creature.
+    if !shop.is_open() {
+        let drank_heal = in_fight
+            && try_drink_heal(
+                &zone,
+                &state,
+                &purse.inv,
+                &cooldowns,
+                &mut use_reqs,
+                &mut bot,
+            );
+        if !drank_heal {
+            let boss_name = target
+                .entity
+                .filter(|_| target.attacking)
+                .and_then(|e| creatures.get(e).ok())
+                .filter(|(_, _, c)| c.alive() && is_named_or_elite(&zone, c))
+                .map(|(_, _, c)| c.name.as_str())
+                .or_else(|| {
+                    creatures
+                        .iter()
+                        .find(|(_, _, c)| {
+                            c.alive() && c.mode == Mode::Chase && is_named_or_elite(&zone, c)
+                        })
+                        .map(|(_, _, c)| c.name.as_str())
+                });
+            if let Some(name) = boss_name {
+                try_drink_elixir(
+                    name,
+                    &state,
+                    &purse.inv,
+                    &cooldowns,
+                    &mut use_reqs,
+                    &mut bot,
+                );
+            }
+        }
+    }
+
+    // The kit: the run's, but an open `use` objective naming another kit's ability asks for that
+    // kit until it is done. A swap is the Skills panel's: alive and out of combat only.
+    let dt = game.delta_secs();
+    let want_kit = kit_goal(&quests, &skills).unwrap_or_else(run_kit);
+    if state.kit.id != want_kit {
+        let in_combat = state.in_combat() || hunted;
+        if abilities::can_swap_kit(in_combat, state.dead()).is_ok() {
+            if let Some(kit) = abilities::book().kit(want_kit) {
+                state.switch_kit(kit, &skills, &quests);
+                bot.stats.swaps += 1;
+                info!("bot: swaps kit to {} ({})", kit.name, kit.resource.name());
+            }
+        }
+    }
+    let on_run_kit = state.kit.id == run_kit();
+    if !on_run_kit {
+        bot.stats.off_kit_s += dt;
+    }
+    if !bot.resting {
+        let in_reach = target.attacking
+            && target
+                .entity
+                .and_then(|e| creatures.get(e).ok())
+                .is_some_and(|(_, tf, c)| {
+                    flat(tf.translation - me.translation).length() - c.radius <= combat::MELEE_REACH
+                });
+        let target_fx = target.entity.and_then(|e| afflictions.get(e));
+        let near_within = |r: f32| {
+            let reach = (r - 0.5).max(0.0);
+            creatures
+                .iter()
+                .filter(|(_, tf, c)| {
+                    c.alive() && flat(tf.translation - me.translation).length() - c.radius <= reach
+                })
+                .count() as u32
+        };
+        let plan = plan_ability(
+            &state,
+            target_fx,
+            in_reach,
+            target.attacking || hunted,
+            near_within,
+            crowd,
+        );
+        // What the fight costs the run's kit: time in reach, and how much of it the bot held an
+        // ability for want of the resource, or had nothing to press.
+        if on_run_kit && in_reach && plan != Plan::Queued {
+            bot.stats.fight_s += dt;
+            match plan {
+                Plan::Pool(_) => bot.stats.starved_s += dt,
+                Plan::Idle => bot.stats.idle_s += dt,
+                _ => {}
+            }
+        }
+        // How long each foe stood against the hero from the first moment it was in reach, and how
+        // low hero health and resource dipped during the fight.
+        let hp_pct = (state.hp / state.max_hp.max(1.0) * 100.0).clamp(0.0, 100.0);
+        let cur = if in_reach { target.entity } else { None };
+        let start_sample = |entity| FightSample {
+            entity,
+            since: game_now,
+            low_hp_pct: hp_pct,
+            min_res: state.resource,
+        };
+        if let Some(f) = bot.stats.fight.as_mut() {
+            f.low_hp_pct = f.low_hp_pct.min(hp_pct);
+            f.min_res = f.min_res.min(state.resource);
+        }
+        match &bot.stats.fight {
+            Some(f) => match creatures.get(f.entity) {
+                Ok((_, _, c)) if !c.alive() => {
+                    info!(
+                        "bot: kill {:?} level {} in {:.1}s as {} (low_hp {:.0}%, min_res {:.0})",
+                        c.name,
+                        c.level,
+                        game_now - f.since,
+                        state.kit.id,
+                        f.low_hp_pct,
+                        f.min_res
+                    );
+                    bot.stats.fight = None;
+                }
+                Err(_) => bot.stats.fight = None,
+                Ok(_) if cur.is_some_and(|t| t != f.entity) => {
+                    bot.stats.fight = cur.map(start_sample);
+                }
+                Ok(_) => {}
+            },
+            None => bot.stats.fight = cur.map(start_sample),
+        }
+        if let Plan::Press(i) = plan {
+            let def = state.abilities[i].def;
+            if let Some(r) = def.radius {
+                info!("bot: presses {} ({} near)", def.name, near_within(r));
+            } else {
+                info!("bot: presses {}", def.name);
+            }
+            state.abilities[i].pressed = true;
+        }
+    }
+
+    // Rest when hurt and nothing is on the hero.
+    if !hunted && state.hp < state.max_hp * 0.65 {
+        bot.resting = true;
+    }
+    if bot.resting {
+        if hunted {
+            bot.resting = false;
+        } else if state.hp >= state.max_hp * 0.95 {
+            bot.resting = false;
+            // Yield one calm frame so `autocraft` can gather/brew before the next pull.
+            return;
+        } else {
+            bot.say("rests".into());
+            target.attacking = false;
+            order.0 = None;
+            return;
+        }
+    }
+
+    // Busy: walking to someone, a shop about to open, or in a fight.
+    if talk.0.is_some() || dialog.trade.is_some() {
+        return;
+    }
+    let fighting = target
+        .entity
+        .filter(|_| target.attacking)
+        .and_then(|e| creatures.get(e).ok())
+        .is_some_and(|(_, _, c)| c.alive());
+    if fighting {
+        return;
+    }
+
+    // Loot what lies near through the stock loot window: open it, look, then take everything
+    // with the window's own requests and close it (timed in game seconds so speed does not drift).
+    if loot_window(&mut bot, &looting, &mut requests, &mut shots, now, game_now) {
+        return;
+    }
+    if looting.walk_to.is_some() {
+        return;
+    }
+
+    // A pack nearly full of junk goes to the nearest vendor: sell every grey item, then move on.
+    let free = (PACK_FIRST..SLOTS as u8)
+        .filter(|s| purse.inv.get(*s).is_none())
+        .count();
+    let junk: Vec<u64> = purse
+        .inv
+        .items()
+        .filter(|(slot, st)| {
+            *slot >= PACK_FIRST
+                && zone
+                    .item(st.entry)
+                    .is_some_and(|d| d.quality == 0 && d.sell_price > 0)
+        })
+        .map(|(_, st)| st.guid)
+        .collect();
+    // Worn gear half gone (or broken) wants an armorer.
+    let worn_out = purse.inv.equipped().any(|(_, st)| {
+        zone.item(st.entry)
+            .is_some_and(|d| d.max_durability > 0 && st.lost * 2 >= d.max_durability)
+    });
+    if !shop.is_open() {
+        bot.repair_asked = false;
+    }
+    // What mending everything worn or carried costs now.
+    let bill: u32 = super::durability::to_mend(&purse.inv, 0)
+        .iter()
+        .map(|(_, st)| super::durability::cost(tables.as_deref(), &zone, st))
+        .sum();
+    // A repair trip needs the purse to cover the bill, or junk to sell for it; a vendor refuses
+    // a bill the purse cannot pay, so a broke hero would walk back and forth for nothing.
+    let repair_trip = wants_repair_trip(worn_out, bill, purse.money, !junk.is_empty());
+    if shop.is_open() {
+        // Opening: the stock goes out next frame.
+        if shop.guid().is_none() {
+            return;
+        }
+        // Junk first, so the bill is paid from what it fetches.
+        if !junk.is_empty() {
+            bot.say(format!("sells {} junk", junk.len()));
+            if let Some(vendor) = shop.guid() {
+                for g in junk {
+                    sales.0.push(ClientCommand::SellItem {
+                        vendor,
+                        item_guid: g,
+                        count: 0,
+                    });
+                }
+            }
+            return;
+        }
+        let repairs = shop
+            .npc()
+            .and_then(|n| zone.vendor(n))
+            .is_some_and(|v| v.repair);
+        if repairs && bill > 0 && !bot.repair_asked {
+            bot.repair_asked = true;
+            if bill > purse.money {
+                bot.say(format!(
+                    "cannot pay the repair bill ({} of {})",
+                    super::loot::coins(purse.money),
+                    super::loot::coins(bill)
+                ));
+            } else {
+                bot.say(format!(
+                    "repairs (bill {}, purse {})",
+                    super::loot::coins(bill),
+                    super::loot::coins(purse.money)
+                ));
+                if let Some(vendor) = shop.guid() {
+                    sales.0.push(ClientCommand::RepairItem {
+                        vendor,
+                        item_guid: 0,
+                    });
+                }
+            }
+            return;
+        }
+    } else if (free <= BOT_SELL_AT && !junk.is_empty()) || repair_trip {
+        let vendor = npcs
+            .iter()
+            .filter(|(_, n, _)| {
+                zone.vendor(n.entry)
+                    .is_some_and(|v| v.repair || !repair_trip)
+                    && dialog::options(&quests, &skills, n.entry).is_empty()
+            })
+            .map(|(e, _, tf)| (e, flat(tf.translation - me.translation).length()))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((e, _)) = vendor {
+            bot.say(if repair_trip {
+                "takes its worn gear to an armorer".into()
+            } else {
+                "takes its junk to a vendor".into()
+            });
+            talk.0 = Some(e);
+            return;
+        }
+    }
+    let corpse = corpses
+        .iter()
+        .map(|(e, tf)| (e, flat(tf.translation - me.translation).length()))
+        .filter(|(_, d)| *d < BOT_LOOT_RANGE)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((e, _)) = corpse {
+        looting.go(e, false);
+        return;
+    }
+
+    let person = |entry: u32| {
+        npcs.iter()
+            .find(|(_, n, _)| n.entry == entry)
+            .map(|(e, ..)| e)
+    };
+    // Hand in what is ready.
+    let ready = quests
+        .active()
+        .find(|q| quests.ready(q, &skills))
+        .map(|q| (q.ender, q.title.clone()));
+    if let Some((ender, title)) = ready {
+        if let Some(e) = person(ender) {
+            bot.say(format!("hands in {title}"));
+            talk.0 = Some(e);
+            return;
+        }
+    }
+    // Take what is offered.
+    let offer = quests
+        .book
+        .quest
+        .iter()
+        .find(|q| quests.available(q) && person(q.giver).is_some())
+        .map(|q| (q.giver, q.title.clone()));
+    if let Some((giver, title)) = offer {
+        if let Some(e) = person(giver) {
+            bot.say(format!("goes to take {title}"));
+            talk.0 = Some(e);
+            return;
+        }
+    }
+    // Work on the first objective still open.
+    let mut want: Option<Vec<u32>> = None;
+    let mut doing = String::new();
+    'quests: for q in quests.active() {
+        for (i, o) in q.objective.iter().enumerate() {
+            let have = quests.have(q, i, &skills);
+            if have >= o.need() {
+                continue;
+            }
+            want = Some(o.foes().to_vec());
+            doing = format!("works on {}: {}", q.title, o.describe(have));
+            break 'quests;
+        }
+    }
+    let Some(foes) = want else { return };
+    bot.say(doing);
+    // A kit swap waits for the hero to be out of combat: take no new foe until it has.
+    if state.kit.id != want_kit {
+        bot.say(format!("waits to swap kit to {want_kit}"));
+        return;
+    }
+    // The nearest fitting foe; for a crowd, a small cluster (enough for the objective, not a
+    // lethal mob pile), otherwise prefer isolated targets over dense packs.
+    let pick = creatures
+        .iter()
+        .filter(|(_, _, c)| c.alive() && (foes.is_empty() || foes.contains(&c.entry)))
+        .map(|(e, tf, _)| {
+            let d = flat(tf.translation - me.translation).length();
+            let nearby = creatures
+                .iter()
+                .filter(|(_, o, c)| {
+                    c.alive() && flat(o.translation - tf.translation).length() < 9.0
+                })
+                .count() as u32;
+            let score = if let Some(need) = crowd {
+                if nearby >= need && nearby <= need + 1 {
+                    d - 50.0
+                } else if nearby >= need {
+                    d - 20.0 + (nearby - need) as f32 * 15.0
+                } else {
+                    d
+                }
+            } else {
+                d + nearby.saturating_sub(1) as f32 * 12.0
+            };
+            (e, score)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((e, _)) = pick {
+        if !shop.is_open() {
+            if let Ok((_, _, c)) = creatures.get(e) {
+                if is_named_or_elite(&zone, c) {
+                    try_drink_elixir(
+                        &c.name,
+                        &state,
+                        &purse.inv,
+                        &cooldowns,
+                        &mut use_reqs,
+                        &mut bot,
+                    );
+                }
+            }
+        }
+        target.engage(e);
+        order.0 = None;
+    }
+}
+
+fn describe(a: &Action) -> String {
+    match a {
+        Action::Show(p) => format!("{p:?}"),
+        Action::Accept(id) => format!("Accept {id}"),
+        Action::Complete(id) => format!("Complete {id}"),
+        Action::Trade => "Browse goods".into(),
+        Action::Close => "Goodbye".into(),
+    }
+}
+
+/// Stands the hero beside each quest person in turn and takes a picture.
+#[allow(clippy::too_many_arguments)]
+fn tour(
+    real: Res<Time<Real>>,
+    loading: Res<benilla_app::host::LoadingScreen>,
+    world: WorldPoint,
+    quests: Res<Quests>,
+    mut shots: ResMut<Shots>,
+    mut step: Local<Option<(usize, f32)>>,
+    mut hero: Query<&mut Transform, With<Hero>>,
+    npcs: Query<(&Transform, &Npc), Without<Hero>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if loading.covering() {
+        return;
+    }
+    let now = real.elapsed_secs();
+    let mut people: Vec<u32> = quests.book.quest_npcs().collect();
+    people.sort_unstable();
+    people.dedup();
+    let (i, since) = step.get_or_insert((0, now + 4.0));
+    if now < *since {
+        return;
+    }
+    let Some(&entry) = people.get(*i) else {
+        exit.write(AppExit::Success);
+        return;
+    };
+    let Some((tf, npc)) = npcs.iter().find(|(_, n)| n.entry == entry) else {
+        if now > *since + 8.0 {
+            warn!("tour: {entry} not spawned");
+            *i += 1;
+            *since = now;
+        }
+        return;
+    };
+    let Ok(mut me) = hero.single_mut() else {
+        return;
+    };
+    let spot = tf.translation + Vec3::new(3.0, 0.0, 3.0);
+    if flat(me.translation - spot).length() > 0.5 {
+        me.translation = spot;
+        *since = now;
+        return;
+    }
+    if now - *since < 4.0 {
+        return;
+    }
+    let feet = tf.translation;
+    info!(
+        "tour: {} ({entry}) at wow [{:.1}, {:.1}, {:.2}]: indoors={} terrain={:?}",
+        npc.name,
+        -feet.z,
+        -feet.x,
+        feet.y,
+        world.indoors_at(feet),
+        world.terrain_height_under(feet),
+    );
+    shots.ask(now, 0.0, &format!("tour-{entry}"));
+    *i += 1;
+    *since = now + 1.0;
+}
+
+fn shoot_and_exit(
+    time: Res<Time<Real>>,
+    mut commands: Commands,
+    mut fired_at: Local<Option<f32>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let at = env_f32("HEARTHMOOR_SHOT_AT").unwrap_or(30.0);
+    match *fired_at {
+        None if time.elapsed_secs() >= at => {
+            let path = std::env::var("HEARTHMOOR_SHOT").unwrap_or_default();
+            info!("hearthmoor: writing {path}");
+            commands
+                .spawn(Screenshot::primary_window())
+                .observe(save_to_disk(path));
+            *fired_at = Some(time.elapsed_secs());
+        }
+        Some(t) if time.elapsed_secs() >= t + 2.0 => {
+            exit.write(AppExit::Success);
+        }
+        _ => {}
+    }
+}
+
+// ---- The craft bot: HEARTHMOOR_AUTOCRAFT mines, smelts, smiths, wears and sells. ----
+
+/// Ore and bars in the pack worth a walk to the stations from afar.
+const CRAFT_BATCH: u32 = 8;
+/// Ore and bars worth smelting and smithing when the hero is already near the stations.
+const CRAFT_NEAR_BATCH: u32 = 2;
+/// Yards from a station that count as near it.
+const STATION_NEAR: f32 = 45.0;
+/// How far, yards, the bot leaves its quest for a node, and how far it looks when it has no quest.
+const MINE_REACH_QUEST: f32 = 45.0;
+const MINE_REACH_ALONE: f32 = 400.0;
+/// Spare pieces in the pack that are worth a trip to a vendor.
+const SPARE_SELL_AT: usize = 4;
+/// Free pack slots at or under which any spare piece is sold.
+const PACK_TIGHT: usize = 1;
+/// Game seconds an errand may take before the bot gives it up.
+const ERRAND_LIMIT_S: f32 = 60.0;
+/// Game seconds a node the bot gave up on stays off its list (shorter when a mob chased it).
+const SKIP_VEIN_S: f32 = 90.0;
+const SKIP_AGGRO_S: f32 = 20.0;
+/// Yards around a gathering node within which live creatures count as guarding it.
+const NODE_GUARD_RADIUS: f32 = 10.0;
+/// Minimum healing potions kept in the pack before preferring elixirs (and never sold below).
+const KEEP_HEAL_POTIONS: u32 = 2;
+/// Minimum of each elixir kept in the pack for named/elite fights (and never sold below).
+const KEEP_ELIXIRS: u32 = 1;
+/// The skill level pairs the bot reports reaching, in the order the CSV lists them.
+const MILESTONES: [(Skill, u32); 8] = [
+    (Skill::Mining, 5),
+    (Skill::Mining, 10),
+    (Skill::Blacksmithing, 5),
+    (Skill::Blacksmithing, 10),
+    (Skill::Herbalism, 5),
+    (Skill::Herbalism, 10),
+    (Skill::Alchemy, 5),
+    (Skill::Alchemy, 10),
+];
+
+/// What the craft bot does next, by priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CraftStep {
+    /// Walk to a vendor that stocks the pick and buy one.
+    BuyPick,
+    /// Alone and short of the pick's price: fight and loot for the copper.
+    Earn,
+    /// Brew potions or elixirs anywhere (no station needed).
+    Brew,
+    /// Walk to a vendor that stocks Empty Vials (Brother Danil) and buy a stack.
+    BuyVials,
+    /// Walk to a vendor and sell the spare pieces and junk.
+    Sell,
+    /// Smith the best recipe at the Anvil.
+    Smith,
+    /// Mend the worn gear at the Anvil with bars (after a death), when the bars and the skill allow.
+    Repair,
+    /// Smelt ore at the Forge.
+    Smelt,
+    /// Gather the nearest usable node (vein or herb).
+    Gather,
+    /// Nothing worth leaving the quest for.
+    Idle,
+}
+
+/// What the choice of a [`CraftStep`] reads, apart from the world.
+#[derive(Clone, Debug, Default)]
+struct CraftView {
+    /// The quest bot is playing, so copper comes from its quests and the bot does not hunt.
+    quest_mode: bool,
+    has_pick: bool,
+    money: u32,
+    /// Copper the pick costs at the vendor.
+    pick_price: u32,
+    /// A vendor with the pick in stock and nothing else to say stands in the zone.
+    pick_vendor: bool,
+    /// Empty Vials currently in the pack.
+    vials: u32,
+    /// Copper one lot of Empty Vials costs at the vendor.
+    vial_price: u32,
+    /// A vendor with Empty Vials in stock and nothing else to say stands in the zone.
+    vial_vendor: bool,
+    /// How many Alchemy brews the pack's current herbs can make (ignoring Empty Vials).
+    herbs_for_brews: u32,
+    /// An Alchemy recipe the current herbs, vials, level and pack space allow right now.
+    brewable: bool,
+    /// Any such vendor buys.
+    vendor: bool,
+    /// Spare pieces and junk a vendor pays for, and what it pays.
+    spare_count: usize,
+    spare_value: u32,
+    ore: u32,
+    bars: u32,
+    /// A recipe the bars and the level allow.
+    smithable: bool,
+    /// Worn gear needs mending and the bars and the Blacksmithing level allow it at the Anvil.
+    repairable: bool,
+    free_slots: usize,
+    /// The zone has a Forge and an Anvil.
+    stations: bool,
+    near_stations: bool,
+    /// A Mining vein within the bot's reach, not given up on.
+    vein_in_reach: bool,
+    /// A wild herb within the bot's reach, not given up on (needs no tool).
+    herb_in_reach: bool,
+}
+
+/// The next thing for the bot to do, by priority: a pick first (gathering herbs along the quest
+/// path while waiting to afford it), then brewing anywhere once reagents and vials are in hand,
+/// then selling spares, then buying Empty Vials when herbs await brewing, then the stations once
+/// the load is worth the walk (or the hero stands by them), then the nearest vein or herb.
+fn choose_step(v: &CraftView) -> CraftStep {
+    if v.stations && v.repairable {
+        return CraftStep::Repair;
+    }
+    if !v.has_pick {
+        if v.pick_vendor && v.money >= v.pick_price {
+            return CraftStep::BuyPick;
+        }
+        if v.pick_vendor && v.spare_count > 0 && v.money + v.spare_value >= v.pick_price {
+            return CraftStep::Sell;
+        }
+        if !v.quest_mode {
+            return CraftStep::Earn;
+        }
+        if v.brewable {
+            return CraftStep::Brew;
+        }
+        return if v.herb_in_reach && v.free_slots > 0 {
+            CraftStep::Gather
+        } else {
+            CraftStep::Idle
+        };
+    }
+    if v.brewable {
+        return CraftStep::Brew;
+    }
+    if v.vendor
+        && v.spare_count > 0
+        && (v.spare_count >= SPARE_SELL_AT || v.free_slots <= PACK_TIGHT)
+    {
+        return CraftStep::Sell;
+    }
+    if v.vial_vendor && v.herbs_for_brews > 0 && v.vials == 0 && v.free_slots > 0 {
+        if v.money >= v.vial_price {
+            return CraftStep::BuyVials;
+        }
+        if v.vendor && v.spare_count > 0 && v.money + v.spare_value >= v.vial_price {
+            return CraftStep::Sell;
+        }
+    }
+    let load = v.ore + v.bars;
+    let worth =
+        load >= if v.near_stations {
+            CRAFT_NEAR_BATCH
+        } else {
+            CRAFT_BATCH
+        } || (load > 0 && (v.free_slots <= PACK_TIGHT || (!v.vein_in_reach && !v.herb_in_reach)));
+    if v.stations && worth {
+        if v.ore > 0 {
+            return CraftStep::Smelt;
+        }
+        if v.smithable {
+            return CraftStep::Smith;
+        }
+    }
+    if (v.vein_in_reach || v.herb_in_reach) && v.free_slots > 0 {
+        return CraftStep::Gather;
+    }
+    CraftStep::Idle
+}
+
+/// Copper Bars a recipe eats.
+fn bars_needed(r: &RecipeDef) -> u32 {
+    r.inputs
+        .iter()
+        .filter(|i| i.item == "copper_bar")
+        .map(|i| i.count)
+        .sum()
+}
+
+/// The Blacksmithing recipe to smith with `bars` at `level`: the best XP per bar among those known,
+/// open at the level and paid for by the bars (the higher level on a tie).
+fn best_smith<'a>(
+    book: &'a RecipeBook,
+    known: &KnownRecipes,
+    level: u32,
+    bars: u32,
+) -> Option<&'a RecipeDef> {
+    let per_bar = |r: &RecipeDef| r.xp / bars_needed(r).max(1) as f32;
+    book.recipe
+        .iter()
+        .filter(|r| {
+            r.skill == "blacksmithing"
+                && r.station == Some(craft::StationKind::Anvil)
+                && known.knows(&r.key)
+                && r.level <= level
+                && (1..=bars).contains(&bars_needed(r))
+                && r.inputs.iter().all(|i| i.item == "copper_bar")
+        })
+        .max_by(|a, b| {
+            per_bar(a)
+                .total_cmp(&per_bar(b))
+                .then(a.level.cmp(&b.level))
+        })
+}
+
+/// Whether `r` outputs a healing consumable (e.g. Minor Healing Potion).
+fn is_healing_recipe(book: &RecipeBook, r: &RecipeDef) -> bool {
+    book.item_entry(&r.output.item)
+        .and_then(|e| super::consume::book().by_client_item(e))
+        .is_some_and(|c| matches!(c.effect, super::consume::ConsumableEffect::Heal { .. }))
+}
+
+/// Total healing potions currently carried in the backpack.
+fn heal_potions_in_pack(inv: &Inventory) -> u32 {
+    let catalog = super::consume::book();
+    inv.items()
+        .filter(|(slot, _)| *slot >= PACK_FIRST)
+        .filter(|(_, st)| {
+            catalog
+                .by_client_item(st.entry)
+                .is_some_and(|c| matches!(c.effect, super::consume::ConsumableEffect::Heal { .. }))
+        })
+        .map(|(_, st)| st.count)
+        .sum()
+}
+
+/// Total elixirs (any buff consumable) currently carried in the backpack.
+fn elixirs_in_pack(inv: &Inventory) -> u32 {
+    let catalog = super::consume::book();
+    inv.items()
+        .filter(|(slot, _)| *slot >= PACK_FIRST)
+        .filter(|(_, st)| {
+            catalog
+                .by_client_item(st.entry)
+                .is_some_and(|c| matches!(c.effect, super::consume::ConsumableEffect::Buff { .. }))
+        })
+        .map(|(_, st)| st.count)
+        .sum()
+}
+
+/// How many Silverleaf a recipe eats (the shared reagent across starter alchemy recipes).
+fn silverleaf_cost(r: &RecipeDef) -> u32 {
+    r.inputs
+        .iter()
+        .filter(|i| i.item == "silverleaf")
+        .map(|i| i.count)
+        .sum()
+}
+
+/// The best station-less Alchemy recipe craftable right now: healing potions first until the pack
+/// holds [`KEEP_HEAL_POTIONS`], then single-Silverleaf elixirs (e.g. Lion's Strength), then one
+/// backup elixir if none is carried yet, then extra healing potions, and double-Silverleaf elixirs
+/// last so scarce Silverleaf is not spent twice when Peacebloom or Earthroot can pair with it.
+fn best_brew<'a>(
+    book: &'a RecipeBook,
+    known: &KnownRecipes,
+    level: u32,
+    inv: &Inventory,
+    defs: &[super::data::ItemDef],
+) -> Option<&'a RecipeDef> {
+    let need_heal = heal_potions_in_pack(inv) < KEEP_HEAL_POTIONS;
+    let need_any_elixir = elixirs_in_pack(inv) == 0;
+    let count_in_inv = |k: &str| book.item_entry(k).map_or(0, |e| craft::pack_count(inv, e));
+    let tier = |r: &RecipeDef| -> u8 {
+        let heal = is_healing_recipe(book, r);
+        if need_heal {
+            if heal {
+                4
+            } else if silverleaf_cost(r) <= 1 {
+                3
+            } else {
+                1
+            }
+        } else if !heal && silverleaf_cost(r) <= 1 {
+            4
+        } else if !heal && need_any_elixir {
+            3
+        } else if heal {
+            2
+        } else {
+            1
+        }
+    };
+    book.recipe
+        .iter()
+        .filter(|r| {
+            r.skill == "alchemy"
+                && r.station.is_none()
+                && known.knows(&r.key)
+                && r.level <= level
+                && craft::can_craft(
+                    r,
+                    true,
+                    level,
+                    None,
+                    count_in_inv,
+                    craft::has_pack_room(book, r, inv, defs),
+                )
+                .is_ok()
+        })
+        .max_by(|a, b| {
+            tier(a)
+                .cmp(&tier(b))
+                .then(a.xp.total_cmp(&b.xp))
+                .then(a.level.cmp(&b.level))
+                .then(a.key.cmp(&b.key))
+        })
+}
+
+/// How many station-less Alchemy brews the pack's current herbs can make (ignoring Empty Vials).
+fn brews_from_herbs(book: &RecipeBook, known: &KnownRecipes, level: u32, inv: &Inventory) -> u32 {
+    let mut herbs: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+    let mut recipes: Vec<&RecipeDef> = book
+        .recipe
+        .iter()
+        .filter(|r| {
+            r.skill == "alchemy" && r.station.is_none() && known.knows(&r.key) && r.level <= level
+        })
+        .collect();
+    for r in &recipes {
+        for input in &r.inputs {
+            if input.item != "empty_vial" {
+                herbs.entry(input.item.as_str()).or_insert_with(|| {
+                    book.item_entry(&input.item)
+                        .map_or(0, |e| craft::pack_count(inv, e))
+                });
+            }
+        }
+    }
+    let mut heal_have = heal_potions_in_pack(inv);
+    let mut count = 0;
+    loop {
+        let need_heal = heal_have < KEEP_HEAL_POTIONS;
+        recipes.sort_by(|a, b| {
+            let ta = if need_heal {
+                u8::from(is_healing_recipe(book, a))
+            } else {
+                u8::from(!is_healing_recipe(book, a))
+            };
+            let tb = if need_heal {
+                u8::from(is_healing_recipe(book, b))
+            } else {
+                u8::from(!is_healing_recipe(book, b))
+            };
+            tb.cmp(&ta)
+                .then(b.xp.total_cmp(&a.xp))
+                .then(b.level.cmp(&a.level))
+        });
+        let picked = recipes.iter().copied().find(|r| {
+            r.inputs
+                .iter()
+                .filter(|i| i.item != "empty_vial")
+                .all(|i| herbs.get(i.item.as_str()).copied().unwrap_or(0) >= i.count)
+        });
+        let Some(r) = picked else {
+            break;
+        };
+        for input in &r.inputs {
+            if input.item != "empty_vial" {
+                if let Some(have) = herbs.get_mut(input.item.as_str()) {
+                    *have -= input.count;
+                }
+            }
+        }
+        if is_healing_recipe(book, r) {
+            heal_have += r.output.count;
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Item entries the book's Blacksmithing recipes make.
+fn crafted_entries(book: &RecipeBook) -> Vec<u32> {
+    book.recipe
+        .iter()
+        .filter(|r| r.skill == "blacksmithing")
+        .filter_map(|r| book.item_entry(&r.output.item))
+        .collect()
+}
+
+/// The pack's spare items a vendor buys, as `(guid, sell_count, copper)`: grey junk, crafted
+/// blacksmithing pieces beyond the one kept to wear (a kind already worn keeps none), replaced
+/// gear previously worn (now unequipped in the pack), healing potions beyond
+/// [`KEEP_HEAL_POTIONS`], and elixirs beyond [`KEEP_ELIXIRS`] of each kind. `sell_count == 0`
+/// sells the whole stack.
+fn spare_items(
+    inv: &Inventory,
+    zone: &Zone,
+    crafted: &[u32],
+    worn_ever: &std::collections::HashSet<u32>,
+) -> Vec<(u64, u8, u32)> {
+    let mut kept: std::collections::HashSet<u32> = inv
+        .equipped()
+        .map(|(_, st)| st.entry)
+        .filter(|e| crafted.contains(e))
+        .collect();
+    let worn = kept.clone();
+    let catalog = super::consume::book();
+    let mut kept_heal = 0u32;
+    let mut kept_elixir: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for (_, st) in inv.items().filter(|(slot, _)| *slot >= PACK_FIRST) {
+        let Some(d) = zone.item(st.entry).filter(|d| d.sell_price > 0) else {
+            continue;
+        };
+        if crafted.contains(&st.entry) {
+            if worn.contains(&st.entry) || !kept.insert(st.entry) {
+                out.push((st.guid, 0, d.sell_price.saturating_mul(st.count)));
+            }
+        } else if let Some(c) = catalog.by_client_item(st.entry) {
+            let keep = match c.effect {
+                super::consume::ConsumableEffect::Heal { .. } => {
+                    let rem = KEEP_HEAL_POTIONS.saturating_sub(kept_heal);
+                    let take = st.count.min(rem);
+                    kept_heal += take;
+                    take
+                }
+                super::consume::ConsumableEffect::Buff { .. } => {
+                    let already = kept_elixir.entry(st.entry).or_insert(0);
+                    let rem = KEEP_ELIXIRS.saturating_sub(*already);
+                    let take = st.count.min(rem);
+                    *already += take;
+                    take
+                }
+            };
+            let sell_n = st.count.saturating_sub(keep);
+            if sell_n > 0 {
+                let count = if sell_n == st.count { 0 } else { sell_n as u8 };
+                out.push((st.guid, count, d.sell_price.saturating_mul(sell_n)));
+            }
+        } else if d.quality == 0
+            || (d.inventory_type != 0
+                && !(d.class == 2 && d.subclass == 14)
+                && worn_ever.contains(&st.entry))
+        {
+            out.push((st.guid, 0, d.sell_price.saturating_mul(st.count)));
+        }
+    }
+    out
+}
+
+/// Whether the quest bot is between steps: nothing fought, looted, said, walked to or rested for.
+#[derive(Clone, Copy, Debug, Default)]
+struct Calm {
+    attacking: bool,
+    talking: bool,
+    window: bool,
+    looting: bool,
+    corpse: bool,
+    hunted: bool,
+    walking: bool,
+    resting: bool,
+    hurt: bool,
+}
+
+impl Calm {
+    fn idle(&self) -> bool {
+        !(self.attacking
+            || self.talking
+            || self.window
+            || self.looting
+            || self.corpse
+            || self.hunted
+            || self.walking
+            || self.resting
+            || self.hurt)
+    }
+}
+
+/// The skill levels the bot reports, each once.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Milestones {
+    at: [Option<f64>; MILESTONES.len()],
+}
+
+impl Milestones {
+    /// Records `clock` against each milestone `level_of` now meets; the indexes newly reached.
+    fn observe(&mut self, clock: f64, level_of: impl Fn(Skill) -> u32) -> Vec<usize> {
+        let mut reached = Vec::new();
+        for (i, (skill, level)) in MILESTONES.iter().enumerate() {
+            if self.at[i].is_none() && level_of(*skill) >= *level {
+                self.at[i] = Some(clock);
+                reached.push(i);
+            }
+        }
+        reached
+    }
+}
+
+/// What the craft bot did, for the log and the balance CSV.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct CraftReport {
+    ore_mined: u32,
+    veins_mined: u32,
+    herbs_gathered: u32,
+    bars_smelted: u32,
+    items_crafted: u32,
+    items_equipped: u32,
+    potions_brewed: u32,
+    potions_drunk: u32,
+    pick_bought_s: Option<f64>,
+    milestones: Milestones,
+}
+
+/// One errand: what it is, whom or what it is for, and its timers.
+#[derive(Clone, Copy, Debug)]
+struct Errand {
+    step: CraftStep,
+    /// The vein, the station or the vendor.
+    target: Option<Entity>,
+    /// The vendor's creature entry, for a purchase that needs one stock.
+    npc: Option<u32>,
+    since: f32,
+    /// When the hero was last sent to the target.
+    sent: f32,
+    tries: u8,
+    asked_buy: bool,
+    /// Empty Vials carried before a `BuyVials` purchase, to detect when the buy lands.
+    vials_before: u32,
+    /// When the sales were asked for.
+    asked_sell: Option<f32>,
+}
+
+/// The craft bot's state.
+#[derive(Resource, Default)]
+pub(super) struct CraftBot {
+    /// The quest bot is playing too.
+    quest_mode: bool,
+    /// Game seconds at which the run's clock started: the world loaded, the hero standing in it.
+    start: Option<f64>,
+    errand: Option<Errand>,
+    report: CraftReport,
+    /// Item entries the Blacksmithing recipes make, and the kinds of them worn so far.
+    crafted: Vec<u32>,
+    worn: std::collections::HashSet<u32>,
+    /// All gear entries ever seen equipped on the hero, so replaced starter/quest gear sells.
+    worn_ever: std::collections::HashSet<u32>,
+    /// Veins given up on, until the game second.
+    skip: Vec<(Entity, f32)>,
+    /// No station stands in the zone: smelting and smithing are off.
+    no_stations: bool,
+    resting: bool,
+    said: String,
+}
+
+impl CraftBot {
+    fn new(quest_mode: bool) -> Self {
+        Self {
+            quest_mode,
+            ..default()
+        }
+    }
+
+    fn say(&mut self, what: String) {
+        if self.said != what {
+            info!("bot: craft: {what}");
+            self.said = what;
+        }
+    }
+}
+
+/// What the craft bot reads and drives.
+#[derive(SystemParam)]
+struct CraftCx<'w, 's> {
+    time: Res<'w, Time>,
+    loading: Res<'w, benilla_app::host::LoadingScreen>,
+    zone: Res<'w, Zone>,
+    skills: Res<'w, Skills>,
+    known: Res<'w, KnownRecipes>,
+    quests: Res<'w, Quests>,
+    state: Res<'w, HeroState>,
+    link: Option<Res<'w, OfflineLink>>,
+    belongings: ResMut<'w, Belongings>,
+    chronicle: ResMut<'w, Chronicle>,
+    gather: ResMut<'w, Gathering>,
+    panel: ResMut<'w, CraftPanel>,
+    target: ResMut<'w, Target>,
+    order: ResMut<'w, MoveOrder>,
+    talk: ResMut<'w, TalkOrder>,
+    dialog: ResMut<'w, Dialog>,
+    looting: ResMut<'w, Looting>,
+    loot_requests: ResMut<'w, LootRequests>,
+    shop: Res<'w, Shop>,
+    sales: ResMut<'w, VendorRequests>,
+    cooldowns: Res<'w, super::consume::ConsumeCooldowns>,
+    use_reqs: ResMut<'w, super::consume::ConsumeRequests>,
+    craft_events: MessageWriter<'w, CraftEvent>,
+    tables: Option<Res<'w, RepairTables>>,
+    gather_events: MessageReader<'w, 's, GatherEvent>,
+    hero: Query<'w, 's, (Entity, &'static Transform), With<Hero>>,
+    nodes: Query<'w, 's, (Entity, &'static Transform, &'static GatherNode), Without<Hero>>,
+    stations: Query<'w, 's, (Entity, &'static Transform, &'static CraftingStation), Without<Hero>>,
+    npcs: Query<'w, 's, (Entity, &'static Npc, &'static Transform), Without<Hero>>,
+    creatures: Query<'w, 's, (Entity, &'static Transform, &'static Creature), Without<Hero>>,
+    corpses: Corpses<'w, 's>,
+}
+
+/// How an errand stands after its frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Progress {
+    Active,
+    Done,
+    /// Given up, and why: whatever it was for stays as it was.
+    Abort(&'static str),
+}
+
+/// The mining, smelting and smithing bot. Each frame it counts what the gathering swing brought,
+/// reports skill milestones, and either carries on its errand or picks the next from
+/// [`choose_step`]. With the quest bot it starts an errand only between that bot's steps and
+/// holds the quest bot still while one runs; alone it also fights and loots for its first pick.
+fn autocraft(
+    mut cx: CraftCx,
+    mut bot: ResMut<Bot>,
+    mut craft: ResMut<CraftBot>,
+    mut shots: ResMut<Shots>,
+    real: Res<Time<Real>>,
+) {
+    let gathered: Vec<(String, u32)> = cx
+        .gather_events
+        .read()
+        .map(|e| (e.skill.clone(), e.count))
+        .collect();
+    if cx.loading.covering() {
+        return;
+    }
+    let Ok((_, hero_tf)) = cx.hero.single() else {
+        return;
+    };
+    let me = hero_tf.translation;
+    let game_now = cx.time.elapsed_secs();
+    let clock_now = cx.time.elapsed_secs_f64();
+    let clock = clock_now - *craft.start.get_or_insert(clock_now);
+    for (skill, count) in &gathered {
+        match skill.as_str() {
+            "mining" => {
+                craft.report.veins_mined += 1;
+                craft.report.ore_mined += *count;
+            }
+            "herbalism" => {
+                craft.report.herbs_gathered += *count;
+            }
+            _ => {}
+        }
+    }
+    if craft.crafted.is_empty() {
+        craft.crafted = crafted_entries(craft::book());
+    }
+
+    // Milestones, worn pieces, the pick.
+    let levels = cx.skills.levels();
+    for i in craft.report.milestones.observe(clock, levels) {
+        let (skill, level) = MILESTONES[i];
+        info!(
+            "bot: milestone {} {level} at {clock:.0} game s ({} ore mined from {} veins, {} herbs gathered, {} bars smelted, {} pieces crafted, {} potions brewed)",
+            skill.name(),
+            craft.report.ore_mined,
+            craft.report.veins_mined,
+            craft.report.herbs_gathered,
+            craft.report.bars_smelted,
+            craft.report.items_crafted,
+            craft.report.potions_brewed
+        );
+    }
+    for (_, st) in cx.belongings.inv.equipped() {
+        craft.worn_ever.insert(st.entry);
+    }
+    let worn_now: Vec<u32> = cx
+        .belongings
+        .inv
+        .equipped()
+        .map(|(_, st)| st.entry)
+        .filter(|e| craft.crafted.contains(e))
+        .collect();
+    for e in worn_now {
+        if craft.worn.insert(e) {
+            let name = cx.zone.item(e).map_or("a piece", |d| d.name.as_str());
+            info!("bot: craft: wears {name} it made");
+        }
+    }
+    craft.report.items_equipped = craft.worn.len() as u32;
+    let pick = gather::book().item_entry("mining_pick").unwrap_or(0);
+    let has_pick = gather::has_tool(&cx.belongings.inv, pick);
+    if has_pick && craft.report.pick_bought_s.is_none() {
+        craft.report.pick_bought_s = Some(clock);
+        info!("bot: craft: has the Mining Pick at {clock:.0} game s");
+    }
+
+    if cx.state.dead() {
+        end_errand(&mut cx, &mut craft, &mut bot, Some("the hero is dead"));
+        return;
+    }
+    craft.skip.retain(|(_, until)| *until > game_now);
+
+    let hunted = cx
+        .creatures
+        .iter()
+        .any(|(_, _, c)| c.alive() && c.mode == Mode::Chase);
+    let hp_frac = cx.state.hp / cx.state.max_hp.max(1.0);
+
+    // An errand under way.
+    if let Some(mut errand) = craft.errand {
+        let progress = if hunted {
+            Progress::Abort("something chases the hero")
+        } else if hp_frac < 0.5 {
+            Progress::Abort("the hero is hurt")
+        } else {
+            run_errand(&mut cx, &mut craft, &mut errand, game_now, me)
+        };
+        match progress {
+            Progress::Active => {
+                craft.errand = Some(errand);
+                bot.craft_hold = true;
+                return;
+            }
+            Progress::Done => end_errand(&mut cx, &mut craft, &mut bot, None),
+            Progress::Abort(why) => end_errand(&mut cx, &mut craft, &mut bot, Some(why)),
+        }
+    }
+    bot.craft_hold = false;
+
+    // Between steps? With the quest bot, only then does the bot leave its quest.
+    let corpse = cx
+        .corpses
+        .iter()
+        .any(|(_, tf)| flat(tf.translation - me).length() < BOT_LOOT_RANGE);
+    let calm = Calm {
+        attacking: cx.target.attacking,
+        talking: cx.talk.0.is_some() || cx.dialog.open.is_some() || cx.dialog.trade.is_some(),
+        window: cx.looting.is_open(),
+        looting: cx.looting.walk_to.is_some(),
+        corpse,
+        hunted,
+        walking: cx.order.0.is_some(),
+        resting: if craft.quest_mode {
+            bot.resting
+        } else {
+            craft.resting
+        },
+        hurt: hp_frac < if craft.quest_mode { 0.7 } else { 0.5 },
+    };
+    let step = if calm.idle() {
+        choose_step(&craft_view(&cx, &craft, has_pick, pick, me))
+    } else if craft.quest_mode {
+        return;
+    } else {
+        CraftStep::Idle
+    };
+    match step {
+        CraftStep::Earn | CraftStep::Idle if !craft.quest_mode => {
+            let hunt = step == CraftStep::Earn;
+            fend_for_itself(
+                &mut cx,
+                &mut craft,
+                &mut bot,
+                &mut shots,
+                real.elapsed_secs(),
+                game_now,
+                me,
+                hunt,
+            );
+        }
+        CraftStep::Earn | CraftStep::Idle => {}
+        _ => {
+            if let Some(errand) = begin_errand(&mut cx, &mut craft, step, game_now, me) {
+                craft.say(format!("{:?}", errand.step));
+                craft.errand = Some(errand);
+                bot.craft_hold = true;
+            }
+        }
+    }
+}
+
+/// Everything [`choose_step`] reads, from the world.
+fn craft_view(cx: &CraftCx, craft: &CraftBot, has_pick: bool, pick: u32, me: Vec3) -> CraftView {
+    let book = craft::book();
+    let inv = &cx.belongings.inv;
+    let ore = book.item_entry("copper_ore").map_or(0, |e| inv.count_of(e));
+    let bars = book.item_entry("copper_bar").map_or(0, |e| inv.count_of(e));
+    let vial = book.item_entry("empty_vial").unwrap_or(0);
+    let vials = if vial != 0 {
+        craft::pack_count(inv, vial)
+    } else {
+        0
+    };
+    let vendors = vendors(cx);
+    let spare = spare_items(inv, &cx.zone, &craft.crafted, &craft.worn_ever);
+    let near = |kind: gather::StationKind| {
+        cx.stations.iter().any(|(_, tf, st)| {
+            st.kind == kind && flat(tf.translation - me).length() <= STATION_NEAR
+        })
+    };
+    let reach = if craft.quest_mode {
+        MINE_REACH_QUEST
+    } else {
+        MINE_REACH_ALONE
+    };
+    let smith_level = cx.skills.level(Skill::Blacksmithing);
+    let alch_level = cx.skills.level(Skill::Alchemy);
+    CraftView {
+        quest_mode: craft.quest_mode,
+        has_pick,
+        money: cx.belongings.money,
+        pick_price: cx.zone.item(pick).map_or(u32::MAX, |d| d.buy_price),
+        pick_vendor: vendors.iter().any(|v| v.sells_pick),
+        vials,
+        vial_price: cx.zone.item(vial).map_or(u32::MAX, |d| d.buy_price),
+        vial_vendor: vendors.iter().any(|v| v.sells_vial),
+        herbs_for_brews: brews_from_herbs(book, &cx.known, alch_level, inv),
+        brewable: best_brew(book, &cx.known, alch_level, inv, &cx.zone.0.item).is_some(),
+        vendor: !vendors.is_empty(),
+        spare_count: spare.len(),
+        spare_value: spare.iter().map(|(_, _, v)| *v).sum(),
+        ore,
+        bars,
+        smithable: best_smith(book, &cx.known, smith_level, bars).is_some(),
+        repairable: super::durability::anvil_ready(
+            super::durability::rules(),
+            cx.tables.as_deref(),
+            &cx.zone,
+            inv,
+            smith_level,
+        ),
+        free_slots: (PACK_FIRST..SLOTS as u8)
+            .filter(|s| inv.get(*s).is_none())
+            .count(),
+        stations: !craft.no_stations
+            && cx
+                .stations
+                .iter()
+                .any(|(_, _, s)| s.kind == gather::StationKind::Forge)
+            && cx
+                .stations
+                .iter()
+                .any(|(_, _, s)| s.kind == gather::StationKind::Anvil),
+        near_stations: near(gather::StationKind::Forge) || near(gather::StationKind::Anvil),
+        vein_in_reach: nearest_node(cx, craft, me, reach, cx.time.elapsed_secs(), Some("mining"))
+            .is_some(),
+        herb_in_reach: nearest_node(
+            cx,
+            craft,
+            me,
+            reach,
+            cx.time.elapsed_secs(),
+            Some("herbalism"),
+        )
+        .is_some(),
+    }
+}
+
+/// Whether the hero has whatever tool `node` requires (or none is required).
+fn node_usable(node: &GatherNode, inv: &Inventory) -> bool {
+    let Some(def) = gather::book().node(&node.key) else {
+        return false;
+    };
+    match &def.tool_item {
+        None => true,
+        Some(tool) => gather::book()
+            .item_entry(tool)
+            .is_some_and(|e| gather::has_tool(inv, e)),
+    }
+}
+
+struct VendorInfo {
+    entity: Entity,
+    entry: u32,
+    sells_pick: bool,
+    sells_vial: bool,
+}
+
+/// The people who trade and have nothing else to say.
+fn vendors(cx: &CraftCx) -> Vec<VendorInfo> {
+    let pick = gather::book().item_entry("mining_pick").unwrap_or(0);
+    let vial = craft::book().item_entry("empty_vial").unwrap_or(0);
+    cx.npcs
+        .iter()
+        .filter_map(|(e, n, _)| {
+            let v = cx.zone.vendor(n.entry)?;
+            dialog::options(&cx.quests, &cx.skills, n.entry)
+                .is_empty()
+                .then_some(VendorInfo {
+                    entity: e,
+                    entry: n.entry,
+                    sells_pick: v.items.contains(&pick),
+                    sells_vial: vial != 0 && v.items.contains(&vial),
+                })
+        })
+        .collect()
+}
+
+/// The nearest live, usable gathering node within `reach` yards that the bot has not given up on
+/// and that is not guarded by a multi-mob pack (optionally filtered to one skill key such as
+/// `"mining"` or `"herbalism"`).
+fn nearest_node(
+    cx: &CraftCx,
+    craft: &CraftBot,
+    me: Vec3,
+    reach: f32,
+    now: f32,
+    skill: Option<&str>,
+) -> Option<(Entity, f32)> {
+    let inv = &cx.belongings.inv;
+    cx.nodes
+        .iter()
+        .filter(|(e, tf, node)| {
+            !craft.skip.iter().any(|(s, until)| s == e && *until > now)
+                && node_usable(node, inv)
+                && skill.is_none_or(|want| {
+                    gather::book()
+                        .node(&node.key)
+                        .is_some_and(|def| def.skill == want)
+                })
+                && cx
+                    .creatures
+                    .iter()
+                    .filter(|(_, ctf, c)| {
+                        c.alive()
+                            && flat(ctf.translation - tf.translation).length() <= NODE_GUARD_RADIUS
+                    })
+                    .count()
+                    < 2
+        })
+        .map(|(e, tf, _)| (e, flat(tf.translation - me).length()))
+        .filter(|(_, d)| *d <= reach)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// Starts the errand for `step`, if its target exists.
+fn begin_errand(
+    cx: &mut CraftCx,
+    craft: &mut CraftBot,
+    step: CraftStep,
+    now: f32,
+    me: Vec3,
+) -> Option<Errand> {
+    let mut errand = Errand {
+        step,
+        target: None,
+        npc: None,
+        since: now,
+        sent: f32::NEG_INFINITY,
+        tries: 0,
+        asked_buy: false,
+        vials_before: 0,
+        asked_sell: None,
+    };
+    match step {
+        CraftStep::Brew => {}
+        CraftStep::Gather => {
+            let reach = if craft.quest_mode {
+                MINE_REACH_QUEST
+            } else {
+                MINE_REACH_ALONE
+            };
+            errand.target = Some(nearest_node(cx, craft, me, reach, now, None)?.0);
+        }
+        CraftStep::Smelt | CraftStep::Smith | CraftStep::Repair => {
+            let kind = if step == CraftStep::Smelt {
+                gather::StationKind::Forge
+            } else {
+                gather::StationKind::Anvil
+            };
+            let nearest = cx
+                .stations
+                .iter()
+                .filter(|(_, _, s)| s.kind == kind)
+                .map(|(e, tf, _)| (e, flat(tf.translation - me).length()))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((e, _)) = nearest else {
+                craft.no_stations = true;
+                return None;
+            };
+            errand.target = Some(e);
+        }
+        CraftStep::BuyPick | CraftStep::BuyVials | CraftStep::Sell => {
+            let pick = vendors(cx)
+                .into_iter()
+                .filter(|v| match step {
+                    CraftStep::BuyPick => v.sells_pick,
+                    CraftStep::BuyVials => v.sells_vial,
+                    _ => true,
+                })
+                .filter_map(|v| {
+                    let (_, _, tf) = cx.npcs.get(v.entity).ok()?;
+                    Some((v.entity, v.entry, flat(tf.translation - me).length()))
+                })
+                .min_by(|a, b| a.2.total_cmp(&b.2))?;
+            errand.target = Some(pick.0);
+            errand.npc = Some(pick.1);
+            if step == CraftStep::BuyVials {
+                errand.vials_before = craft::book()
+                    .item_entry("empty_vial")
+                    .map_or(0, |e| craft::pack_count(&cx.belongings.inv, e));
+            }
+        }
+        CraftStep::Earn | CraftStep::Idle => return None,
+    }
+    Some(errand)
+}
+
+/// Ends the errand and puts the hero's orders down, so nothing it set keeps running. `gave_up`
+/// says why it was given up, `None` when it finished.
+fn end_errand(cx: &mut CraftCx, craft: &mut CraftBot, bot: &mut Bot, gave_up: Option<&str>) {
+    let Some(errand) = craft.errand.take() else {
+        bot.craft_hold = false;
+        return;
+    };
+    bot.craft_hold = false;
+    cx.gather.cancel_intent();
+    if cx.talk.0.is_some() && errand.step != CraftStep::Gather {
+        cx.talk.0 = None;
+    }
+    if matches!(
+        errand.step,
+        CraftStep::Smelt | CraftStep::Smith | CraftStep::Repair
+    ) {
+        cx.panel.close();
+    }
+    if let Some(why) = gave_up {
+        if errand.step == CraftStep::Gather {
+            if let Some(e) = errand.target {
+                let dur = if matches!(why, "something chases the hero" | "the hero is hurt") {
+                    SKIP_AGGRO_S
+                } else {
+                    SKIP_VEIN_S
+                };
+                craft.skip.push((e, cx.time.elapsed_secs() + dur));
+            }
+        }
+    }
+    craft.say(match gave_up {
+        None => format!("{:?} done", errand.step),
+        Some(why) => format!("{:?} given up: {why}", errand.step),
+    });
+}
+
+/// One frame of an errand.
+fn run_errand(
+    cx: &mut CraftCx,
+    craft: &mut CraftBot,
+    e: &mut Errand,
+    now: f32,
+    me: Vec3,
+) -> Progress {
+    if now - e.since > ERRAND_LIMIT_S {
+        return Progress::Abort("it took too long");
+    }
+    match e.step {
+        CraftStep::Brew => {
+            let book = craft::book();
+            let Some(recipe) = best_brew(
+                book,
+                &cx.known,
+                cx.skills.level(Skill::Alchemy),
+                &cx.belongings.inv,
+                &cx.zone.0.item,
+            ) else {
+                return Progress::Done;
+            };
+            let crafted = craft::craft_recipe(
+                recipe,
+                None,
+                cx.link.as_deref(),
+                &cx.zone,
+                &cx.skills,
+                &cx.known,
+                &mut cx.belongings,
+                &mut cx.chronicle,
+                &mut cx.craft_events,
+            );
+            if !crafted {
+                return Progress::Abort("the brew was refused");
+            }
+            craft.report.potions_brewed += recipe.output.count;
+            Progress::Active
+        }
+        CraftStep::Gather => {
+            let Some(node) = e.target else {
+                return Progress::Abort("no node");
+            };
+            // The node gone: this gather finished (or somebody else's did).
+            if cx.nodes.get(node).is_err() {
+                return Progress::Done;
+            }
+            if cx.gather.walk_to.is_none() && cx.gather.swing.is_none() && now - e.sent >= 1.0 {
+                if e.tries >= 3 {
+                    return Progress::Abort("the gather keeps breaking off");
+                }
+                e.tries += 1;
+                e.sent = now;
+                cx.target.attacking = false;
+                cx.order.0 = None;
+                cx.talk.0 = None;
+                cx.gather.click_node(node);
+            }
+            Progress::Active
+        }
+        CraftStep::Smelt | CraftStep::Smith | CraftStep::Repair => {
+            let (kind, gkind) = if e.step == CraftStep::Smelt {
+                (craft::StationKind::Forge, gather::StationKind::Forge)
+            } else {
+                (craft::StationKind::Anvil, gather::StationKind::Anvil)
+            };
+            let near =
+                gather::near_station(me, gkind, cx.stations.iter().map(|(_, tf, st)| (tf, st)));
+            if !near {
+                let Some(station) = e.target.filter(|s| cx.stations.get(*s).is_ok()) else {
+                    return Progress::Abort("no station");
+                };
+                if cx.gather.walk_to.is_none() && now - e.sent >= 1.0 {
+                    if e.tries >= 3 {
+                        return Progress::Abort("cannot reach the station");
+                    }
+                    e.tries += 1;
+                    e.sent = now;
+                    cx.target.attacking = false;
+                    cx.order.0 = None;
+                    cx.talk.0 = None;
+                    cx.gather.click_station(station);
+                }
+                return Progress::Active;
+            }
+            // At the Anvil: mend the worn gear through the panel's own path, once.
+            if e.step == CraftStep::Repair {
+                let before = cx.skills.xp_exact(Skill::Blacksmithing);
+                let done = craft::repair_at_anvil(
+                    cx.link.as_deref(),
+                    cx.tables.as_deref(),
+                    &cx.zone,
+                    &cx.skills,
+                    &mut cx.belongings,
+                    &mut cx.chronicle,
+                    &mut cx.craft_events,
+                    None,
+                );
+                return match done {
+                    Some(d) => {
+                        let left = craft::book()
+                            .item_entry(&super::durability::rules().bar)
+                            .map_or(0, |e| craft::pack_count(&cx.belongings.inv, e));
+                        info!(
+                            "bot: craft: anvil repair: {} pieces for {} bars ({left} left), Blacksmithing XP {before:.1} -> {:.1} (+{:.1} awarded)",
+                            d.mended.len(),
+                            d.bars,
+                            before + f64::from(d.xp),
+                            d.xp
+                        );
+                        Progress::Done
+                    }
+                    None => Progress::Abort("the repair was refused"),
+                };
+            }
+            // At the station: one craft a frame through the panel's own path.
+            let book = craft::book();
+            let recipe = if e.step == CraftStep::Smelt {
+                book.recipe("smelt_copper")
+            } else {
+                let bars = book
+                    .item_entry("copper_bar")
+                    .map_or(0, |b| cx.belongings.inv.count_of(b));
+                best_smith(book, &cx.known, cx.skills.level(Skill::Blacksmithing), bars)
+            };
+            let Some(recipe) = recipe else {
+                return Progress::Done;
+            };
+            let needs = if e.step == CraftStep::Smelt {
+                book.item_entry("copper_ore")
+                    .map_or(0, |o| cx.belongings.inv.count_of(o))
+            } else {
+                1
+            };
+            if needs == 0 {
+                return Progress::Done;
+            }
+            let crafted = craft::craft_recipe(
+                recipe,
+                Some(kind),
+                cx.link.as_deref(),
+                &cx.zone,
+                &cx.skills,
+                &cx.known,
+                &mut cx.belongings,
+                &mut cx.chronicle,
+                &mut cx.craft_events,
+            );
+            if !crafted {
+                return Progress::Abort("the craft was refused");
+            }
+            if e.step == CraftStep::Smelt {
+                craft.report.bars_smelted += recipe.output.count;
+            } else {
+                craft.report.items_crafted += recipe.output.count;
+            }
+            Progress::Active
+        }
+        CraftStep::BuyPick | CraftStep::BuyVials | CraftStep::Sell => {
+            let Some(vendor) = e.target.filter(|v| cx.npcs.get(*v).is_ok()) else {
+                return Progress::Abort("no vendor");
+            };
+            let ready = cx.shop.guid().is_some() && e.npc.is_none_or(|n| cx.shop.npc() == Some(n));
+            if !ready {
+                // Walk over and let the stock window open (a vendor with nothing else to say).
+                if cx.talk.0.is_none() && !cx.shop.is_open() && now - e.sent >= 4.0 {
+                    if e.tries >= 3 {
+                        return Progress::Abort("the shop never opened");
+                    }
+                    e.tries += 1;
+                    e.sent = now;
+                    cx.gather.cancel_intent();
+                    cx.target.attacking = false;
+                    cx.order.0 = None;
+                    cx.talk.0 = Some(vendor);
+                } else if cx.shop.is_open()
+                    && cx.shop.guid().is_some()
+                    && cx.talk.0.is_none()
+                    && now - e.sent >= 4.0
+                {
+                    // A window of someone else's is open: ask for this one's.
+                    e.tries += 1;
+                    e.sent = now;
+                    cx.talk.0 = Some(vendor);
+                }
+                return Progress::Active;
+            }
+            let Some(guid) = cx.shop.guid() else {
+                return Progress::Active;
+            };
+            if e.step == CraftStep::BuyPick {
+                let pick = gather::book().item_entry("mining_pick").unwrap_or(0);
+                let has_pick = gather::has_tool(&cx.belongings.inv, pick);
+                let price = cx.zone.item(pick).map_or(u32::MAX, |d| d.buy_price);
+                if !has_pick {
+                    if !e.asked_buy && cx.belongings.money >= price {
+                        e.asked_buy = true;
+                        cx.sales.0.push(ClientCommand::BuyItem {
+                            vendor: guid,
+                            entry: pick,
+                            count: 1,
+                        });
+                        return Progress::Active;
+                    }
+                    if e.asked_buy {
+                        // Wait for the purchase to land.
+                        return if now - e.sent > 8.0 {
+                            Progress::Abort("the purchase never landed")
+                        } else {
+                            Progress::Active
+                        };
+                    }
+                    return Progress::Abort("not enough copper for the pick");
+                }
+            } else if e.step == CraftStep::BuyVials {
+                let book = craft::book();
+                let vial = book.item_entry("empty_vial").unwrap_or(0);
+                let vials_now = if vial != 0 {
+                    craft::pack_count(&cx.belongings.inv, vial)
+                } else {
+                    0
+                };
+                if vials_now <= e.vials_before {
+                    let Some(def) = cx.zone.item(vial) else {
+                        return Progress::Abort("no empty vial item");
+                    };
+                    let price = def.buy_price.max(1);
+                    let buy_count = def.buy_count.max(1);
+                    if !e.asked_buy && cx.belongings.money >= price {
+                        let needed = brews_from_herbs(
+                            book,
+                            &cx.known,
+                            cx.skills.level(Skill::Alchemy),
+                            &cx.belongings.inv,
+                        )
+                        .max(1);
+                        let want_lots = needed.div_ceil(buy_count).max(1);
+                        let max_afford = cx.belongings.money / price;
+                        let lots = want_lots.min(max_afford).clamp(1, 2) as u8;
+                        e.asked_buy = true;
+                        cx.sales.0.push(ClientCommand::BuyItem {
+                            vendor: guid,
+                            entry: vial,
+                            count: lots,
+                        });
+                        return Progress::Active;
+                    }
+                    if e.asked_buy {
+                        return if now - e.sent > 8.0 {
+                            Progress::Abort("the vial purchase never landed")
+                        } else {
+                            Progress::Active
+                        };
+                    }
+                    return Progress::Abort("not enough copper for empty vials");
+                }
+            }
+            // Sell the spares once, and call it done when they have gone from the pack.
+            match e.asked_sell {
+                None => {
+                    for (item_guid, count, _) in spare_items(
+                        &cx.belongings.inv,
+                        &cx.zone,
+                        &craft.crafted,
+                        &craft.worn_ever,
+                    ) {
+                        cx.sales.0.push(ClientCommand::SellItem {
+                            vendor: guid,
+                            item_guid,
+                            count,
+                        });
+                    }
+                    e.asked_sell = Some(now);
+                    Progress::Active
+                }
+                Some(at) if now - at >= 0.5 => Progress::Done,
+                Some(_) => Progress::Active,
+            }
+        }
+        CraftStep::Earn | CraftStep::Idle => Progress::Done,
+    }
+}
+
+/// Alone: fights what chases it, loots, rests, and, when `hunt`, goes after the nearest creature
+/// it can take for its copper.
+#[allow(clippy::too_many_arguments)]
+fn fend_for_itself(
+    cx: &mut CraftCx,
+    craft: &mut CraftBot,
+    bot: &mut Bot,
+    shots: &mut Shots,
+    now: f32,
+    game_now: f32,
+    me: Vec3,
+    hunt: bool,
+) {
+    if loot_window(
+        bot,
+        &cx.looting,
+        &mut cx.loot_requests,
+        shots,
+        now,
+        game_now,
+    ) {
+        return;
+    }
+    if cx.looting.walk_to.is_some() {
+        return;
+    }
+    let chasers: Vec<(Entity, f32)> = cx
+        .creatures
+        .iter()
+        .filter(|(_, _, c)| c.alive() && c.mode == Mode::Chase)
+        .map(|(e, tf, _)| (e, flat(tf.translation - me).length()))
+        .collect();
+    let hp = cx.state.hp / cx.state.max_hp.max(1.0);
+    if craft.resting {
+        if !chasers.is_empty() || hp >= 0.95 {
+            craft.resting = false;
+        } else {
+            craft.say("rests".into());
+            cx.target.attacking = false;
+            cx.order.0 = None;
+            return;
+        }
+    } else if chasers.is_empty() && hp < 0.5 {
+        craft.resting = true;
+        return;
+    }
+    let fighting = cx
+        .target
+        .entity
+        .filter(|_| cx.target.attacking)
+        .and_then(|e| cx.creatures.get(e).ok())
+        .is_some_and(|(_, _, c)| c.alive());
+    if (fighting || !chasers.is_empty()) && !cx.shop.is_open() {
+        try_drink_heal(
+            &cx.zone,
+            &cx.state,
+            &cx.belongings.inv,
+            &cx.cooldowns,
+            &mut cx.use_reqs,
+            bot,
+        );
+    }
+    if fighting {
+        return;
+    }
+    let corpse = cx
+        .corpses
+        .iter()
+        .map(|(e, tf)| (e, flat(tf.translation - me).length()))
+        .filter(|(_, d)| *d < BOT_LOOT_RANGE)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((e, _)) = corpse {
+        cx.looting.go(e, false);
+        return;
+    }
+    if let Some((e, _)) = chasers.iter().min_by(|a, b| a.1.total_cmp(&b.1)) {
+        cx.target.engage(*e);
+        cx.order.0 = None;
+        return;
+    }
+    if !hunt {
+        return;
+    }
+    // The nearest creature a hero of this combat level takes, those that drop copper first.
+    let level = cx.skills.combat_level() + 1;
+    let prey = cx
+        .creatures
+        .iter()
+        .filter(|(_, _, c)| c.alive() && u32::from(c.level) <= level)
+        .map(|(e, tf, c)| {
+            let pays = cx.zone.creature(c.entry).is_some_and(|d| d.money[1] > 0);
+            let d = flat(tf.translation - me).length();
+            (e, if pays { d } else { d + 150.0 })
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((e, _)) = prey {
+        craft.say("hunts for copper".into());
+        cx.target.engage(e);
+        cx.order.0 = None;
+    }
+}
+
+// ---- The balance probe: what a run of the quest chain cost, as CSV. ----
+
+/// Where `HEARTHMOOR_BALANCE` says to write: `1` is `target/balance`, unset, empty or `0` is off.
+fn balance_dir() -> Option<std::path::PathBuf> {
+    let v = std::env::var("HEARTHMOOR_BALANCE").ok()?;
+    match v.trim() {
+        "" | "0" => None,
+        "1" => Some("target/balance".into()),
+        dir => Some(dir.into()),
+    }
+}
+
+/// Everything a span of the run cost, counted from the run clock's start.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Tally {
+    deaths: u32,
+    kills: u32,
+    /// XP gained per skill, in `Skill::ALL` order.
+    xp: [u64; SKILL_COUNT],
+    /// Copper that came in (loot, sales, rewards).
+    gained: u64,
+    /// Copper that went out: the repair bills, and the Mining Pick when `HEARTHMOOR_AUTOCRAFT`
+    /// buys one.
+    spent: u64,
+    /// Damage the hero dealt, whole points.
+    damage: u64,
+}
+
+impl Tally {
+    /// What happened after `start`.
+    fn since(&self, start: &Tally) -> Tally {
+        Tally {
+            damage: self.damage.saturating_sub(start.damage),
+            deaths: self.deaths.saturating_sub(start.deaths),
+            kills: self.kills.saturating_sub(start.kills),
+            xp: std::array::from_fn(|i| self.xp[i].saturating_sub(start.xp[i])),
+            gained: self.gained.saturating_sub(start.gained),
+            spent: self.spent.saturating_sub(start.spent),
+        }
+    }
+
+    fn xp_total(&self) -> u64 {
+        self.xp.iter().sum()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Status {
+    /// Not taken.
+    Open,
+    Active,
+    Done,
+}
+
+/// One quest as the recorder sees it this frame.
+struct QuestView<'a> {
+    /// Its place in the chain, from 1.
+    n: usize,
+    id: &'a str,
+    title: &'a str,
+    status: Status,
+}
+
+/// One frame's readings.
+struct Obs<'a> {
+    game_s: f64,
+    real_s: f64,
+    xp: [u64; SKILL_COUNT],
+    money: u32,
+    dead: bool,
+    /// Creatures the hero killed this frame.
+    kills: u32,
+    /// Damage the hero has dealt so far, whole points.
+    damage: u64,
+    /// The kit the hero plays this frame.
+    kit: &'a str,
+    quests: &'a [QuestView<'a>],
+}
+
+/// A quest handed in: the span from its accept to its hand-in.
+#[derive(Clone, Debug, PartialEq)]
+struct QuestRow {
+    n: usize,
+    id: String,
+    title: String,
+    /// Game seconds from the run clock's start to the accept.
+    accepted_s: f64,
+    game_s: f64,
+    real_s: f64,
+    tally: Tally,
+    /// The kits the hero played inside the span, `+`-joined, e.g. `rogue+warrior`.
+    kits: String,
+}
+
+/// A quest taken, waiting for its hand-in.
+struct Taken {
+    id: String,
+    title: String,
+    game_s: f64,
+    real_s: f64,
+    at: Tally,
+    kits: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Start {
+    game_s: f64,
+    real_s: f64,
+    xp: [u64; SKILL_COUNT],
+    damage: u64,
+}
+
+#[derive(Clone, Copy)]
+struct End {
+    game_s: f64,
+    real_s: f64,
+    completed: bool,
+}
+
+/// Turns frame readings into per-quest rows and run totals. No Bevy in it, so it is tested alone.
+#[derive(Default)]
+struct Tracker {
+    start: Option<Start>,
+    end: Option<End>,
+    totals: Tally,
+    money: u32,
+    dead: bool,
+    open: std::collections::BTreeMap<usize, Taken>,
+    rows: Vec<QuestRow>,
+}
+
+impl Tracker {
+    fn begun(&self) -> bool {
+        self.start.is_some()
+    }
+
+    /// Starts the run clock; quests already taken count as taken now.
+    fn begin(&mut self, o: &Obs) {
+        self.start = Some(Start {
+            game_s: o.game_s,
+            real_s: o.real_s,
+            xp: o.xp,
+            damage: o.damage,
+        });
+        self.money = o.money;
+        self.dead = o.dead;
+        for q in o.quests.iter().filter(|q| q.status == Status::Active) {
+            self.take(q, o);
+        }
+    }
+
+    fn take(&mut self, q: &QuestView, o: &Obs) {
+        let at = self.totals;
+        self.open.entry(q.n).or_insert_with(|| Taken {
+            id: q.id.to_string(),
+            title: q.title.to_string(),
+            game_s: o.game_s,
+            real_s: o.real_s,
+            at,
+            kits: std::iter::once(o.kit.to_string()).collect(),
+        });
+    }
+
+    /// Reads one frame; the quests handed in during it.
+    fn observe(&mut self, o: &Obs) -> Vec<QuestRow> {
+        let (Some(start), None) = (self.start, self.end) else {
+            return Vec::new();
+        };
+        if o.dead && !self.dead {
+            self.totals.deaths += 1;
+        }
+        self.dead = o.dead;
+        self.totals.kills += o.kills;
+        self.totals.damage = o.damage.saturating_sub(start.damage);
+        for t in self.open.values_mut() {
+            if !t.kits.contains(o.kit) {
+                t.kits.insert(o.kit.to_string());
+            }
+        }
+        for (total, (now, base)) in self.totals.xp.iter_mut().zip(o.xp.iter().zip(start.xp)) {
+            *total = now.saturating_sub(base);
+        }
+        match o.money.cmp(&self.money) {
+            std::cmp::Ordering::Greater => self.totals.gained += u64::from(o.money - self.money),
+            std::cmp::Ordering::Less => self.totals.spent += u64::from(self.money - o.money),
+            std::cmp::Ordering::Equal => {}
+        }
+        self.money = o.money;
+        let mut closed = Vec::new();
+        for q in o.quests {
+            match q.status {
+                Status::Active => self.take(q, o),
+                Status::Done => {
+                    if let Some(t) = self.open.remove(&q.n) {
+                        let row = QuestRow {
+                            n: q.n,
+                            id: t.id,
+                            title: t.title,
+                            accepted_s: t.game_s - start.game_s,
+                            game_s: o.game_s - t.game_s,
+                            real_s: o.real_s - t.real_s,
+                            tally: self.totals.since(&t.at),
+                            kits: t.kits.into_iter().collect::<Vec<_>>().join("+"),
+                        };
+                        self.rows.push(row.clone());
+                        closed.push(row);
+                    }
+                }
+                Status::Open => {}
+            }
+        }
+        closed
+    }
+
+    /// Stops the run clock (once).
+    fn finish(&mut self, o: &Obs, completed: bool) {
+        if self.start.is_some() && self.end.is_none() {
+            self.end = Some(End {
+                game_s: o.game_s,
+                real_s: o.real_s,
+                completed,
+            });
+        }
+    }
+
+    /// The run's row, once it has started and stopped.
+    fn run_row(&self, run: &str, extra: RunExtra) -> Option<RunRow> {
+        let (start, end) = (self.start?, self.end?);
+        Some(RunRow {
+            run: run.to_string(),
+            completed: end.completed,
+            speed: extra.speed,
+            load_real_s: extra.load_real_s,
+            game_s: end.game_s - start.game_s,
+            real_s: end.real_s - start.real_s,
+            quests_done: self.rows.len(),
+            totals: self.totals,
+            levels: extra.levels,
+            copper_end: extra.copper_end,
+            craft: extra.craft,
+            kit: extra.kit,
+        })
+    }
+}
+
+/// What the tracker cannot see: the settings and the end state of the hero.
+struct RunExtra {
+    speed: f32,
+    load_real_s: f64,
+    levels: [u32; SKILL_COUNT],
+    copper_end: u32,
+    /// What the craft bot did, when `HEARTHMOOR_AUTOCRAFT` ran.
+    craft: Option<CraftReport>,
+    /// What the kit did.
+    kit: KitReport,
+}
+
+/// What the run's kit did, from the quest bot's own counts.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct KitReport {
+    /// The kit the run plays (`HEARTHMOOR_KIT`).
+    kit: String,
+    swaps: u32,
+    off_kit_s: f32,
+    fight_s: f32,
+    starved_s: f32,
+    idle_s: f32,
+    /// Every ability's key and how often it landed, in the book's order.
+    lands: Vec<(String, u32)>,
+}
+
+impl KitReport {
+    fn new(kit: &str, stats: &KitStats) -> Self {
+        Self {
+            kit: kit.to_string(),
+            swaps: stats.swaps,
+            off_kit_s: stats.off_kit_s,
+            fight_s: stats.fight_s,
+            starved_s: stats.starved_s,
+            idle_s: stats.idle_s,
+            lands: ability_keys()
+                .into_iter()
+                .map(|k| {
+                    let n = stats.lands.get(&k).copied().unwrap_or(0);
+                    (k, n)
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Every ability's key, kit by kit in the book's order.
+fn ability_keys() -> Vec<String> {
+    let book = abilities::book();
+    book.kit_ids()
+        .into_iter()
+        .flat_map(|k| book.abilities_of(k))
+        .map(|a| a.key.clone())
+        .collect()
+}
+
+/// One run.
+#[derive(Debug, PartialEq)]
+struct RunRow {
+    run: String,
+    completed: bool,
+    speed: f32,
+    /// Real seconds from launch to the run clock's start.
+    load_real_s: f64,
+    game_s: f64,
+    real_s: f64,
+    quests_done: usize,
+    totals: Tally,
+    levels: [u32; SKILL_COUNT],
+    copper_end: u32,
+    craft: Option<CraftReport>,
+    kit: KitReport,
+}
+
+impl RunRow {
+    fn per_game_hour(&self, n: f64) -> f64 {
+        if self.game_s > 0.0 {
+            n * 3600.0 / self.game_s
+        } else {
+            0.0
+        }
+    }
+}
+
+/// How many skills a tally and a run row count.
+const SKILL_COUNT: usize = Skill::ALL.len();
+
+const QUEST_HEADER: [&str; 22] = [
+    "run",
+    "n",
+    "quest_id",
+    "title",
+    "accepted_s",
+    "game_s",
+    "real_s",
+    "deaths",
+    "kills",
+    "xp_attack",
+    "xp_strength",
+    "xp_defence",
+    "xp_mining",
+    "xp_blacksmithing",
+    "xp_herbalism",
+    "xp_alchemy",
+    "xp_total",
+    "copper_gained",
+    "copper_spent",
+    "overlaps",
+    "damage",
+    "kits",
+];
+
+const RUN_HEADER: [&str; 39] = [
+    "run",
+    "completed",
+    "speed",
+    "load_real_s",
+    "game_s",
+    "real_s",
+    "quests_done",
+    "deaths",
+    "kills",
+    "xp_total",
+    "xp_per_game_hour",
+    "deaths_per_game_hour",
+    "level_attack",
+    "level_strength",
+    "level_defence",
+    "level_mining",
+    "level_blacksmithing",
+    "level_herbalism",
+    "level_alchemy",
+    "copper_end",
+    "copper_gained",
+    "repair_copper",
+    "ore_mined",
+    "veins_mined",
+    "bars_smelted",
+    "items_crafted",
+    "items_equipped",
+    "pick_bought_s",
+    "mining_5_s",
+    "mining_10_s",
+    "blacksmithing_5_s",
+    "blacksmithing_10_s",
+    "herbs_gathered",
+    "herbalism_5_s",
+    "herbalism_10_s",
+    "potions_brewed",
+    "potions_drunk",
+    "alchemy_5_s",
+    "alchemy_10_s",
+];
+
+/// What the kit adds to the run file, after the crafting columns, before one `lands_<ability>`
+/// column per ability.
+const KIT_HEADER: [&str; 8] = [
+    "kit",
+    "damage",
+    "damage_per_min",
+    "kit_swaps",
+    "off_kit_s",
+    "fight_s",
+    "starved_s",
+    "idle_s",
+];
+
+/// The run file's header: the run's columns, the crafting ones, then the kit's.
+fn run_header() -> Vec<String> {
+    RUN_HEADER
+        .iter()
+        .map(|h| h.to_string())
+        .chain(KIT_HEADER.iter().map(|h| h.to_string()))
+        .chain(ability_keys().into_iter().map(|k| format!("lands_{k}")))
+        .collect()
+}
+
+/// A CSV field, quoted when it holds a comma, a quote or a line break.
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn csv_line<S: AsRef<str>>(fields: &[S]) -> String {
+    let mut line = fields
+        .iter()
+        .map(|f| csv_field(f.as_ref()))
+        .collect::<Vec<_>>()
+        .join(",");
+    line.push('\n');
+    line
+}
+
+/// Whether two quests' spans overlap in game time (`accepted_s` to `accepted_s + game_s`).
+fn overlaps(a: &QuestRow, b: &QuestRow) -> bool {
+    a.accepted_s < b.accepted_s + b.game_s && b.accepted_s < a.accepted_s + a.game_s
+}
+
+/// The per-quest file: a header and a row per quest handed in, in hand-in order.
+fn quests_csv(run: &str, rows: &[QuestRow]) -> String {
+    let mut out = csv_line(&QUEST_HEADER);
+    for r in rows {
+        let t = &r.tally;
+        let overlapping: Vec<String> = rows
+            .iter()
+            .filter(|o| o.n != r.n && overlaps(r, o))
+            .map(|o| o.n.to_string())
+            .collect();
+        out.push_str(&csv_line(&[
+            run.to_string(),
+            r.n.to_string(),
+            r.id.clone(),
+            r.title.clone(),
+            format!("{:.1}", r.accepted_s),
+            format!("{:.1}", r.game_s),
+            format!("{:.1}", r.real_s),
+            t.deaths.to_string(),
+            t.kills.to_string(),
+            t.xp[0].to_string(),
+            t.xp[1].to_string(),
+            t.xp[2].to_string(),
+            t.xp[3].to_string(),
+            t.xp[4].to_string(),
+            t.xp[5].to_string(),
+            t.xp[6].to_string(),
+            t.xp_total().to_string(),
+            t.gained.to_string(),
+            t.spent.to_string(),
+            overlapping.join(" "),
+            t.damage.to_string(),
+            r.kits.clone(),
+        ]));
+    }
+    out
+}
+
+/// The craft bot's columns of the run file; empty when it did not run, and for a time not reached.
+fn craft_fields(c: Option<&CraftReport>) -> [String; 17] {
+    let secs = |t: Option<f64>| t.map_or(String::new(), |t| format!("{t:.1}"));
+    let Some(c) = c else {
+        return std::array::from_fn(|_| String::new());
+    };
+    let m = &c.milestones.at;
+    [
+        c.ore_mined.to_string(),
+        c.veins_mined.to_string(),
+        c.bars_smelted.to_string(),
+        c.items_crafted.to_string(),
+        c.items_equipped.to_string(),
+        secs(c.pick_bought_s),
+        secs(m[0]),
+        secs(m[1]),
+        secs(m[2]),
+        secs(m[3]),
+        c.herbs_gathered.to_string(),
+        secs(m[4]),
+        secs(m[5]),
+        c.potions_brewed.to_string(),
+        c.potions_drunk.to_string(),
+        secs(m[6]),
+        secs(m[7]),
+    ]
+}
+
+/// The per-run file: a header and the run's one row.
+fn run_csv(r: &RunRow) -> String {
+    let mut out = csv_line(&run_header());
+    let craft = craft_fields(r.craft.as_ref());
+    let per_min = if r.game_s > 0.0 {
+        r.totals.damage as f64 * 60.0 / r.game_s
+    } else {
+        0.0
+    };
+    let k = &r.kit;
+    let mut row = vec![
+        r.run.clone(),
+        u8::from(r.completed).to_string(),
+        r.speed.to_string(),
+        format!("{:.1}", r.load_real_s),
+        format!("{:.1}", r.game_s),
+        format!("{:.1}", r.real_s),
+        r.quests_done.to_string(),
+        r.totals.deaths.to_string(),
+        r.totals.kills.to_string(),
+        r.totals.xp_total().to_string(),
+        format!("{:.1}", r.per_game_hour(r.totals.xp_total() as f64)),
+        format!("{:.2}", r.per_game_hour(f64::from(r.totals.deaths))),
+        r.levels[0].to_string(),
+        r.levels[1].to_string(),
+        r.levels[2].to_string(),
+        r.levels[3].to_string(),
+        r.levels[4].to_string(),
+        r.levels[5].to_string(),
+        r.levels[6].to_string(),
+        r.copper_end.to_string(),
+        r.totals.gained.to_string(),
+        r.totals.spent.to_string(),
+    ];
+    row.extend(craft);
+    row.extend([
+        k.kit.clone(),
+        r.totals.damage.to_string(),
+        format!("{per_min:.1}"),
+        k.swaps.to_string(),
+        format!("{:.1}", k.off_kit_s),
+        format!("{:.1}", k.fight_s),
+        format!("{:.1}", k.starved_s),
+        format!("{:.1}", k.idle_s),
+    ]);
+    row.extend(k.lands.iter().map(|(_, n)| n.to_string()));
+    out.push_str(&csv_line(&row));
+    out
+}
+
+/// The stamp for a run starting at `unix`, with its run file reserved in `dir`: runs started in
+/// the same second (several at once, `scripts/balance-run.ps1 -Parallel`) take the next free
+/// second, so no two share file names. The stamp may be a few seconds late; it only names files.
+fn claim_stamp(dir: &std::path::Path, unix: u64) -> String {
+    if std::fs::create_dir_all(dir).is_err() {
+        return utc_stamp(unix);
+    }
+    for at in unix..unix + 600 {
+        let stamp = utc_stamp(at);
+        let claimed = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(format!("{stamp}-run.csv")));
+        match claimed {
+            Ok(_) => return stamp,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => break,
+        }
+    }
+    utc_stamp(unix)
+}
+
+/// `YYYYMMDD-HHMMSS` in UTC for a Unix time (Hinnant's civil-from-days).
+fn utc_stamp(unix_s: u64) -> String {
+    let days = (unix_s / 86_400) as i64;
+    let rem = unix_s % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// The probe's state for the run in progress.
+#[derive(Resource)]
+struct Balance {
+    dir: std::path::PathBuf,
+    /// The UTC time the run clock started, which names the files.
+    stamp: String,
+    load_real_s: f64,
+    tracker: Tracker,
+    written: bool,
+}
+
+impl Balance {
+    fn new(dir: std::path::PathBuf) -> Self {
+        Self {
+            dir,
+            stamp: String::new(),
+            load_real_s: 0.0,
+            tracker: Tracker::default(),
+            written: false,
+        }
+    }
+
+    /// Writes the two files; the run is over either way.
+    fn write(&mut self, extra: RunExtra) {
+        self.written = true;
+        let Some(run) = self.tracker.run_row(&self.stamp, extra) else {
+            return;
+        };
+        let quests = self.dir.join(format!("{}-quests.csv", self.stamp));
+        let run_file = self.dir.join(format!("{}-run.csv", self.stamp));
+        let result = std::fs::create_dir_all(&self.dir)
+            .and_then(|()| std::fs::write(&quests, quests_csv(&self.stamp, &self.tracker.rows)))
+            .and_then(|()| std::fs::write(&run_file, run_csv(&run)));
+        match result {
+            Ok(()) => info!(
+                "balance: wrote {} and {} (completed {}, {:.0} game s, {:.0} real s, {} deaths)",
+                quests.display(),
+                run_file.display(),
+                run.completed,
+                run.game_s,
+                run.real_s,
+                run.totals.deaths
+            ),
+            Err(e) => warn!("balance: could not write into {}: {e}", self.dir.display()),
+        }
+    }
+}
+
+/// Watches the run and writes its CSVs when the chain is done or the run is cut off.
+#[allow(clippy::too_many_arguments)]
+fn record_balance(
+    real: Res<Time<Real>>,
+    game: Res<Time<Virtual>>,
+    loading: Res<benilla_app::host::LoadingScreen>,
+    quests: Res<Quests>,
+    skills: Res<Skills>,
+    purse: Res<Belongings>,
+    state: Res<HeroState>,
+    hero: Query<(), With<Hero>>,
+    mut killed: MessageReader<Killed>,
+    mut exit: MessageReader<AppExit>,
+    mut bal: ResMut<Balance>,
+    craft: Option<Res<CraftBot>>,
+    bot: Option<Res<Bot>>,
+) {
+    let kills = killed.read().count() as u32;
+    let exiting = exit.read().count() > 0;
+    if bal.written {
+        return;
+    }
+    let views: Vec<QuestView> = quests
+        .book
+        .quest
+        .iter()
+        .enumerate()
+        .map(|(i, q)| QuestView {
+            n: i + 1,
+            id: &q.id,
+            title: &q.title,
+            status: if quests.is_done(&q.id) {
+                Status::Done
+            } else if quests.active().any(|a| a.id == q.id) {
+                Status::Active
+            } else {
+                Status::Open
+            },
+        })
+        .collect();
+    let obs = Obs {
+        game_s: game.elapsed_secs_f64(),
+        real_s: real.elapsed_secs_f64(),
+        xp: Skill::ALL.map(|s| skills.xp(s)),
+        money: purse.money,
+        dead: state.dead(),
+        kills,
+        damage: state.damage_done as u64,
+        kit: state.kit.id.as_str(),
+        quests: &views,
+    };
+    if !bal.tracker.begun() {
+        if loading.covering() || hero.is_empty() {
+            if exiting {
+                bal.written = true;
+                warn!("balance: the run ended before the world loaded; nothing written");
+            }
+            return;
+        }
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        bal.stamp = claim_stamp(&bal.dir, unix);
+        bal.load_real_s = obs.real_s;
+        bal.tracker.begin(&obs);
+        info!(
+            "balance: run {} clock started at {:.1} real s",
+            bal.stamp, obs.real_s
+        );
+        return;
+    }
+    for r in bal.tracker.observe(&obs) {
+        info!(
+            "balance: quest {} {:?} handed in: {:.1} game s, {:.1} real s, {} deaths, {} kills, {} xp, +{}c, {} damage as {}",
+            r.n,
+            r.title,
+            r.game_s,
+            r.real_s,
+            r.tally.deaths,
+            r.tally.kills,
+            r.tally.xp_total(),
+            r.tally.gained,
+            r.tally.damage,
+            r.kits
+        );
+    }
+    let done = quests.all_done();
+    if done || exiting {
+        bal.tracker.finish(&obs, done);
+        let craft_report = craft.map(|c| {
+            let mut r = c.report;
+            if let Some(b) = bot.as_deref() {
+                r.potions_drunk = b.potions_drunk;
+            }
+            r
+        });
+        if let Some(r) = craft_report {
+            info!(
+                "balance: craft: {} ore from {} veins, {} herbs gathered, {} bars smelted, {} pieces crafted, {} kinds worn, {} potions brewed, {} potions drunk; Mining {}, Blacksmithing {}, Herbalism {}, Alchemy {}",
+                r.ore_mined,
+                r.veins_mined,
+                r.herbs_gathered,
+                r.bars_smelted,
+                r.items_crafted,
+                r.items_equipped,
+                r.potions_brewed,
+                r.potions_drunk,
+                skills.level(Skill::Mining),
+                skills.level(Skill::Blacksmithing),
+                skills.level(Skill::Herbalism),
+                skills.level(Skill::Alchemy)
+            );
+        }
+        let extra = RunExtra {
+            speed: game_speed().unwrap_or(1.0),
+            load_real_s: bal.load_real_s,
+            levels: Skill::ALL.map(|s| skills.level(s)),
+            copper_end: purse.money,
+            craft: craft_report,
+            kit: KitReport::new(
+                run_kit(),
+                bot.as_deref().map_or(&KitStats::default(), |b| &b.stats),
+            ),
+        };
+        bal.write(extra);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The slot the bot presses now, if it presses one.
+    fn choose_ability(
+        state: &HeroState,
+        target_fx: Option<&Effects>,
+        in_reach: bool,
+        in_fight: bool,
+        near_within: impl Fn(f32) -> u32,
+        crowd: Option<u32>,
+    ) -> Option<usize> {
+        match plan_ability(state, target_fx, in_reach, in_fight, near_within, crowd) {
+            Plan::Press(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    fn view(n: usize, id: &str, status: Status) -> QuestView<'_> {
+        QuestView {
+            n,
+            id,
+            title: id,
+            status,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn obs<'a>(
+        game_s: f64,
+        xp: [u64; SKILL_COUNT],
+        money: u32,
+        dead: bool,
+        kills: u32,
+        quests: &'a [QuestView<'a>],
+    ) -> Obs<'a> {
+        Obs {
+            game_s,
+            real_s: game_s / 2.0,
+            xp,
+            money,
+            dead,
+            kills,
+            damage: 0,
+            kit: "warrior",
+            quests,
+        }
+    }
+
+    #[test]
+    fn a_quest_row_counts_what_happened_between_its_accept_and_its_hand_in() {
+        use Status::{Active, Done, Open};
+        let mut t = Tracker::default();
+        t.begin(&obs(
+            10.0,
+            [100, 0, 0, 0, 0, 0, 0],
+            50,
+            false,
+            0,
+            &[view(1, "a", Open)],
+        ));
+        // Quest 1 taken, a kill, a win of 30c.
+        let q = [view(1, "a", Active), view(2, "b", Open)];
+        assert!(t
+            .observe(&obs(20.0, [100, 0, 0, 0, 0, 0, 0], 50, false, 0, &q))
+            .is_empty());
+        assert!(t
+            .observe(&obs(30.0, [140, 5, 0, 17, 0, 12, 0], 80, false, 1, &q))
+            .is_empty());
+        // A death, then a repair bill of 20c, then the hand-in with a reward of 10 XP.
+        assert!(t
+            .observe(&obs(40.0, [140, 5, 0, 17, 0, 12, 0], 80, true, 0, &q))
+            .is_empty());
+        assert!(t
+            .observe(&obs(50.0, [140, 5, 0, 17, 0, 12, 0], 60, false, 0, &q))
+            .is_empty());
+        let q = [view(1, "a", Done), view(2, "b", Active)];
+        let closed = t.observe(&obs(60.0, [150, 5, 0, 17, 0, 12, 0], 60, false, 0, &q));
+        assert_eq!(closed.len(), 1);
+        let r = &closed[0];
+        assert_eq!((r.n, r.id.as_str()), (1, "a"));
+        assert_eq!((r.accepted_s, r.game_s, r.real_s), (10.0, 40.0, 20.0));
+        assert_eq!(
+            r.tally,
+            Tally {
+                deaths: 1,
+                kills: 1,
+                xp: [50, 5, 0, 17, 0, 12, 0],
+                gained: 30,
+                spent: 20,
+                damage: 0
+            }
+        );
+        // Quest 2 starts from a fresh baseline: nothing of quest 1 leaks into it.
+        let q = [view(1, "a", Done), view(2, "b", Done)];
+        let closed = t.observe(&obs(70.0, [150, 9, 0, 17, 12, 12, 5], 61, false, 2, &q));
+        assert_eq!(closed[0].tally.xp, [0, 4, 0, 0, 12, 0, 5]);
+        assert_eq!((closed[0].tally.kills, closed[0].tally.gained), (2, 1));
+        assert_eq!(closed[0].tally.deaths, 0);
+        // A done quest is not recorded twice.
+        assert!(t
+            .observe(&obs(80.0, [150, 9, 0, 17, 12, 12, 5], 61, false, 0, &q))
+            .is_empty());
+        assert_eq!(t.rows.len(), 2);
+    }
+
+    #[test]
+    fn the_run_row_totals_the_whole_run_and_stops_at_the_end() {
+        use Status::{Active, Done};
+        let mut t = Tracker::default();
+        t.begin(&obs(
+            100.0,
+            [0; SKILL_COUNT],
+            0,
+            false,
+            0,
+            &[view(1, "a", Active)],
+        ));
+        let q = [view(1, "a", Done)];
+        t.observe(&obs(1900.0, [900, 90, 0, 0, 0, 0, 0], 120, false, 4, &q));
+        t.finish(
+            &obs(1900.0, [900, 90, 0, 0, 0, 0, 0], 120, false, 0, &q),
+            true,
+        );
+        // After the end nothing counts.
+        t.observe(&obs(2500.0, [9000, 90, 0, 50, 50, 50, 50], 0, true, 40, &q));
+        let extra = RunExtra {
+            speed: 3.0,
+            load_real_s: 12.5,
+            levels: [7, 3, 2, 4, 2, 3, 1],
+            copper_end: 120,
+            craft: None,
+            kit: KitReport::new("warrior", &KitStats::default()),
+        };
+        let row = t.run_row("20261218-120000", extra).unwrap();
+        assert!(row.completed);
+        assert_eq!((row.game_s, row.real_s), (1800.0, 900.0));
+        assert_eq!(row.totals.xp_total(), 990);
+        // 990 XP in half a game hour; no deaths.
+        assert_eq!(row.per_game_hour(row.totals.xp_total() as f64), 1980.0);
+        let csv = run_csv(&row);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].split(',').count(), run_header().len());
+        assert_eq!(lines[1].split(',').count(), run_header().len());
+        assert_eq!(
+            lines[1],
+            "20261218-120000,1,3,12.5,1800.0,900.0,1,0,4,990,1980.0,0.00,7,3,2,4,2,3,1,120,120,0,,,,,,,,,,,,,,,,,,warrior,0,0.0,0,0.0,0.0,0.0,0.0,0,0,0,0,0,0,0,0"
+        );
+        // No end, no row.
+        let mut t = Tracker::default();
+        t.begin(&obs(0.0, [0; SKILL_COUNT], 0, false, 0, &[]));
+        let extra = RunExtra {
+            speed: 1.0,
+            load_real_s: 0.0,
+            levels: [1; SKILL_COUNT],
+            copper_end: 0,
+            craft: None,
+            kit: KitReport::default(),
+        };
+        assert!(t.run_row("x", extra).is_none());
+    }
+
+    #[test]
+    fn quest_rows_write_one_csv_line_each_with_quoted_titles() {
+        let row = |n: usize, title: &str, accepted_s: f64, game_s: f64| QuestRow {
+            n,
+            id: format!("q{n}"),
+            title: title.to_string(),
+            accepted_s,
+            game_s,
+            real_s: game_s / 3.0,
+            tally: Tally {
+                deaths: 1,
+                kills: 6,
+                xp: [10, 20, 4, 17, 12, 13, 0],
+                gained: 33,
+                spent: 7,
+                damage: 0,
+            },
+            kits: "warrior".into(),
+        };
+        let rows = [
+            row(1, "Plain", 0.0, 100.0),
+            row(2, "Say \"Hi\", Marshal", 50.0, 100.0),
+            row(3, "Later", 200.0, 10.0),
+        ];
+        let csv = quests_csv("r", &rows);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].split(',').count(), QUEST_HEADER.len());
+        assert_eq!(
+            lines[1],
+            "r,1,q1,Plain,0.0,100.0,33.3,1,6,10,20,4,17,12,13,0,76,33,7,2,0,warrior"
+        );
+        // A quoted title keeps its comma and doubles its quote; quests 1 and 2 overlap in time.
+        assert_eq!(
+            lines[2],
+            "r,2,q2,\"Say \"\"Hi\"\", Marshal\",50.0,100.0,33.3,1,6,10,20,4,17,12,13,0,76,33,7,1,0,warrior"
+        );
+        assert_eq!(
+            lines[3],
+            "r,3,q3,Later,200.0,10.0,3.3,1,6,10,20,4,17,12,13,0,76,33,7,,0,warrior"
+        );
+        assert_eq!(csv_field("plain"), "plain");
+        assert_eq!(csv_field("a\nb"), "\"a\nb\"");
+    }
+
+    #[test]
+    fn the_virtual_clock_hitch_cap_keeps_game_steps_bounded() {
+        let ms = |x: f32| max_delta(x).as_millis();
+        assert_eq!(ms(0.1), 250);
+        assert_eq!(ms(4.0), 250);
+        assert_eq!(ms(8.0), 125);
+        assert_eq!(ms(16.0), 62);
+    }
+
+    #[test]
+    fn runs_started_in_the_same_second_get_their_own_stamp() {
+        let dir = std::env::temp_dir().join(format!("hm-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = claim_stamp(&dir, 1_000_000_000);
+        let b = claim_stamp(&dir, 1_000_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(a, "20010909-014640");
+        assert_eq!(b, "20010909-014641");
+    }
+
+    #[test]
+    fn the_file_stamp_is_utc() {
+        assert_eq!(utc_stamp(0), "19700101-000000");
+        assert_eq!(utc_stamp(1_000_000_000), "20010909-014640");
+        assert_eq!(utc_stamp(1_709_208_000), "20240229-120000");
+        assert_eq!(utc_stamp(1_709_251_199), "20240229-235959");
+    }
+
+    #[test]
+    fn a_broke_bot_with_nothing_to_sell_stays_away_from_the_armorer() {
+        // Purse short, no junk: no trip, so it keeps questing instead of pacing to the armorer.
+        assert!(!wants_repair_trip(true, 40, 19, false));
+        // Short but junk to sell, or the purse covers it: go.
+        assert!(wants_repair_trip(true, 40, 19, true));
+        assert!(wants_repair_trip(true, 40, 40, false));
+        // Gear not worn out enough: no trip however rich.
+        assert!(!wants_repair_trip(false, 40, 500, true));
+    }
+
+    #[test]
+    fn the_die_at_list_parses_and_skips_junk() {
+        std::env::set_var("HM_TEST_SECS", "40, 70,x,100");
+        assert_eq!(env_secs("HM_TEST_SECS"), vec![40.0, 70.0, 100.0]);
+        assert!(env_secs("HM_TEST_SECS_UNSET").is_empty());
+    }
+
+    #[test]
+    fn the_bot_presses_abilities_in_linked_order() {
+        use super::super::effects::Effect;
+        let mut state = HeroState::default();
+        for a in &mut state.abilities {
+            a.unlocked = true;
+        }
+        // At 0 rage it pools for the first linked ability instead of pressing.
+        assert_eq!(
+            plan_ability(&state, None, true, true, |_| 2, None),
+            Plan::Pool(1)
+        );
+        state.resource = state.kit.max;
+        let key = |s: &HeroState, i: Option<usize>| i.map(|k| s.abilities[k].def.key.as_str());
+
+        // Group of 2+: opens with Thunder Clap before Heroic Strike or Rend.
+        assert_eq!(
+            key(
+                &state,
+                choose_ability(&state, None, true, true, |_| 2, None)
+            ),
+            Some("thunder_clap")
+        );
+        // Once Thunder Clap cools and the target is Dazed, Rend still opens a bleed first, or
+        // Heroic Strike pays off the Dazed target when Rend is already on cooldown.
+        state.abilities[1].left = 5.0; // thunder_clap cooling
+        let mut dazed = Effects::default();
+        dazed.apply(Effect::Dazed, 0.0);
+        assert_eq!(
+            key(
+                &state,
+                choose_ability(&state, Some(&dazed), true, true, |_| 1, None)
+            ),
+            Some("rend")
+        );
+        // Target already Bleeding: Rend is skipped, Heroic Strike pays it off.
+        let mut bleeding = Effects::default();
+        bleeding.apply(Effect::Bleeding, 20.0);
+        assert_eq!(
+            key(
+                &state,
+                choose_ability(&state, Some(&bleeding), true, true, |_| 1, None)
+            ),
+            Some("heroic_strike")
+        );
+        // With Heroic Strike, Thunder Clap and Rend cooling, Revenge is NOT pressed without Opening.
+        state.abilities[0].left = 3.0;
+        state.abilities[2].left = 3.0;
+        assert_eq!(
+            key(
+                &state,
+                choose_ability(&state, Some(&bleeding), true, true, |_| 1, None)
+            ),
+            None
+        );
+        // During an Opening, Revenge fires first.
+        state.effects.apply(Effect::Opening, 0.0);
+        assert_eq!(
+            key(
+                &state,
+                choose_ability(&state, Some(&bleeding), true, true, |_| 1, None)
+            ),
+            Some("revenge")
+        );
+    }
+
+    /// A rogue with every ability unlocked and `energy` to spend.
+    fn rogue(energy: f32) -> HeroState {
+        let kit = abilities::book().kit("rogue").unwrap();
+        let mut state = HeroState::default();
+        state.kit = kit;
+        state.abilities = abilities::book()
+            .abilities_of("rogue")
+            .into_iter()
+            .map(|def| {
+                let mut a = combat::Ability::new(def);
+                a.unlocked = true;
+                a
+            })
+            .collect();
+        state.resource = energy;
+        state
+    }
+
+    fn plan(state: &HeroState, fx: &Effects) -> Plan {
+        plan_ability(state, Some(fx), true, true, |_| 1, None)
+    }
+
+    fn named(state: &HeroState, p: Plan) -> Option<&str> {
+        match p {
+            Plan::Press(i) | Plan::Pool(i) => Some(state.abilities[i].def.key.as_str()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_bot_plays_a_rogue_from_its_data() {
+        use super::super::effects::Effect::{Bleeding, Dazed, Sundered};
+        let mut state = rogue(100.0);
+        let mut fx = Effects::default();
+        // Bleed first: Rupture has no blow of its own, and it is the one to keep up.
+        let p = plan(&state, &fx);
+        assert_eq!(
+            (named(&state, p), matches!(p, Plan::Press(_))),
+            (Some("rupture"), true)
+        );
+        fx.apply(Bleeding, 60.0);
+        state.abilities[2].left = 12.0;
+        // Then Gouge to Daze before Sinister Strike, so Sinister Strike gets the Dazed bonus.
+        let p = plan(&state, &fx);
+        assert_eq!(named(&state, p), Some("gouge"));
+        fx.apply(Dazed, 0.0);
+        state.abilities[1].left = 10.0;
+        let p = plan(&state, &fx);
+        assert_eq!(named(&state, p), Some("sinister_strike"));
+        fx.apply(Sundered, 0.0);
+        state.abilities[0].left = 2.5;
+        // One stack is not enough to spend: with Sinister Strike cooling, it waits.
+        assert_eq!(plan(&state, &fx), Plan::Idle);
+        // Sinister Strike pays off into the Dazed, Bleeding foe, and stacks Sundered.
+        state.abilities[0].left = 0.0;
+        let p = plan(&state, &fx);
+        assert_eq!(named(&state, p), Some("sinister_strike"));
+        fx.apply(Sundered, 0.0);
+        fx.apply(Sundered, 0.0);
+        // Three stacks: Eviscerate, ahead of another Sinister Strike.
+        let p = plan(&state, &fx);
+        assert_eq!(
+            (named(&state, p), matches!(p, Plan::Press(_))),
+            (Some("eviscerate"), true)
+        );
+        // Short of its 35 Energy it saves up rather than spend 25 on Sinister Strike.
+        state.resource = 30.0;
+        let p = plan(&state, &fx);
+        assert!(matches!(p, Plan::Pool(_)), "{p:?}");
+        assert_eq!(named(&state, p), Some("eviscerate"));
+        // Two stacks do when the foe also has an effect Eviscerate hits harder against.
+        let mut two = Effects::default();
+        two.apply(Sundered, 0.0);
+        two.apply(Sundered, 0.0);
+        state.resource = 100.0;
+        state.abilities[2].left = 12.0;
+        state.abilities[1].left = 10.0;
+        let p = plan(&state, &two);
+        assert_eq!(
+            named(&state, p),
+            Some("sinister_strike"),
+            "two bare stacks are not enough"
+        );
+        two.apply(Bleeding, 60.0);
+        let p = plan(&state, &two);
+        assert_eq!(
+            named(&state, p),
+            Some("eviscerate"),
+            "two on a bleeding foe are"
+        );
+    }
+
+    #[test]
+    fn a_cooling_setup_does_not_stand_in_for_the_plain_blow() {
+        use super::super::effects::Effect::{Bleeding, Dazed};
+        let mut state = rogue(100.0);
+        let mut fx = Effects::default();
+        fx.apply(Dazed, 0.0);
+        fx.apply(Bleeding, 60.0);
+        // Sinister Strike cooling, Gouge ready on an already Dazed foe: nothing to press.
+        state.abilities[0].left = 1.0;
+        state.abilities[2].left = 8.0;
+        assert_eq!(plan(&state, &fx), Plan::Idle);
+    }
+
+    #[test]
+    fn the_kit_a_use_objective_asks_for_is_the_kit_of_its_ability() {
+        let book = abilities::book();
+        for (key, kit) in [
+            ("heroic_strike", "warrior"),
+            ("thunder_clap", "warrior"),
+            ("sinister_strike", "rogue"),
+        ] {
+            assert_eq!(book.ability(key).map(|a| a.kit.as_str()), Some(kit));
+        }
+    }
+
+    fn craft_zone() -> Zone {
+        let toml = r#"
+name = "Northshire Valley"
+map = 0
+start = [-8949.95, -132.49, 83.53]
+
+[[item]]
+entry = 2651
+name = "Flimsy Chain Bracers"
+class = 4
+subclass = 3
+display = 1
+quality = 0
+sell_price = 3
+inventory_type = 9
+stackable = 1
+
+[[item]]
+entry = 10421
+name = "Rough Copper Vest"
+class = 4
+subclass = 3
+display = 1
+quality = 1
+sell_price = 32
+required_level = 2
+inventory_type = 5
+stackable = 1
+
+[[item]]
+entry = 2840
+name = "Copper Bar"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+sell_price = 10
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 4496
+name = "Small Brown Pouch"
+class = 1
+subclass = 0
+display = 1
+quality = 0
+sell_price = 5
+inventory_type = 0
+stackable = 1
+
+[[item]]
+entry = 2447
+name = "Peacebloom"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+sell_price = 10
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 765
+name = "Silverleaf"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+sell_price = 10
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 2449
+name = "Earthroot"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+sell_price = 20
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 3371
+name = "Empty Vial"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+buy_price = 20
+sell_price = 1
+buy_count = 5
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 118
+name = "Minor Healing Potion"
+class = 0
+subclass = 0
+display = 1
+quality = 1
+sell_price = 5
+inventory_type = 0
+stackable = 5
+
+[[item]]
+entry = 2454
+name = "Elixir of Lion's Strength"
+class = 0
+subclass = 0
+display = 1
+quality = 1
+sell_price = 20
+inventory_type = 0
+stackable = 5
+
+[[item]]
+entry = 5997
+name = "Elixir of Minor Defense"
+class = 0
+subclass = 0
+display = 1
+quality = 1
+sell_price = 5
+inventory_type = 0
+stackable = 5
+"#;
+        Zone(toml::from_str::<crate::data::ZoneFile>(toml).expect("test zone parses"))
+    }
+
+    fn base_view() -> CraftView {
+        CraftView {
+            quest_mode: true,
+            has_pick: true,
+            money: 0,
+            pick_price: 81,
+            pick_vendor: true,
+            vendor: true,
+            free_slots: 12,
+            stations: true,
+            ..default()
+        }
+    }
+
+    #[test]
+    fn worn_gear_the_bars_and_skill_can_mend_sends_the_craft_bot_to_the_anvil() {
+        let mut v = CraftView {
+            repairable: true,
+            brewable: true,
+            ..base_view()
+        };
+        // Mending comes before brewing, and before the pick is bought: it needs no pick.
+        assert_eq!(choose_step(&v), CraftStep::Repair);
+        v.has_pick = false;
+        assert_eq!(choose_step(&v), CraftStep::Repair);
+        v.has_pick = true;
+        v.stations = false;
+        assert_eq!(choose_step(&v), CraftStep::Brew);
+        v.stations = true;
+        v.repairable = false;
+        assert_eq!(choose_step(&v), CraftStep::Brew);
+    }
+
+    #[test]
+    fn the_craft_bot_buys_the_pick_first_and_hunts_for_it_only_alone() {
+        // Questing and short of copper: the quest bot earns it, the craft bot waits — unless
+        // a wild herb is within reach (needs no pick).
+        let mut v = CraftView {
+            has_pick: false,
+            money: 40,
+            ..base_view()
+        };
+        assert_eq!(choose_step(&v), CraftStep::Idle);
+        v.herb_in_reach = true;
+        assert_eq!(choose_step(&v), CraftStep::Gather);
+        v.herb_in_reach = false;
+        // Alone, the same purse sends it out to fight and loot.
+        v.quest_mode = false;
+        assert_eq!(choose_step(&v), CraftStep::Earn);
+        // Junk that covers the difference is sold before any more hunting.
+        v.spare_count = 3;
+        v.spare_value = 41;
+        assert_eq!(choose_step(&v), CraftStep::Sell);
+        v.spare_value = 40;
+        assert_eq!(choose_step(&v), CraftStep::Earn);
+        // The price in the purse: buy, quest or no quest (even when a herb is near).
+        v.money = 81;
+        v.herb_in_reach = true;
+        assert_eq!(choose_step(&v), CraftStep::BuyPick);
+        v.quest_mode = true;
+        assert_eq!(choose_step(&v), CraftStep::BuyPick);
+        // No vendor stocks it: nothing to buy, and nothing to sell toward it.
+        v.pick_vendor = false;
+        v.herb_in_reach = false;
+        assert_eq!(choose_step(&v), CraftStep::Idle);
+    }
+
+    #[test]
+    fn with_the_pick_it_mines_until_the_load_is_worth_the_walk_then_smelts_then_smiths() {
+        let mut v = CraftView {
+            vein_in_reach: true,
+            ore: 5,
+            ..base_view()
+        };
+        // Five ore, far from the stations: keep gathering.
+        assert_eq!(choose_step(&v), CraftStep::Gather);
+        // A batch: walk to the forge.
+        v.ore = CRAFT_BATCH;
+        assert_eq!(choose_step(&v), CraftStep::Smelt);
+        // Standing by the stations, two is enough.
+        v.ore = CRAFT_NEAR_BATCH;
+        assert_eq!(choose_step(&v), CraftStep::Gather);
+        v.near_stations = true;
+        assert_eq!(choose_step(&v), CraftStep::Smelt);
+        // Ore smelted, the bars are smithed when a recipe takes them.
+        v.ore = 0;
+        v.bars = 2;
+        v.smithable = true;
+        assert_eq!(choose_step(&v), CraftStep::Smith);
+        v.smithable = false;
+        assert_eq!(choose_step(&v), CraftStep::Gather);
+        // No vein left in reach, but a herb is right nearby: pick the herb before trekking back.
+        v.vein_in_reach = false;
+        v.near_stations = false;
+        v.ore = 1;
+        v.herb_in_reach = true;
+        assert_eq!(choose_step(&v), CraftStep::Gather);
+        // No node left in reach at all: process what there is.
+        v.herb_in_reach = false;
+        assert_eq!(choose_step(&v), CraftStep::Smelt);
+        // A zone without a Forge and an Anvil cannot.
+        v.stations = false;
+        assert_eq!(choose_step(&v), CraftStep::Idle);
+        // A herb in reach still gathers even with no vein and no stations.
+        v.herb_in_reach = true;
+        assert_eq!(choose_step(&v), CraftStep::Gather);
+    }
+
+    #[test]
+    fn spare_pieces_and_a_tight_pack_send_it_to_a_vendor() {
+        let mut v = CraftView {
+            vein_in_reach: true,
+            spare_count: 1,
+            spare_value: 3,
+            ..base_view()
+        };
+        assert_eq!(choose_step(&v), CraftStep::Gather);
+        v.spare_count = SPARE_SELL_AT;
+        assert_eq!(choose_step(&v), CraftStep::Sell);
+        v.spare_count = 1;
+        v.free_slots = PACK_TIGHT;
+        assert_eq!(choose_step(&v), CraftStep::Sell);
+        // Nobody to sell to.
+        v.vendor = false;
+        assert_ne!(choose_step(&v), CraftStep::Sell);
+    }
+
+    #[test]
+    fn the_best_recipe_is_the_most_xp_per_bar_the_level_and_the_bars_allow() {
+        let book = craft::book();
+        let mut known = KnownRecipes::seeded(book);
+        let key = |known: &KnownRecipes, level, bars| {
+            best_smith(book, known, level, bars).map(|r| r.key.as_str())
+        };
+        // One bar: the bracers. Two: the vest, over the bracers. None: nothing.
+        assert_eq!(key(&known, 1, 0), None);
+        assert_eq!(key(&known, 1, 1), Some("flimsy_chain_bracers"));
+        assert_eq!(key(&known, 1, 2), Some("rough_copper_vest"));
+        assert_eq!(key(&known, 4, 40), Some("rough_copper_vest"));
+        // The mace (Blacksmithing 5, 3 bars) beats the vest per bar; the chain vest (10) beats it.
+        assert_eq!(key(&known, 5, 2), Some("rough_copper_vest"));
+        assert_eq!(key(&known, 5, 3), Some("copper_mace"));
+        assert_eq!(key(&known, 10, 4), Some("copper_chain_vest"));
+        assert_eq!(key(&known, 10, 3), Some("copper_mace"));
+        // The dagger is the `scrap` quest's, and ties the vest per bar: the vest is not displaced
+        // until it is known, and then the higher level wins the tie (both are level 1: either).
+        assert!(known.learn("copper_dagger"));
+        assert!(matches!(
+            key(&known, 1, 2),
+            Some("rough_copper_vest" | "copper_dagger")
+        ));
+        assert_eq!(
+            crafted_entries(book).len(),
+            5,
+            "bracers, vest, dagger, mace, chain vest"
+        );
+    }
+
+    #[test]
+    fn the_spares_are_junk_and_every_crafted_piece_but_the_one_kept_to_wear() {
+        let zone = craft_zone();
+        let crafted = [2651, 10421];
+        let mut inv = Inventory::default();
+        // Two vests (one is kept to wear when Defence allows), a bar, a bracers worn and one spare,
+        // a grey pouch.
+        inv.add(&zone.0.item, 10421, 1).unwrap();
+        inv.add(&zone.0.item, 10421, 1).unwrap();
+        inv.add(&zone.0.item, 2840, 5).unwrap();
+        inv.add(&zone.0.item, 2651, 1).unwrap();
+        inv.add(&zone.0.item, 4496, 1).unwrap();
+        inv.place(8, 2651, 1);
+        let no_worn = std::collections::HashSet::new();
+        let spare = spare_items(&inv, &zone, &crafted, &no_worn);
+        // One vest (the second), the pack bracers (a pair is worn), the pouch: 32 + 3 + 5.
+        assert_eq!(spare.len(), 3);
+        assert_eq!(spare.iter().map(|(_, _, v)| *v).sum::<u32>(), 40);
+        // Bars are never spare.
+        let bar = inv
+            .items()
+            .find(|(_, st)| st.entry == 2840)
+            .map(|(_, st)| st.guid)
+            .unwrap();
+        assert!(spare.iter().all(|(g, _, _)| *g != bar));
+
+        // Healing potions keep 2 in the pack; elixirs keep 1 each; herbs and vials are never spare.
+        inv.add(&zone.0.item, 118, 4).unwrap(); // 4 healing potions -> sell 2 (10c)
+        inv.add(&zone.0.item, 2454, 2).unwrap(); // 2 lion's strength -> sell 1 (20c)
+        inv.add(&zone.0.item, 5997, 1).unwrap(); // 1 minor defense -> keep all
+        inv.add(&zone.0.item, 2447, 5).unwrap(); // Peacebloom -> never spare
+        inv.add(&zone.0.item, 3371, 5).unwrap(); // Empty Vial -> never spare
+        let spare2 = spare_items(&inv, &zone, &crafted, &no_worn);
+        assert_eq!(spare2.len(), 5);
+        assert_eq!(spare2.iter().map(|(_, _, v)| *v).sum::<u32>(), 70);
+        let heal_guid = inv
+            .items()
+            .find(|(_, st)| st.entry == 118)
+            .map(|(_, st)| st.guid)
+            .unwrap();
+        assert!(spare2
+            .iter()
+            .any(|&(g, cnt, val)| g == heal_guid && cnt == 2 && val == 10));
+    }
+
+    #[test]
+    fn the_craft_bot_goes_out_only_between_the_quest_bots_steps() {
+        assert!(Calm::default().idle());
+        for calm in [
+            Calm {
+                attacking: true,
+                ..default()
+            },
+            Calm {
+                talking: true,
+                ..default()
+            },
+            Calm {
+                window: true,
+                ..default()
+            },
+            Calm {
+                looting: true,
+                ..default()
+            },
+            Calm {
+                corpse: true,
+                ..default()
+            },
+            Calm {
+                hunted: true,
+                ..default()
+            },
+            Calm {
+                walking: true,
+                ..default()
+            },
+            Calm {
+                resting: true,
+                ..default()
+            },
+            Calm {
+                hurt: true,
+                ..default()
+            },
+        ] {
+            assert!(!calm.idle(), "{calm:?}");
+        }
+    }
+
+    #[test]
+    fn each_milestone_is_reported_once_at_the_clock_it_was_reached() {
+        let mut m = Milestones::default();
+        let levels = |mining: u32, smith: u32, herb: u32, alch: u32| {
+            move |s: Skill| match s {
+                Skill::Mining => mining,
+                Skill::Blacksmithing => smith,
+                Skill::Herbalism => herb,
+                Skill::Alchemy => alch,
+                _ => 1,
+            }
+        };
+        assert!(m.observe(10.0, levels(4, 1, 4, 4)).is_empty());
+        assert_eq!(m.observe(20.0, levels(5, 1, 4, 4)), vec![0]);
+        // Several milestones at once, and never again once reached.
+        assert_eq!(m.observe(30.0, levels(10, 5, 5, 5)), vec![1, 2, 4, 6]);
+        assert!(m.observe(40.0, levels(10, 5, 5, 5)).is_empty());
+        assert_eq!(
+            m.at,
+            [
+                Some(20.0),
+                Some(30.0),
+                Some(30.0),
+                None,
+                Some(30.0),
+                None,
+                Some(30.0),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn the_run_file_keeps_its_old_columns_and_adds_the_crafting_ones() {
+        let report = CraftReport {
+            ore_mined: 31,
+            veins_mined: 20,
+            herbs_gathered: 28,
+            bars_smelted: 28,
+            items_crafted: 13,
+            items_equipped: 2,
+            potions_brewed: 11,
+            potions_drunk: 3,
+            pick_bought_s: Some(412.34),
+            milestones: Milestones {
+                at: [
+                    Some(520.0),
+                    None,
+                    Some(1380.5),
+                    None,
+                    Some(1100.25),
+                    None,
+                    Some(1290.75),
+                    None,
+                ],
+            },
+        };
+        let mut t = Tracker::default();
+        t.begin(&obs(0.0, [0; SKILL_COUNT], 0, false, 0, &[]));
+        t.finish(&obs(1800.0, [0; SKILL_COUNT], 0, false, 0, &[]), true);
+        let extra = |craft| RunExtra {
+            speed: 16.0,
+            load_real_s: 9.0,
+            levels: [4, 3, 2, 6, 5, 5, 5],
+            copper_end: 77,
+            craft,
+            kit: KitReport {
+                kit: "rogue".into(),
+                swaps: 4,
+                off_kit_s: 61.25,
+                fight_s: 300.0,
+                starved_s: 12.5,
+                idle_s: 80.0,
+                lands: ability_keys().into_iter().zip(1..).collect(),
+            },
+        };
+        let csv = run_csv(&t.run_row("r", extra(Some(report))).unwrap());
+        let (header, row) = csv.split_once('\n').unwrap();
+        let header: Vec<&str> = header.split(',').collect();
+        let row: Vec<&str> = row.trim_end().split(',').collect();
+        assert_eq!(header.len(), run_header().len());
+        assert_eq!(row.len(), header.len());
+        // The columns `scripts/balance-report.py` reads sit where they were.
+        assert_eq!(&header[..4], ["run", "completed", "speed", "load_real_s"]);
+        assert_eq!(header[21], "repair_copper");
+        assert_eq!(header[19], "copper_end");
+        let col = |name: &str| row[header.iter().position(|h| *h == name).unwrap()];
+        assert_eq!(col("level_mining"), "6");
+        assert_eq!(col("level_blacksmithing"), "5");
+        assert_eq!(col("level_herbalism"), "5");
+        assert_eq!(col("level_alchemy"), "5");
+        assert_eq!(col("ore_mined"), "31");
+        assert_eq!(col("veins_mined"), "20");
+        assert_eq!(col("bars_smelted"), "28");
+        assert_eq!(col("items_crafted"), "13");
+        assert_eq!(col("items_equipped"), "2");
+        assert_eq!(col("pick_bought_s"), "412.3");
+        assert_eq!(col("mining_5_s"), "520.0");
+        assert_eq!(col("mining_10_s"), "");
+        assert_eq!(col("blacksmithing_5_s"), "1380.5");
+        assert_eq!(col("blacksmithing_10_s"), "");
+        assert_eq!(col("herbs_gathered"), "28");
+        assert_eq!(col("herbalism_5_s"), "1100.2");
+        assert_eq!(col("herbalism_10_s"), "");
+        assert_eq!(col("potions_brewed"), "11");
+        assert_eq!(col("potions_drunk"), "3");
+        assert_eq!(col("alchemy_5_s"), "1290.8");
+        assert_eq!(col("alchemy_10_s"), "");
+        // Without the craft bot the crafting columns are present and empty.
+        let csv = run_csv(&t.run_row("r", extra(None)).unwrap());
+        let (header, row) = csv.split_once('\n').unwrap();
+        let header: Vec<&str> = header.split(',').collect();
+        let row: Vec<&str> = row.trim_end().split(',').collect();
+        assert_eq!(row.len(), header.len());
+        let first = header.iter().position(|h| *h == "ore_mined").unwrap();
+        assert!(
+            row[first..first + 17].iter().all(|f| f.is_empty()),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn alchemy_bot_buys_vials_brews_healing_potions_first_and_then_elixirs() {
+        let zone = craft_zone();
+        let book = craft::book();
+        let known = KnownRecipes::seeded(book);
+
+        // With herbs for a brew and no vials: buy vials once pick is owned and copper suffices.
+        let mut v = CraftView {
+            vial_vendor: true,
+            vial_price: 20,
+            herbs_for_brews: 2,
+            vials: 0,
+            money: 20,
+            ..base_view()
+        };
+        assert_eq!(choose_step(&v), CraftStep::BuyVials);
+        // Once vials and herbs allow a brew, brewing happens anywhere immediately.
+        v.vials = 5;
+        v.brewable = true;
+        assert_eq!(choose_step(&v), CraftStep::Brew);
+
+        // Brewing order: healing potions first until the pack holds 2, then elixirs (highest XP).
+        let mut inv = Inventory::default();
+        inv.add(&zone.0.item, 2447, 2).unwrap(); // 2 Peacebloom
+        inv.add(&zone.0.item, 765, 3).unwrap(); // 3 Silverleaf
+        inv.add(&zone.0.item, 2449, 1).unwrap(); // 1 Earthroot
+        assert_eq!(brews_from_herbs(book, &known, 1, &inv), 3);
+
+        inv.add(&zone.0.item, 3371, 5).unwrap(); // 5 Empty Vials
+        let first = best_brew(book, &known, 1, &inv, &zone.0.item).unwrap();
+        assert_eq!(first.key, "minor_healing_potion");
+
+        // With 2 healing potions already in the pack, prefer the highest-XP elixir (Lion's Strength).
+        inv.add(&zone.0.item, 118, 2).unwrap();
+        let after_two = best_brew(book, &known, 1, &inv, &zone.0.item).unwrap();
+        assert_eq!(after_two.key, "elixir_of_lions_strength");
+
+        // Elixir slot selection skips already-active buffs and finds the next distinct elixir.
+        let mut elixir_inv = Inventory::default();
+        elixir_inv.add(&zone.0.item, 2454, 1).unwrap();
+        elixir_inv.add(&zone.0.item, 5997, 1).unwrap();
+        let cd = super::super::consume::ConsumeCooldowns::default();
+        let mut fx = Effects::default();
+        assert_eq!(
+            find_ready_elixir_slot(&elixir_inv, &fx, &cd).map(|(_, n)| n),
+            Some("Elixir of Lion's Strength")
+        );
+        fx.apply_buff(
+            super::super::effects::Effect::Might,
+            "battle_elixir",
+            300.0,
+            0.10,
+        );
+        assert_eq!(
+            find_ready_elixir_slot(&elixir_inv, &fx, &cd).map(|(_, n)| n),
+            Some("Elixir of Minor Defense")
+        );
+        fx.apply_buff(
+            super::super::effects::Effect::Fortified,
+            "guardian_elixir",
+            300.0,
+            0.10,
+        );
+        assert_eq!(find_ready_elixir_slot(&elixir_inv, &fx, &cd), None);
+    }
+
+    #[test]
+    fn the_run_file_names_its_kit_and_counts_what_landed() {
+        let mut t = Tracker::default();
+        t.begin(&obs(0.0, [0; SKILL_COUNT], 0, false, 0, &[]));
+        let mut end = obs(120.0, [0; SKILL_COUNT], 0, false, 0, &[]);
+        end.damage = 900;
+        t.observe(&end);
+        t.finish(&end, true);
+        let keys = ability_keys();
+        assert_eq!(keys.len(), 8, "two kits of four");
+        let report = KitReport {
+            kit: "rogue".into(),
+            swaps: 2,
+            off_kit_s: 30.0,
+            fight_s: 200.0,
+            starved_s: 8.5,
+            idle_s: 60.0,
+            lands: keys.iter().cloned().zip(0..).collect(),
+        };
+        let row = t
+            .run_row(
+                "r",
+                RunExtra {
+                    speed: 16.0,
+                    load_real_s: 1.0,
+                    levels: [1; SKILL_COUNT],
+                    copper_end: 0,
+                    craft: None,
+                    kit: report,
+                },
+            )
+            .unwrap();
+        let csv = run_csv(&row);
+        let (header, line) = csv.split_once('\n').unwrap();
+        let header: Vec<&str> = header.split(',').collect();
+        let line: Vec<&str> = line.trim_end().split(',').collect();
+        let col = |name: &str| line[header.iter().position(|h| *h == name).unwrap()];
+        assert_eq!(col("kit"), "rogue");
+        assert_eq!(col("damage"), "900");
+        assert_eq!(col("damage_per_min"), "450.0");
+        assert_eq!(col("kit_swaps"), "2");
+        assert_eq!(col("off_kit_s"), "30.0");
+        assert_eq!(col("fight_s"), "200.0");
+        assert_eq!(col("starved_s"), "8.5");
+        assert_eq!(col("idle_s"), "60.0");
+        assert_eq!(col("lands_heroic_strike"), "0");
+        assert_eq!(col("lands_eviscerate"), "7");
+        assert!(keys.contains(&"sinister_strike".to_string()));
+    }
+
+    #[test]
+    fn a_quest_row_names_the_kits_played_inside_its_span() {
+        use Status::{Active, Done};
+        let mut t = Tracker::default();
+        t.begin(&obs(0.0, [0; SKILL_COUNT], 0, false, 0, &[]));
+        let active = [view(1, "q", Active)];
+        let mut o = obs(10.0, [0; SKILL_COUNT], 0, false, 0, &active);
+        o.kit = "rogue";
+        t.observe(&o);
+        o.game_s = 20.0;
+        o.kit = "warrior";
+        t.observe(&o);
+        let done = [view(1, "q", Done)];
+        let mut o = obs(30.0, [0; SKILL_COUNT], 0, false, 0, &done);
+        o.damage = 50;
+        let rows = t.observe(&o);
+        assert_eq!(rows[0].kits, "rogue+warrior");
+        assert_eq!(rows[0].tally.damage, 50);
+    }
+
+    #[test]
+    fn a_kit_name_is_read_from_the_book_or_falls_back() {
+        assert_eq!(parse_kit(None), abilities::HERO_KIT);
+        assert_eq!(parse_kit(Some(" Rogue ")), "rogue");
+        assert_eq!(parse_kit(Some("warrior")), "warrior");
+        assert_eq!(parse_kit(Some("mage")), abilities::HERO_KIT);
+    }
+
+    #[test]
+    fn give_switch_parses_pairs_and_resolves_consumable_keys() {
+        assert_eq!(
+            parse_give("minor_healing_potion:2, elixir_of_lions_strength:1, bad:0"),
+            vec![
+                ("minor_healing_potion".into(), 2),
+                ("elixir_of_lions_strength".into(), 1),
+            ]
+        );
+        assert_eq!(resolve_give_entry("minor_healing_potion"), Some(118));
+        assert_eq!(resolve_give_entry("elixir_of_lions_strength"), Some(2454));
+        assert_eq!(resolve_give_entry("elixir_of_minor_defense"), Some(5997));
+    }
+}

@@ -1,0 +1,274 @@
+# Hearthmoor's gathering nodes and crafting stations.
+#
+# Game rules use semantic keys ("copper_vein", "mining_pick", "copper_ore", "forge", "anvil");
+# WoW 1.12.1 entry, display, lock and spell ids live in [client] and the `client_*` fields so a
+# future engine port only swaps the adapter table.
+
+[client.items]
+mining_pick = 2901
+copper_ore = 2770
+peacebloom = 2447
+silverleaf = 765
+earthroot = 2449
+
+[[node]]
+key = "copper_vein"
+name = "Copper Vein"
+skill = "mining"
+tool_item = "mining_pick"
+swing_secs = 3.0
+yield_item = "copper_ore"
+yield_min = 1
+yield_max = 2
+respawn_secs = 60.0
+xp_per_item = 17.5
+interact_range = 5.0
+client_go_entry = 1731
+client_cast_spell = 2575
+client_go_type = 3
+client_display = 310
+client_scale = 0.5
+client_lock_id = 38
+
+[[node]]
+key = "peacebloom"
+name = "Peacebloom"
+skill = "herbalism"
+swing_secs = 2.0
+yield_item = "peacebloom"
+yield_min = 1
+yield_max = 1
+respawn_secs = 60.0
+xp_per_item = 22.5
+interact_range = 5.0
+client_go_entry = 1618
+client_cast_spell = 2366
+client_go_type = 3
+client_display = 269
+client_scale = 0.5
+client_lock_id = 29
+
+[[node]]
+key = "silverleaf"
+name = "Silverleaf"
+skill = "herbalism"
+swing_secs = 2.0
+yield_item = "silverleaf"
+yield_min = 1
+yield_max = 1
+respawn_secs = 60.0
+xp_per_item = 22.5
+interact_range = 5.0
+client_go_entry = 1617
+client_cast_spell = 2366
+client_go_type = 3
+client_display = 270
+client_scale = 0.6
+client_lock_id = 29
+
+[[node]]
+key = "earthroot"
+name = "Earthroot"
+skill = "herbalism"
+swing_secs = 2.0
+yield_item = "earthroot"
+yield_min = 1
+yield_max = 2
+respawn_secs = 60.0
+xp_per_item = 22.5
+interact_range = 5.0
+client_go_entry = 1619
+client_cast_spell = 2366
+client_go_type = 3
+client_display = 414
+client_scale = 0.4
+client_lock_id = 30
+
+[[station]]
+key = "forge"
+name = "Forge"
+kind = "forge"
+interact_range = 5.0
+client_go_entry = 1685
+client_go_type = 8
+client_display = 411
+client_scale = 1.0
+client_focus_id = 3
+
+[[station]]
+key = "anvil"
+name = "Anvil"
+kind = "anvil"
+interact_range = 5.0
+client_go_entry = 1684
+client_go_type = 8
+client_display = 1744
+client_scale = 1.0
+client_focus_id = 1
+
+# Outdoor Northshire crafting stations beside Janos Hammerknuckle ([-8909.46, -104.163, 82.031]),
+# clear of the abbey roof so the top-down camera sees them.
+[[station_spawn]]
+station = "forge"
+pos = [-8912.5, -103.5, 82.03]
+facing = 4.4
+
+[[station_spawn]]
+station = "anvil"
+pos = [-8906.8, -106.5, 82.03]
+facing = 4.4
+
+# Copper veins on open ground along the quest path, beside the zone file's two near Echo Ridge
+# Mine: the treeline wolves north of the hub, the Echo Ridge kobold camps, and the vineyard
+# brigands. They spawn from the same `copper_vein` definition as the exported ones (WoW
+# coordinates; the height settles onto the terrain). Few and spread, so that a hero who mines what
+# it passes (`devrun.rs`, HEARTHMOOR_AUTOCRAFT) has about two dozen ore, enough for Blacksmithing 5,
+# when the quest chain ends, and has to range for more after it.
+
+# The wolf treeline north of the hub.
+[[node_spawn]]
+node = "copper_vein"
+pos = [-8962.0, -62.0, 90.0]
+facing = 0.8
+
+[[node_spawn]]
+node = "copper_vein"
+pos = [-8978.0, -92.0, 87.0]
+facing = 4.0
+
+[[node_spawn]]
+node = "copper_vein"
+pos = [-8940.0, -74.0, 89.0]
+facing = 2.1
+
+# The road east, between the hub and the kobolds.
+[[node_spawn]]
+node = "copper_vein"
+pos = [-8860.0, -100.0, 82.0]
+facing = 1.4
+
+[[node_spawn]]
+node = "copper_vein"
+pos = [-8830.0, -122.0, 81.0]
+facing = 3.3
+
+# The Echo Ridge kobold camps.
+[[node_spawn]]
+node = "copper_vein"
+pos = [-8790.0, -122.0, 83.0]
+facing = 2.6
+
+[[node_spawn]]
+node = "copper_vein"
+pos = [-8764.0, -128.0, 83.0]
+facing = 5.0
+
+[[node_spawn]]
+node = "copper_vein"
+pos = [-8772.0, -152.0, 82.0]
+facing = 1.0
+
+[[node_spawn]]
+node = "copper_vein"
+pos = [-8780.0, -188.0, 83.0]
+facing = 0.2
+
+# The vineyard brigands to the south.
+[[node_spawn]]
+node = "copper_vein"
+pos = [-9020.0, -300.0, 75.0]
+facing = 2.4
+
+[[node_spawn]]
+node = "copper_vein"
+pos = [-9000.0, -342.0, 74.0]
+facing = 1.7
+
+[[node_spawn]]
+node = "copper_vein"
+pos = [-9060.0, -282.0, 74.0]
+facing = 4.4
+
+# Wild herbs on open ground along the Northshire quest path, beside the zone file's three
+# exported spots to the west: Silverleaf along treelines, Peacebloom across meadows and roads,
+# Earthroot on the rocky slopes of Echo Ridge and the vineyard ridge (WoW coordinates; height
+# settles onto the terrain).
+
+# Wolf treeline north and west of the abbey.
+[[node_spawn]]
+node = "silverleaf"
+pos = [-8952.0, -82.0, 88.3]
+facing = 1.2
+
+[[node_spawn]]
+node = "peacebloom"
+pos = [-8922.0, -56.0, 89.0]
+facing = 3.7
+
+[[node_spawn]]
+node = "silverleaf"
+pos = [-8968.0, -102.0, 86.0]
+facing = 5.1
+
+[[node_spawn]]
+node = "peacebloom"
+pos = [-8984.0, -84.0, 88.0]
+facing = 2.0
+
+# Road east and the woods beside the abbey.
+[[node_spawn]]
+node = "peacebloom"
+pos = [-8846.0, -124.0, 81.4]
+facing = 0.5
+
+[[node_spawn]]
+node = "silverleaf"
+pos = [-8850.0, -86.0, 83.4]
+facing = 4.2
+
+[[node_spawn]]
+node = "peacebloom"
+pos = [-8824.0, -158.0, 81.5]
+facing = 2.8
+
+# Echo Ridge outskirts.
+[[node_spawn]]
+node = "silverleaf"
+pos = [-8804.0, -104.0, 84.5]
+facing = 1.9
+
+[[node_spawn]]
+node = "peacebloom"
+pos = [-8786.0, -170.0, 81.7]
+facing = 5.5
+
+[[node_spawn]]
+node = "earthroot"
+pos = [-8758.0, -148.0, 84.0]
+facing = 0.9
+
+[[node_spawn]]
+node = "earthroot"
+pos = [-8774.0, -118.0, 83.5]
+facing = 3.1
+
+# Path south and the Northshire vineyard.
+[[node_spawn]]
+node = "peacebloom"
+pos = [-8950.0, -248.0, 76.7]
+facing = 1.6
+
+[[node_spawn]]
+node = "silverleaf"
+pos = [-8984.0, -220.0, 73.6]
+facing = 4.8
+
+[[node_spawn]]
+node = "peacebloom"
+pos = [-9008.0, -322.0, 75.7]
+facing = 0.3
+
+[[node_spawn]]
+node = "earthroot"
+pos = [-9038.0, -366.0, 74.5]
+facing = 2.5

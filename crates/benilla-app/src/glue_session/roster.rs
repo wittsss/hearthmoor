@@ -38,11 +38,11 @@ impl RunPick {
 
 /// The account roster and the pick policy's memory.
 #[derive(Resource, Default)]
-pub(crate) struct Roster {
-    pub(crate) chars: Vec<Character>,
+pub struct Roster {
+    pub chars: Vec<Character>,
     /// The guid picked; kept in-world so a reconnect's roster is answered with it, cleared by a
     /// logout so the roster is shown.
-    pub(crate) pending_pick: Option<u64>,
+    pub pending_pick: Option<u64>,
     /// `WOW_CHAR`: auto-pick this name on the first roster only.
     env_char: Option<String>,
     /// The realm-list entry this session connected to, refreshed with each roster.

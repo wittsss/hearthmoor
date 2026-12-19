@@ -1,0 +1,32 @@
+version = 3
+name = "Aldric"
+money = 245
+
+# Hearthmoor's old curve, 40 * (level - 1)^2.2: Melee 7 is 2,061 and 8 is 2,893, so 2,477 is
+# halfway; Defence 3 is 184, Heroic Strike 5 is 844, Thunder Clap 2 is 40.
+[xp]
+defence = 184
+heroic_strike = 844
+melee = 2477
+thunder_clap = 40
+
+[quests.wolves]
+done = true
+progress = []
+
+[quests.discipline]
+done = true
+progress = []
+
+[quests.thunder]
+done = true
+progress = []
+
+[[items]]
+slot = 15
+entry = 25
+lost = 4
+
+[[items]]
+slot = 23
+entry = 6070
