@@ -358,7 +358,7 @@ impl CraftRefusal {
                     .collect();
                 format!("Need {}", parts.join(", "))
             }
-            CraftRefusal::PackFull => "Pack is full".into(),
+            CraftRefusal::PackFull => "Your pack is full: make room to craft.".into(),
         }
     }
 }
