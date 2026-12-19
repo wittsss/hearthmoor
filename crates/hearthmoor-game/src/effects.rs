@@ -133,6 +133,14 @@ impl Effects {
         }
     }
 
+    /// Removes `e` from the unit; how many stacks were cleared (0 when absent).
+    pub(super) fn remove(&mut self, e: Effect) -> u8 {
+        match self.active.iter().position(|a| a.effect == e) {
+            Some(i) => self.active.swap_remove(i).stacks,
+            None => 0,
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.active.clear();
     }
@@ -284,6 +292,20 @@ mod tests {
         fx.apply(Effect::Sundered, 0.0);
         fx.tick(5.0);
         assert!(fx.has(Effect::Sundered), "a new stack refreshed the time");
+    }
+
+    #[test]
+    fn removing_an_effect_clears_all_stacks_and_leaves_the_rest() {
+        let mut fx = Effects::default();
+        assert_eq!(fx.remove(Effect::Sundered), 0);
+        for _ in 0..3 {
+            fx.apply(Effect::Sundered, 0.0);
+        }
+        fx.apply(Effect::Bleeding, 40.0);
+        assert_eq!(fx.remove(Effect::Sundered), 3);
+        assert!(!fx.has(Effect::Sundered));
+        assert_eq!(fx.stacks(Effect::Sundered), 0);
+        assert!(fx.has(Effect::Bleeding), "other effects stay intact");
     }
 
     #[test]
