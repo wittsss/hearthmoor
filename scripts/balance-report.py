@@ -4,7 +4,9 @@ quest and a summary per run, flagging what looks off.
 
     python scripts/balance-report.py target/balance/<stamp>
 
-Reads every <stamp>-quests.csv and <stamp>-run.csv in the folder (standard library only). Flags a
+Reads every <stamp>-quests.csv and <stamp>-run.csv in the folder (standard library only), and
+schedule.csv (each run's real start and end, written by balance-run.ps1) when there is one, to show
+how long the batch took and how much the runs overlapped. Flags a
 quest whose median game time is over SLOW_MEDIAN_S, or that killed the hero more than
 MAX_DEATHS times in any run. Exit status 0 whatever the flags; 2 when there is nothing to read.
 """
@@ -137,6 +139,77 @@ def run_section(runs):
         )
 
 
+def read_schedule(folder):
+    path = folder / "schedule.csv"
+    if not path.exists():
+        return []
+    with path.open(newline="", encoding="utf-8") as f:
+        return [r for r in csv.DictReader(f) if r.get("run")]
+
+
+def overlap_s(a, b):
+    return max(0.0, min(a["end"], b["end"]) - max(a["start"], b["start"]))
+
+
+def schedule_section(folder, runs):
+    """Wall clock of the batch and, per run, how many others ran alongside it. Returns flags."""
+    sched = read_schedule(folder)
+    if not sched:
+        return []
+    for r in sched:
+        r["start"], r["end"] = float(r["start_unix"]), float(r["end_unix"])
+    t0 = min(r["start"] for r in sched)
+    by_stamp = {r["run"]: r for r in runs}
+    out, ratios, flags = [], {}, []
+    for r in sorted(sched, key=lambda r: r["start"]):
+        wall = r["end"] - r["start"]
+        others = sum(overlap_s(r, o) for o in sched if o is not r)
+        run = by_stamp.get(r["stamp"])
+        ratio = ""
+        if run is not None and float(run["game_s"]) > 0:
+            # Real seconds per game second, in units of 1/speed: 1.0 is the game keeping pace with
+            # its speed setting; more means frames were slower than the speed asked for.
+            ratio_v = float(run["real_s"]) * float(run["speed"]) / float(run["game_s"])
+            ratios[r["run"]] = ratio_v
+            ratio = f"{ratio_v:.2f}"
+        out.append(
+            [
+                r["run"],
+                r["seed"],
+                clock(r["start"] - t0),
+                clock(r["end"] - t0),
+                clock(wall),
+                f"{others / wall:.1f}" if wall > 0 else "0.0",
+                ratio,
+                f"{int(r['hitch_ms']) / 1000:.0f}" if int(r["hitch_ms"]) else "",
+                "" if r["verdict"] == "ok" else "INVALID",
+            ]
+        )
+    wall_total = max(r["end"] for r in sched) - t0
+    busy = sum(r["end"] - r["start"] for r in sched)
+    print(
+        f"\nWall clock: {len(sched)} run(s) in {clock(wall_total)} "
+        f"({busy / wall_total:.1f} runs in flight on average, {clock(busy)} of play)"
+    )
+    header = ["run", "seed", "start", "end", "wall", "others alongside", "real/game x speed", "hitch s", ""]
+    table(header, out, left=0)
+    if len(ratios) > 1:
+        lo, hi = min(ratios.values()), max(ratios.values())
+        if hi > 1.25 * lo:
+            flags.append(
+                f"real time per game second varies {lo:.2f}x to {hi:.2f}x between runs: the "
+                "slower ones shared the machine with more runs, so their frames (and combat steps) "
+                "were coarser; compare their quest times with a run that had it to itself"
+            )
+    for r in sched:
+        if int(r["hitch_ms"]) > 30000:
+            flags.append(
+                f"run {r['run']}: one frame blocked {int(r['hitch_ms']) / 1000:.0f} s (something "
+                "else held the machine); its real-second columns are inflated"
+            )
+    return flags
+
+
 def main(argv):
     if len(argv) != 2:
         print(__doc__)
@@ -159,7 +232,10 @@ def main(argv):
         for r in runs
         if float(r["real_s"]) > STALL_RATIO * float(r["game_s"]) / float(r["speed"])
     ]
+    sched_flags = schedule_section(folder, runs)
     print("\nFlags")
+    for f in sched_flags:
+        print(f"  {f}")
     if cut:
         print(f"  run(s) cut off before every quest was done: {', '.join(cut)}")
     for run, extra in stalled:
@@ -170,7 +246,7 @@ def main(argv):
         )
     for n, title, why in flags:
         print(f"  quest {n} {title!r}: {'; '.join(why)}")
-    if not flags and not cut and not stalled:
+    if not flags and not cut and not stalled and not sched_flags:
         print("  none")
     overlapping = sorted({int(r["n"]) for r in quests if r.get("overlaps")})
     if overlapping:

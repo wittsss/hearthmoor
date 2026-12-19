@@ -118,7 +118,12 @@ mended.
   character window before and after.
 - `HEARTHMOOR_EXIT_WHEN_DONE=1` quits when the chain is done.
 - `HEARTHMOOR_TOUR=1` visits each quest giver, logs whether they stand indoors and takes a picture.
-- `HEARTHMOOR_SPEED=3` runs game time at 3×.
+- `HEARTHMOOR_SPEED=3` runs game time at 3× (clamped to `0.1`–`16`). Above 4×, `Time<Virtual>`'s
+  `max_delta` shrinks (`(1.0 / speed).min(0.25)`) because Bevy clamps raw frame time before scaling,
+  keeping each hitch frame bounded to one game second, and the bot's dialog and loot pauses run on
+  game time rather than real time.
+- `HEARTHMOOR_SEED=<n>` seeds the game's random rolls (wander points, damage). Frame timing is still
+  real, so runs with the same seed are similar rather than identical.
 - `HEARTHMOOR_SHOTS=<dir>` and `HEARTHMOOR_SHOT_EVERY=<s>` write pictures.
 - `HEARTHMOOR_MAX_S=<s>` quits after that many seconds.
 - `HEARTHMOOR_DIE_AT=40,70,100` drops the hero dead at each of those real seconds in; with
@@ -157,17 +162,20 @@ The log says `balance: run <stamp> clock started`, a `balance: quest ...` line p
 `balance: wrote ...` at the end; a run is valid when it has all of them and `bot: every quest is
 done`.
 
-`scripts/balance-run.ps1 -Runs N [-Speed X] [-Profile dev|play]` builds once and plays N runs
-one after another, each with its own scratch `BENILLA_HOME`, into `target/balance/<stamp>/`, checks
-each run from its log, and prints the report. Its default speed is 4x; at higher speeds combat
-steps in coarser frames, so the numbers drift from the 1x game. The game's random rolls are seeded
-from the clock and there is no `HEARTHMOOR_SEED` (it would need a change to `rng.rs`), so runs
-differ. `scripts/balance-report.py <folder>` (standard library only) reads the CSVs again at any
-time: a table per quest (median and worst game time, deaths, XP), a summary per run, and flags for
-any quest whose median game time is over five minutes or that killed the hero more than once in a
-run.
+`scripts/balance-run.ps1 -Runs N [-Speed X] [-Parallel P] [-Seed S] [-Profile dev|play] [-NoBuild]`
+builds once and plays N runs, up to `-Parallel` at a time (default 3), each with its own scratch
+`BENILLA_HOME`, seed (`-Seed` + run index) and log into `target/balance/<stamp>/`. It records each
+run's real start, end and worst frame hitch in `schedule.csv`, checks each run from its log, and
+prints the report. Its default speed is 4×; up to 16× stays within ~10% of 4× on quest times and
+deaths while finishing a 5-run `-Parallel 3` batch in about 2 minutes of wall time. Because frame
+timing is real, `HEARTHMOOR_SEED` makes runs comparable rather than bit-identical.
+`scripts/balance-report.py <folder>` (standard library only) reads the CSVs and `schedule.csv` again
+at any time: a table per quest (median and worst game time, deaths, XP), a summary per run, a
+wall-clock / concurrency table (`real/game x speed` flags when parallel runs slow each other), and
+flags for any quest whose median game time is over five minutes or that killed the hero more than
+once in a run.
 
 ```powershell
-.\scripts\balance-run.ps1 -Runs 5 -Speed 4
+.\scripts\balance-run.ps1 -Runs 5 -Speed 16 -Parallel 3
 python scripts\balance-report.py target\balance\<stamp>
 ```
