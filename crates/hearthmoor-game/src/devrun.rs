@@ -5,7 +5,11 @@
 //!   rests when hurt, hands in. `HEARTHMOOR_EXIT_WHEN_DONE=1` quits once every quest is done.
 //! - `HEARTHMOOR_TOUR=1` stands the hero beside each quest person in turn, logs whether they stand
 //!   indoors, and takes a picture of each, then quits.
-//! - `HEARTHMOOR_SPEED=<x>` runs game time `x` times as fast.
+//! - `HEARTHMOOR_SPEED=<x>` runs game time `x` times as fast (0.1 to 16); the virtual clock's
+//!   `max_delta` shrinks above 4x (`(1.0 / x).min(0.25)`) because Bevy clamps raw real frame time
+//!   *before* multiplying by speed — keeping each hitch frame bounded to 1 game second.
+//! - `HEARTHMOOR_SEED=<n>` seeds the game's random rolls (wander points, damage). Frame timing is
+//!   still real, so a seeded run is similar to another, not identical.
 //! - `HEARTHMOOR_SHOTS=<dir>` writes pictures there: the first offer, the first hand-in, every
 //!   `HEARTHMOOR_SHOT_EVERY` seconds (default 90) and the end.
 //! - `HEARTHMOOR_SHOT=<png>` writes one picture at `HEARTHMOOR_SHOT_AT` seconds (default 30) and
@@ -55,6 +59,26 @@ fn env_f32(key: &str) -> Option<f32> {
     std::env::var(key).ok().and_then(|v| v.parse().ok())
 }
 
+fn env_u64(key: &str) -> Option<u64> {
+    std::env::var(key).ok().and_then(|v| v.trim().parse().ok())
+}
+
+/// Fastest `HEARTHMOOR_SPEED`.
+const MAX_SPEED: f32 = 16.0;
+
+/// `HEARTHMOOR_SPEED` clamped to `0.1..=MAX_SPEED`.
+fn game_speed() -> Option<f32> {
+    env_f32("HEARTHMOOR_SPEED").map(|s| s.clamp(0.1, MAX_SPEED))
+}
+
+/// The longest raw real frame the virtual clock counts before multiplying by `speed`. Bevy's
+/// `Time<Virtual>` clamps raw delta first and scales second, so shrinking `max_delta` above 4x
+/// keeps a shader-compile or disk hitch bounded to 1.0 game second (matching 4x at Bevy's 0.25 s
+/// default) without throttling normal frames (>= `speed` FPS).
+fn max_delta(speed: f32) -> std::time::Duration {
+    std::time::Duration::from_secs_f32((1.0 / speed.max(0.1)).min(0.25))
+}
+
 /// A comma-separated list of seconds in `key` (`"40,70"`); unparsable entries are skipped.
 fn env_secs(key: &str) -> Vec<f32> {
     std::env::var(key)
@@ -101,10 +125,15 @@ pub(super) fn plugin(app: &mut App) {
             },
         );
     }
-    if let Some(speed) = env_f32("HEARTHMOOR_SPEED") {
+    if let Some(speed) = game_speed() {
         app.add_systems(Startup, move |mut t: ResMut<Time<Virtual>>| {
-            t.set_relative_speed(speed.clamp(0.1, 8.0));
+            t.set_relative_speed(speed);
+            t.set_max_delta(max_delta(speed));
         });
+    }
+    if let Some(seed) = env_u64("HEARTHMOOR_SEED") {
+        // After the game's own `init_resource`, so this one wins.
+        app.insert_resource(super::rng::Rng::seeded(seed));
     }
     app.init_resource::<Shots>()
         .add_systems(PostUpdate, (take_shots, deadline));
@@ -490,7 +519,7 @@ fn wear_rewards(
 /// Plays the quest chain.
 #[allow(clippy::too_many_arguments)]
 fn autoquest(
-    real: Res<Time<Real>>,
+    (real, game): (Res<Time<Real>>, Res<Time>),
     zone: Res<Zone>,
     mut bot: ResMut<Bot>,
     mut shots: ResMut<Shots>,
@@ -513,6 +542,7 @@ fn autoquest(
     (mut looting, corpses, purse, mut requests, shop, mut sales, tables): Trade,
 ) {
     let now = real.elapsed_secs();
+    let game_now = game.elapsed_secs();
     if quests.all_done() {
         if bot.done_at.is_none() {
             bot.done_at = Some(now);
@@ -550,9 +580,10 @@ fn autoquest(
     }
     bot.was_dead = false;
 
-    // A window open: read it, then press what a player would.
+    // A window open: read it, then press what a player would. Uses game time so higher
+    // HEARTHMOOR_SPEED does not inflate quest times with fixed real-second pauses.
     if let Some(open) = &dialog.open {
-        bot.reading += real.delta_secs();
+        bot.reading += game.delta_secs();
         if bot.reading < 1.2 {
             return;
         }
@@ -661,11 +692,11 @@ fn autoquest(
     }
 
     // Loot what lies near through the stock loot window: open it, look, then take everything
-    // with the window's own requests and close it.
+    // with the window's own requests and close it (timed in game seconds so speed does not drift).
     if looting.is_open() {
-        let opened = *bot.loot_window.get_or_insert(now);
+        let opened = *bot.loot_window.get_or_insert(game_now);
         shots.ask(now, 0.4, "loot_window");
-        if now - opened > 1.0 {
+        if game_now - opened > 1.0 {
             requests.0.push(ClientCommand::LootMoney);
             for slot in 0..16 {
                 requests.0.push(ClientCommand::AutostoreLootItem { slot });
@@ -1336,6 +1367,28 @@ fn run_csv(r: &RunRow) -> String {
     out
 }
 
+/// The stamp for a run starting at `unix`, with its run file reserved in `dir`: runs started in
+/// the same second (several at once, `scripts/balance-run.ps1 -Parallel`) take the next free
+/// second, so no two share file names. The stamp may be a few seconds late; it only names files.
+fn claim_stamp(dir: &std::path::Path, unix: u64) -> String {
+    if std::fs::create_dir_all(dir).is_err() {
+        return utc_stamp(unix);
+    }
+    for at in unix..unix + 600 {
+        let stamp = utc_stamp(at);
+        let claimed = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(format!("{stamp}-run.csv")));
+        match claimed {
+            Ok(_) => return stamp,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => break,
+        }
+    }
+    utc_stamp(unix)
+}
+
 /// `YYYYMMDD-HHMMSS` in UTC for a Unix time (Hinnant's civil-from-days).
 fn utc_stamp(unix_s: u64) -> String {
     let days = (unix_s / 86_400) as i64;
@@ -1463,7 +1516,7 @@ fn record_balance(
         let unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        bal.stamp = utc_stamp(unix);
+        bal.stamp = claim_stamp(&bal.dir, unix);
         bal.load_real_s = obs.real_s;
         bal.tracker.begin(&obs);
         info!(
@@ -1489,7 +1542,7 @@ fn record_balance(
     if done || exiting {
         bal.tracker.finish(&obs, done);
         let extra = RunExtra {
-            speed: env_f32("HEARTHMOOR_SPEED").map_or(1.0, |s| s.clamp(0.1, 8.0)),
+            speed: game_speed().unwrap_or(1.0),
             load_real_s: bal.load_real_s,
             levels: Skill::ALL.map(|s| skills.level(s)),
             copper_end: purse.money,
@@ -1668,6 +1721,26 @@ mod tests {
         assert_eq!(lines[3], "r,3,q3,Later,200.0,10.0,3.3,1,6,10,20,4,34,33,7,");
         assert_eq!(csv_field("plain"), "plain");
         assert_eq!(csv_field("a\nb"), "\"a\nb\"");
+    }
+
+    #[test]
+    fn the_virtual_clock_hitch_cap_keeps_game_steps_bounded() {
+        let ms = |x: f32| max_delta(x).as_millis();
+        assert_eq!(ms(0.1), 250);
+        assert_eq!(ms(4.0), 250);
+        assert_eq!(ms(8.0), 125);
+        assert_eq!(ms(16.0), 62);
+    }
+
+    #[test]
+    fn runs_started_in_the_same_second_get_their_own_stamp() {
+        let dir = std::env::temp_dir().join(format!("hm-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = claim_stamp(&dir, 1_000_000_000);
+        let b = claim_stamp(&dir, 1_000_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(a, "20010909-014640");
+        assert_eq!(b, "20010909-014641");
     }
 
     #[test]

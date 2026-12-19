@@ -1,4 +1,5 @@
-//! A small xorshift generator: wander points, damage rolls. Seeded from the clock.
+//! A small xorshift generator: wander points, damage rolls. Seeded from the clock, or by
+//! `HEARTHMOOR_SEED` (`devrun.rs`).
 
 use bevy::prelude::*;
 
@@ -15,8 +16,7 @@ impl Default for Rng {
 }
 
 impl Rng {
-    /// A fixed sequence, for tests.
-    #[cfg(test)]
+    /// A fixed sequence, for tests and `HEARTHMOOR_SEED`.
     pub(super) fn seeded(seed: u64) -> Self {
         Self(seed | 1)
     }

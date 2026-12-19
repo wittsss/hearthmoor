@@ -2,25 +2,34 @@
 # (HEARTHMOOR_BALANCE, see crates/hearthmoor-game/src/devrun.rs) into one folder, then prints the
 # report.
 #
-#   scripts/balance-run.ps1 -Runs 5                  # five runs at 4x game speed
+#   scripts/balance-run.ps1 -Runs 5                  # five runs at 4x game speed, three at a time
 #   scripts/balance-run.ps1 -Runs 3 -Speed 8         # faster, coarser frames
+#   scripts/balance-run.ps1 -Runs 5 -Parallel 1      # one after another, no overlap
+#   scripts/balance-run.ps1 -Runs 5 -Seed 100        # run i is seeded 100 + i
 #   scripts/balance-run.ps1 -Runs 5 -Profile play    # the release-like `play` build
 #   scripts/balance-run.ps1 -Runs 5 -NoBuild         # play the binary that is already built
 #
-# Builds once, then plays the runs one after another. Each run gets its own scratch BENILLA_HOME,
-# so your real save is never touched, and its own log. Everything lands in
-# target/balance/<UTC stamp>/: <run-stamp>-quests.csv and <run-stamp>-run.csv per run,
-# run-<n>.log, and scratch/run-<n>/ (the throwaway save). The game's random rolls are seeded from
-# the clock, and HEARTHMOOR_SEED does not exist: seeding needs a change to rng.rs.
+# Builds once, then plays the runs, up to -Parallel at a time. Each run gets its own scratch
+# BENILLA_HOME, so your real save is never touched, its own seed (HEARTHMOOR_SEED: -Seed plus the
+# run's number) and its own log. Everything lands in target/balance/<UTC stamp>/:
+# <run-stamp>-quests.csv and <run-stamp>-run.csv per run, run-<n>.log, schedule.csv (each run's
+# real start and end, seed and verdict, which the report uses to say when runs slowed each other)
+# and scratch/run-<n>/ (the throwaway save). A seed fixes the game's random rolls, not its frame
+# timing, so a seeded run is similar to another with that seed, never identical.
 #
 # A run is checked from its log before it counts: the world loaded (the balance clock started),
 # every quest handed in, "every quest is done", and both CSVs written with completed=1. A run that
 # fails the check is listed and left out of the exit code's success.
 param(
     [Parameter(Mandatory = $true)][ValidateRange(1, 100)][int]$Runs,
-    # Game time multiplier (HEARTHMOOR_SPEED, 0.1 - 8). Higher is quicker but steps combat in
-    # coarser frames, so the numbers are a little off the 1x game.
+    # Game time multiplier (HEARTHMOOR_SPEED, 0.1 - 16). Higher is quicker but steps combat in
+    # coarser frames, so the numbers drift from the 1x game; see docs/HEARTHMOOR.md.
     [double]$Speed = 4,
+    # Games running at once. Each is a full client, so more than three or four starve each other
+    # of CPU/GPU and the frames (and the combat steps) get coarser; schedule.csv shows when.
+    [ValidateRange(1, 16)][int]$Parallel = 3,
+    # Base seed: run i plays HEARTHMOOR_SEED = Seed + i. Default: from the clock, printed.
+    [uint32]$Seed = 0,
     # Cargo profile to build and run: dev (target/debug) or play (target/play).
     [ValidateSet('dev', 'play')][string]$Profile = 'dev',
     # Real seconds one run may take before the bot stops it (HEARTHMOOR_MAX_S).
@@ -49,73 +58,114 @@ $ErrorActionPreference = 'Stop'
 if ($built -ne 0) { throw "cargo build failed ($built)" }
 if (-not (Test-Path $exe)) { throw "no $exe after the build" }
 
+if ($Seed -eq 0) { $Seed = [uint32]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() % 1000000) * 100 }
+$Parallel = [Math]::Min($Parallel, $Runs)
+
 $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')
 $folder = Join-Path $root "target\balance\$stamp"
 New-Item -ItemType Directory -Force $folder | Out-Null
-Write-Host "balance: $Runs run(s) at ${Speed}x, writing to $folder"
+Write-Host "balance: $Runs run(s) at ${Speed}x, $Parallel at a time, seeds $($Seed + 1)..$($Seed + $Runs), writing to $folder"
 
 # What this shell had before, restored at the end.
 $keys = 'WOW_UNATTENDED', 'WOW_NOSOUND', 'HEARTHMOOR_AUTOQUEST', 'HEARTHMOOR_EXIT_WHEN_DONE',
-'HEARTHMOOR_SPEED', 'HEARTHMOOR_MAX_S', 'HEARTHMOOR_BALANCE', 'BENILLA_HOME'
+'HEARTHMOOR_SPEED', 'HEARTHMOOR_MAX_S', 'HEARTHMOOR_BALANCE', 'HEARTHMOOR_SEED', 'BENILLA_HOME'
 $saved = @{}
 foreach ($k in $keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
 
+function Get-UnixNow { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0 }
+
+$schedule = Join-Path $folder 'schedule.csv'
+'run,seed,speed,stamp,start_unix,end_unix,hitch_ms,verdict' | Set-Content $schedule -Encoding ascii
+
+# Judges a finished run from its log and files; returns the stamp, the worst frame hitch and the
+# list of problems.
+function Test-Run($job) {
+    $text = (Get-Content $job.log, $job.err -ErrorAction SilentlyContinue) -join "`n"
+    $problems = @()
+    if ($job.proc.ExitCode -ne 0) { $problems += "exit code $($job.proc.ExitCode)" }
+    $runStamp = ''
+    if ($text -match 'balance: run (\S+) clock started') { $runStamp = $Matches[1] }
+    else { $problems += 'the world never loaded (no clock start)' }
+    $handed = ([regex]::Matches($text, 'balance: quest \d+ ')).Count
+    if ($handed -lt 1) { $problems += 'no quest handed in' }
+    if ($text -notmatch 'bot: every quest is done') { $problems += 'no "every quest is done"' }
+    if ($runStamp) {
+        $file = Join-Path $folder "$runStamp-run.csv"
+        $row = $null
+        if (Test-Path $file) { $row = Import-Csv $file }
+        if (-not $row) { $problems += 'no run csv' }
+        elseif ($row.completed -ne '1') { $problems += 'run csv says completed=0 (cut off)' }
+    }
+    # A frame the process sat blocked for (a busy disk, a sleeping display, another build) stretches
+    # the real seconds but not the game seconds, beyond what the clock's step cap allows.
+    $hitch = 0
+    foreach ($m in [regex]::Matches($text, 'frame hitch: (\d+) ms')) { $hitch = [Math]::Max($hitch, [int64]$m.Groups[1].Value) }
+    [pscustomobject]@{ stamp = $runStamp; handed = $handed; hitch = $hitch; problems = $problems }
+}
+
 $failed = @()
+$active = @()
+$next = 1
+$done = 0
 $total = [Diagnostics.Stopwatch]::StartNew()
 try {
-    for ($i = 1; $i -le $Runs; $i++) {
-        $home_ = Join-Path $folder "scratch\run-$i"
-        New-Item -ItemType Directory -Force $home_ | Out-Null
-        $log = Join-Path $folder "run-$i.log"
-        $err = Join-Path $folder "run-$i.err.log"
-        $env:WOW_UNATTENDED = '1'
-        $env:WOW_NOSOUND = '1'
-        $env:HEARTHMOOR_AUTOQUEST = '1'
-        $env:HEARTHMOOR_EXIT_WHEN_DONE = '1'
-        $env:HEARTHMOOR_SPEED = "$Speed"
-        $env:HEARTHMOOR_MAX_S = "$MaxSeconds"
-        $env:HEARTHMOOR_BALANCE = $folder
-        $env:BENILLA_HOME = $home_
-
-        $before = @(Get-ChildItem $folder -Filter '*-run.csv' -ErrorAction SilentlyContinue).Count
-        $clock = [Diagnostics.Stopwatch]::StartNew()
-        $p = Start-Process -FilePath $exe -WorkingDirectory $root -NoNewWindow -PassThru -Wait `
-            -RedirectStandardOutput $log -RedirectStandardError $err
-        $clock.Stop()
-
-        # The run's proof, from its log and its files.
-        $text = (Get-Content $log, $err -ErrorAction SilentlyContinue) -join "`n"
-        $problems = @()
-        if ($p.ExitCode -ne 0) { $problems += "exit code $($p.ExitCode)" }
-        if ($text -notmatch 'balance: run \S+ clock started') { $problems += 'the world never loaded (no clock start)' }
-        $handed = ([regex]::Matches($text, 'balance: quest \d+ ')).Count
-        if ($handed -lt 1) { $problems += 'no quest handed in' }
-        if ($text -notmatch 'bot: every quest is done') { $problems += 'no "every quest is done"' }
-        $csv = @(Get-ChildItem $folder -Filter '*-run.csv' | Sort-Object Name | Select-Object -Skip $before)
-        if ($csv.Count -ne 1) { $problems += "expected one new run csv, found $($csv.Count)" }
-        else {
-            $row = Import-Csv $csv[0].FullName
-            if ($row.completed -ne '1') { $problems += 'run csv says completed=0 (cut off)' }
+    while ($next -le $Runs -or $active.Count -gt 0) {
+        while ($next -le $Runs -and $active.Count -lt $Parallel) {
+            $i = $next
+            $next++
+            $home_ = Join-Path $folder "scratch\run-$i"
+            New-Item -ItemType Directory -Force $home_ | Out-Null
+            $job = [pscustomobject]@{
+                i    = $i
+                seed = $Seed + $i
+                log  = Join-Path $folder "run-$i.log"
+                err  = Join-Path $folder "run-$i.err.log"
+                proc = $null
+                t0   = 0.0
+            }
+            $env:WOW_UNATTENDED = '1'
+            $env:WOW_NOSOUND = '1'
+            $env:HEARTHMOOR_AUTOQUEST = '1'
+            $env:HEARTHMOOR_EXIT_WHEN_DONE = '1'
+            $env:HEARTHMOOR_SPEED = "$Speed"
+            $env:HEARTHMOOR_MAX_S = "$MaxSeconds"
+            $env:HEARTHMOOR_BALANCE = $folder
+            $env:HEARTHMOOR_SEED = "$($job.seed)"
+            $env:BENILLA_HOME = $home_
+            $job.t0 = Get-UnixNow
+            $job.proc = Start-Process -FilePath $exe -WorkingDirectory $root -NoNewWindow -PassThru `
+                -RedirectStandardOutput $job.log -RedirectStandardError $job.err
+            $null = $job.proc.Handle # keeps the exit code readable after the process ends
+            $active += $job
+            Write-Host ("run {0}/{1}: started (seed {2}, {3} running)" -f $i, $Runs, $job.seed, $active.Count)
         }
-        # A frame the process sat blocked for (a busy disk, a sleeping display) stretches the real
-        # seconds but not the game seconds: the game's clock steps at most a quarter second a frame.
-        $hitch = 0
-        foreach ($m in [regex]::Matches($text, 'frame hitch: (\d+) ms')) { $hitch = [Math]::Max($hitch, [int64]$m.Groups[1].Value) }
-        $note = ''
-        if ($hitch -gt 30000) { $note = (" (note: one frame blocked {0:N0} s, so its real-second columns are inflated)" -f ($hitch / 1000)) }
-        if ($problems.Count -eq 0) {
-            Write-Host ("run {0}/{1}: ok, {2} quests handed in, {3:N0} real s{4}" -f $i, $Runs, $handed, $clock.Elapsed.TotalSeconds, $note)
-        }
-        else {
-            $failed += $i
-            Write-Host ("run {0}/{1}: INVALID ({2}) - see {3}" -f $i, $Runs, ($problems -join '; '), $log)
+        Start-Sleep -Seconds 2
+        foreach ($job in @($active | Where-Object { $_.proc.HasExited })) {
+            $t1 = Get-UnixNow
+            $active = @($active | Where-Object { $_.i -ne $job.i })
+            $done++
+            $r = Test-Run $job
+            $note = ''
+            if ($r.hitch -gt 30000) { $note = (" (note: one frame blocked {0:N0} s, so its real-second columns are inflated)" -f ($r.hitch / 1000)) }
+            $verdict = 'ok'
+            if ($r.problems.Count -gt 0) { $verdict = ($r.problems -join '; ') -replace ',', ' ' }
+            ('{0},{1},{2},{3},{4:F3},{5:F3},{6},{7}' -f $job.i, $job.seed, $Speed, $r.stamp, $job.t0, $t1, $r.hitch, $verdict) |
+                Add-Content $schedule -Encoding ascii
+            if ($r.problems.Count -eq 0) {
+                Write-Host ("run {0}/{1}: ok, {2} quests handed in, {3:N0} real s{4} ({5} of {1} finished)" -f $job.i, $Runs, $r.handed, ($t1 - $job.t0), $note, $done)
+            }
+            else {
+                $failed += $job.i
+                Write-Host ("run {0}/{1}: INVALID ({2}) - see {3}" -f $job.i, $Runs, ($r.problems -join '; '), $job.log)
+            }
         }
     }
 }
 finally {
+    foreach ($job in $active) { if (-not $job.proc.HasExited) { Stop-Process -Id $job.proc.Id -Force -ErrorAction SilentlyContinue } }
     foreach ($k in $keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
 }
-Write-Host ("balance: {0} run(s) in {1:N1} min, {2} invalid" -f $Runs, $total.Elapsed.TotalMinutes, $failed.Count)
+Write-Host ("balance: {0} run(s) in {1:N1} min wall clock, {2} at a time, {3} invalid" -f $Runs, $total.Elapsed.TotalMinutes, $Parallel, $failed.Count)
 
 $report = Join-Path $PSScriptRoot 'balance-report.py'
 python -I $report $folder
