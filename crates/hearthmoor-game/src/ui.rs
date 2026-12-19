@@ -8,6 +8,7 @@ use super::combat::{HeroState, Target};
 use super::creatures::Creature;
 use super::data::Zone;
 use super::effects::Afflictions;
+use super::settings::{AudioChannel, Settings, SettingsMenu, RESOLUTIONS, VOLUME_STEP};
 use super::skills::{CombatStyle, Skill, Skills};
 
 const PANEL: u32 = 0x18110B;
@@ -67,15 +68,22 @@ impl Chronicle {
     }
 }
 
-/// Hands the frame's sounds to the client's `PlaySoundByName` path.
+/// Hands the frame's sounds to the client's `PlaySoundByName` path, unless muted by settings.
 pub(super) fn play_cues(
     mut chronicle: ResMut<Chronicle>,
+    settings: Option<Res<Settings>>,
     sounds: Option<Res<benilla_app::host::MessageSounds>>,
 ) {
     if chronicle.cues.is_empty() {
         return;
     }
     let cues = std::mem::take(&mut chronicle.cues);
+    let audible = settings
+        .as_deref()
+        .is_none_or(|s| super::sounds::cues_audible(s.data.audio.master, s.data.audio.effects));
+    if !audible {
+        return;
+    }
     if let Some(sounds) = sounds {
         for c in cues {
             sounds.push_cue(c);
@@ -117,11 +125,45 @@ pub(super) struct HpText;
 #[derive(Component)]
 pub(super) struct SlotButton(usize);
 #[derive(Component)]
+pub(super) struct SlotKeyText(usize);
+#[derive(Component)]
 pub(super) struct SlotCooldown(usize);
 #[derive(Component)]
 pub(super) struct SlotCooldownText(usize);
 #[derive(Component)]
 pub(super) struct SlotLevel(usize);
+/// Interactive controls for the Settings HUD toggle and overlay panel.
+#[derive(Component, Clone, Copy)]
+pub(super) enum SettingsAction {
+    Toggle,
+    Close,
+    Resolution(u32, u32),
+    ToggleFullscreen,
+    Volume(AudioChannel, i8),
+    Rebind(usize),
+    ApplySave,
+    ResetDefaults,
+}
+#[derive(Component)]
+pub(super) struct SettingsRoot;
+#[derive(Component)]
+pub(super) struct SettingsToggleButton;
+#[derive(Component)]
+pub(super) struct ResolutionButton(u32, u32);
+#[derive(Component)]
+pub(super) struct FullscreenButton;
+#[derive(Component)]
+pub(super) struct FullscreenText;
+#[derive(Component)]
+pub(super) struct VolumeFill(AudioChannel);
+#[derive(Component)]
+pub(super) struct VolumeText(AudioChannel);
+#[derive(Component)]
+pub(super) struct KeybindButton(usize);
+#[derive(Component)]
+pub(super) struct KeybindText(usize);
+#[derive(Component)]
+pub(super) struct SettingsStatusText;
 /// One of the three combat-style buttons.
 #[derive(Component)]
 pub(super) struct StyleButton(CombatStyle);
@@ -200,6 +242,7 @@ pub(super) fn setup(
     assets: Res<AssetServer>,
     zone: Res<Zone>,
     state: Res<HeroState>,
+    settings: Res<Settings>,
 ) {
     let font: Handle<Font> = assets.load("mpq://Fonts/FRIZQT__.TTF");
     let f = &font;
@@ -368,7 +411,10 @@ pub(super) fn setup(
                             ..default()
                         })
                         .with_children(|l| {
-                            l.spawn(text(f, format!("[{}]", a.def.slot), 13.0, DIM));
+                            let label = settings
+                                .ability_label(i)
+                                .map_or_else(|| a.def.slot.to_string(), str::to_string);
+                            l.spawn((text(f, format!("[{label}]"), 13.0, DIM), SlotKeyText(i)));
                             l.spawn((text(f, "", 13.0, GOLD), SlotCooldownText(i)));
                         });
                         s.spawn(text(f, a.def.name.clone(), 12.0, TEXT));
@@ -420,6 +466,266 @@ pub(super) fn setup(
         for i in 0..CHRONICLE_LINES {
             p.spawn((text(f, "", 13.0, TEXT), ChronicleLine(i)));
         }
+    });
+
+    // Settings toggle button, bottom left (clear of skills, action bar, and chronicle).
+    commands
+        .spawn((
+            Button,
+            panel(Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(14.0),
+                bottom: Val::Px(18.0),
+                padding: UiRect::axes(Val::Px(14.0), Val::Px(7.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            }),
+            GlobalZIndex(300),
+            SettingsToggleButton,
+            SettingsAction::Toggle,
+        ))
+        .with_children(|b| {
+            b.spawn(text(f, "Settings", 14.0, GOLD));
+        });
+
+    // Settings overlay panel, centred.
+    let mut settings_panel = commands.spawn((
+        panel(Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(64.0),
+            left: Val::Percent(50.0),
+            margin: UiRect::left(Val::Px(-230.0)),
+            width: Val::Px(460.0),
+            padding: UiRect::all(Val::Px(14.0)),
+            row_gap: Val::Px(10.0),
+            flex_direction: FlexDirection::Column,
+            display: Display::None,
+            ..default()
+        }),
+        GlobalZIndex(500),
+        SettingsRoot,
+    ));
+    settings_panel.with_children(|p| {
+        // Title row.
+        p.spawn(Node {
+            justify_content: JustifyContent::SpaceBetween,
+            align_items: AlignItems::Center,
+            ..default()
+        })
+        .with_children(|hdr| {
+            hdr.spawn(text(f, "SETTINGS", 20.0, GOLD));
+            hdr.spawn((
+                Button,
+                panel(Node {
+                    padding: UiRect::axes(Val::Px(10.0), Val::Px(3.0)),
+                    ..default()
+                }),
+                SettingsAction::Close,
+            ))
+            .with_children(|b| {
+                b.spawn(text(f, "X", 14.0, TEXT));
+            });
+        });
+
+        // Video section.
+        p.spawn(text(f, "VIDEO", 14.0, GOLD));
+        p.spawn(Node {
+            column_gap: Val::Px(6.0),
+            ..default()
+        })
+        .with_children(|row| {
+            for &(w, h) in RESOLUTIONS {
+                row.spawn((
+                    Button,
+                    panel(Node {
+                        flex_grow: 1.0,
+                        flex_basis: Val::Px(0.0),
+                        padding: UiRect::axes(Val::Px(4.0), Val::Px(5.0)),
+                        justify_content: JustifyContent::Center,
+                        ..default()
+                    }),
+                    ResolutionButton(w, h),
+                    SettingsAction::Resolution(w, h),
+                ))
+                .with_children(|b| {
+                    b.spawn(text(f, format!("{w}x{h}"), 12.0, TEXT));
+                });
+            }
+        });
+        p.spawn(Node {
+            justify_content: JustifyContent::SpaceBetween,
+            align_items: AlignItems::Center,
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn(text(f, "Display Mode", 13.0, TEXT));
+            row.spawn((
+                Button,
+                panel(Node {
+                    width: Val::Px(140.0),
+                    padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                }),
+                FullscreenButton,
+                SettingsAction::ToggleFullscreen,
+            ))
+            .with_children(|b| {
+                b.spawn((text(f, "Windowed", 13.0, GOLD), FullscreenText));
+            });
+        });
+
+        // Audio section.
+        p.spawn(text(f, "AUDIO", 14.0, GOLD));
+        for ch in AudioChannel::ALL {
+            p.spawn(Node {
+                column_gap: Val::Px(8.0),
+                align_items: AlignItems::Center,
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn(Node {
+                    width: Val::Px(62.0),
+                    ..default()
+                })
+                .with_children(|lbl| {
+                    lbl.spawn(text(f, ch.label(), 13.0, TEXT));
+                });
+                row.spawn((
+                    Button,
+                    panel(Node {
+                        width: Val::Px(26.0),
+                        padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
+                        justify_content: JustifyContent::Center,
+                        ..default()
+                    }),
+                    SettingsAction::Volume(ch, -1),
+                ))
+                .with_children(|b| {
+                    b.spawn(text(f, "-", 14.0, GOLD));
+                });
+                row.spawn(Node {
+                    flex_grow: 1.0,
+                    ..default()
+                })
+                .with_children(|track| {
+                    track.spawn(bar(10.0, GOLD, VolumeFill(ch)));
+                });
+                row.spawn((
+                    Button,
+                    panel(Node {
+                        width: Val::Px(26.0),
+                        padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
+                        justify_content: JustifyContent::Center,
+                        ..default()
+                    }),
+                    SettingsAction::Volume(ch, 1),
+                ))
+                .with_children(|b| {
+                    b.spawn(text(f, "+", 14.0, GOLD));
+                });
+                row.spawn(Node {
+                    width: Val::Px(42.0),
+                    justify_content: JustifyContent::End,
+                    ..default()
+                })
+                .with_children(|pct| {
+                    pct.spawn((text(f, "100%", 12.0, DIM), VolumeText(ch)));
+                });
+            });
+        }
+
+        // Ability keybinds section.
+        p.spawn(text(f, "ABILITY KEYBINDS", 14.0, GOLD));
+        for (i, a) in state.abilities.iter().enumerate() {
+            p.spawn(Node {
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn(text(
+                    f,
+                    format!("Slot {} · {}", i + 1, a.def.name),
+                    13.0,
+                    TEXT,
+                ));
+                row.spawn((
+                    Button,
+                    panel(Node {
+                        width: Val::Px(120.0),
+                        padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                        justify_content: JustifyContent::Center,
+                        ..default()
+                    }),
+                    KeybindButton(i),
+                    SettingsAction::Rebind(i),
+                ))
+                .with_children(|b| {
+                    let label = settings
+                        .ability_label(i)
+                        .map_or_else(|| a.def.slot.to_string(), str::to_string);
+                    b.spawn((text(f, format!("[{label}]"), 13.0, GOLD), KeybindText(i)));
+                });
+            });
+        }
+
+        // Status line & action footer.
+        p.spawn((
+            text(f, "Esc cancels rebind or closes.", 11.0, DIM),
+            SettingsStatusText,
+        ));
+        p.spawn(Node {
+            column_gap: Val::Px(8.0),
+            margin: UiRect::top(Val::Px(2.0)),
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((
+                Button,
+                Node {
+                    flex_grow: 1.0,
+                    padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                },
+                BackgroundColor(rgb(0x4A3214)),
+                BorderColor::all(rgb(GOLD)),
+                Interaction::default(),
+                Blocks,
+                SettingsAction::ApplySave,
+            ))
+            .with_children(|b| {
+                b.spawn(text(f, "Apply & Save", 13.0, GOLD));
+            });
+            row.spawn((
+                Button,
+                panel(Node {
+                    flex_grow: 1.0,
+                    padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                }),
+                SettingsAction::ResetDefaults,
+            ))
+            .with_children(|b| {
+                b.spawn(text(f, "Reset Defaults", 13.0, TEXT));
+            });
+            row.spawn((
+                Button,
+                panel(Node {
+                    padding: UiRect::axes(Val::Px(14.0), Val::Px(6.0)),
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                }),
+                SettingsAction::Close,
+            ))
+            .with_children(|b| {
+                b.spawn(text(f, "Close", 13.0, DIM));
+            });
+        });
     });
 }
 
@@ -723,5 +1029,226 @@ pub(super) fn refresh_chronicle(
             }
             None => t.0.clear(),
         }
+    }
+}
+
+/// Handles clicks on the HUD Settings button and every control inside the Settings overlay.
+pub(super) fn settings_clicks(
+    mouse: Res<ButtonInput<MouseButton>>,
+    buttons: Query<(&Interaction, &SettingsAction)>,
+    mut settings: ResMut<Settings>,
+    mut menu: ResMut<SettingsMenu>,
+    mut chronicle: ResMut<Chronicle>,
+) {
+    if !mouse.just_pressed(MouseButton::Left) {
+        return;
+    }
+    for (interaction, action) in &buttons {
+        if *interaction != Interaction::Pressed {
+            continue;
+        }
+        match *action {
+            SettingsAction::Toggle => {
+                menu.toggle();
+                if menu.open && menu.status.is_empty() {
+                    menu.status = "Esc cancels rebind or closes.".into();
+                }
+            }
+            SettingsAction::Close => menu.close(),
+            SettingsAction::Resolution(w, h) => {
+                menu.capturing = None;
+                settings.set_resolution(w, h);
+                menu.dirty = true;
+                menu.status = format!("Resolution set to {w}x{h}.");
+            }
+            SettingsAction::ToggleFullscreen => {
+                menu.capturing = None;
+                settings.toggle_fullscreen();
+                menu.dirty = true;
+                menu.status = if settings.data.video.fullscreen {
+                    "Display mode: Fullscreen.".into()
+                } else {
+                    "Display mode: Windowed.".into()
+                };
+            }
+            SettingsAction::Volume(ch, dir) => {
+                menu.capturing = None;
+                settings.step_volume(ch, f32::from(dir) * VOLUME_STEP);
+                menu.dirty = true;
+                menu.status = format!(
+                    "{} volume: {:.0}%.",
+                    ch.label(),
+                    settings.data.volume(ch) * 100.0
+                );
+            }
+            SettingsAction::Rebind(slot) => {
+                menu.capturing = Some(slot);
+                menu.status = format!("Press a key for slot {} (Esc to cancel)...", slot + 1);
+            }
+            SettingsAction::ApplySave => {
+                menu.capturing = None;
+                settings.bump();
+                if settings.save() {
+                    menu.dirty = false;
+                    menu.status = "Applied and saved to settings.toml.".into();
+                    chronicle.say("Settings applied and saved.", 0xC8BEA8);
+                } else {
+                    menu.status = "Applied live (could not write settings.toml).".into();
+                }
+            }
+            SettingsAction::ResetDefaults => {
+                menu.capturing = None;
+                settings.reset_defaults();
+                if settings.save() {
+                    menu.dirty = false;
+                    menu.status = "Defaults restored and saved.".into();
+                    chronicle.say("Settings reset to defaults.", 0xC8BEA8);
+                } else {
+                    menu.dirty = false;
+                    menu.status = "Defaults restored live (could not write settings.toml).".into();
+                }
+            }
+        }
+        break;
+    }
+}
+
+/// Syncs the Settings overlay controls and action-bar keybind labels whenever settings or menu
+/// state change.
+#[allow(clippy::type_complexity)]
+pub(super) fn refresh_settings(
+    settings: Res<Settings>,
+    menu: Res<SettingsMenu>,
+    mut nodes: ParamSet<(
+        Query<&mut Node, With<SettingsRoot>>,
+        Query<(&mut Node, &VolumeFill)>,
+    )>,
+    mut styles: ParamSet<(
+        Query<&mut BorderColor, With<SettingsToggleButton>>,
+        Query<(&mut BorderColor, &mut BackgroundColor, &ResolutionButton)>,
+        Query<(&mut BorderColor, &mut BackgroundColor), With<FullscreenButton>>,
+        Query<(&mut BorderColor, &mut BackgroundColor, &KeybindButton)>,
+    )>,
+    mut texts: ParamSet<(
+        Query<&mut Text, With<FullscreenText>>,
+        Query<(&mut Text, &VolumeText)>,
+        Query<(&mut Text, &mut TextColor, &KeybindText)>,
+        Query<(&mut Text, &SlotKeyText)>,
+        Query<&mut Text, With<SettingsStatusText>>,
+    )>,
+) {
+    if !settings.is_changed() && !menu.is_changed() {
+        return;
+    }
+
+    for mut root in &mut nodes.p0() {
+        let want = if menu.open {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if root.display != want {
+            root.display = want;
+        }
+    }
+    for (mut fill, vol) in &mut nodes.p1() {
+        fill.width = Val::Percent((settings.data.volume(vol.0) * 100.0).clamp(0.0, 100.0));
+    }
+
+    for mut border in &mut styles.p0() {
+        *border = BorderColor::all(rgb(if menu.open { GOLD } else { EDGE }));
+    }
+    for (mut border, mut bg, res) in &mut styles.p1() {
+        let active = settings.data.video.width == res.0 && settings.data.video.height == res.1;
+        *border = BorderColor::all(rgb(if active { GOLD } else { EDGE }));
+        bg.0 = if active {
+            rgb(GLOW_FILL).with_alpha(0.92)
+        } else {
+            panel_color()
+        };
+    }
+    for (mut border, mut bg) in &mut styles.p2() {
+        let fs = settings.data.video.fullscreen;
+        *border = BorderColor::all(rgb(if fs { GOLD } else { EDGE }));
+        bg.0 = if fs {
+            rgb(GLOW_FILL).with_alpha(0.92)
+        } else {
+            panel_color()
+        };
+    }
+    for (mut border, mut bg, kb) in &mut styles.p3() {
+        let capturing = menu.capturing == Some(kb.0);
+        *border = BorderColor::all(rgb(if capturing { GLOW } else { EDGE }));
+        bg.0 = if capturing {
+            rgb(GLOW_FILL).with_alpha(0.92)
+        } else {
+            panel_color()
+        };
+    }
+
+    for mut t in &mut texts.p0() {
+        set_text(
+            &mut t,
+            if settings.data.video.fullscreen {
+                "Fullscreen".into()
+            } else {
+                "Windowed".into()
+            },
+        );
+    }
+    for (mut t, vol) in &mut texts.p1() {
+        set_text(
+            &mut t,
+            format!("{:.0}%", settings.data.volume(vol.0) * 100.0),
+        );
+    }
+    for (mut t, mut color, kb) in &mut texts.p2() {
+        if menu.capturing == Some(kb.0) {
+            set_text(&mut t, "Press key...".into());
+            color.0 = rgb(GLOW);
+        } else {
+            let label = settings.ability_label(kb.0).unwrap_or("?");
+            set_text(&mut t, format!("[{label}]"));
+            color.0 = rgb(GOLD);
+        }
+    }
+    for (mut t, slot) in &mut texts.p3() {
+        let label = settings.ability_label(slot.0).unwrap_or("?");
+        set_text(&mut t, format!("[{label}]"));
+    }
+    for mut t in &mut texts.p4() {
+        let status = if !menu.status.is_empty() {
+            menu.status.clone()
+        } else if menu.dirty {
+            "Unsaved changes — click Apply & Save to persist.".into()
+        } else {
+            "Esc cancels rebind or closes.".into()
+        };
+        set_text(&mut t, status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn play_cues_drains_without_sending_when_muted() {
+        let mut app = App::new();
+        let mut settings = Settings::default();
+        settings.data.audio.effects = 0.0;
+        app.insert_resource(settings)
+            .init_resource::<Chronicle>()
+            .init_resource::<benilla_app::host::MessageSounds>()
+            .add_systems(Update, play_cues);
+
+        app.world_mut()
+            .resource_mut::<Chronicle>()
+            .cue(super::super::sounds::LEVEL_UP);
+        app.update();
+        assert!(
+            app.world().resource::<Chronicle>().cues.is_empty(),
+            "muted cues are still drained"
+        );
     }
 }

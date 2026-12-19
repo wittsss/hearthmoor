@@ -17,9 +17,47 @@ pub(super) const LOOT: &str = "LOOTWINDOWCOINSOUND";
 /// A foe is picked (`iSelectTarget`).
 pub(super) const SELECT_FOE: &str = "igCreatureAggroSelect";
 
+/// Effective interface/effects volume from master and effects sliders (`[0.0, 1.0]`).
+pub(super) fn effective_effects(master: f32, effects: f32) -> f32 {
+    let clamp = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    clamp(master) * clamp(effects)
+}
+
+/// Whether Hearthmoor's UI cues should be sent to the client's sound queue.
+pub(super) fn cues_audible(master: f32, effects: f32) -> bool {
+    effective_effects(master, effects) > 0.0
+}
+
+/// Pushes Hearthmoor's configured volumes into the client's sound config.
+pub(super) fn apply_volumes(
+    commands: &mut bevy::prelude::Commands,
+    master: f32,
+    music: f32,
+    effects: f32,
+) {
+    benilla_app::host::set_sound_volumes(commands, master, music, effects);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cues_mute_when_master_or_effects_is_zero() {
+        assert!(cues_audible(1.0, 1.0));
+        assert!(cues_audible(0.5, 0.2));
+        assert!(!cues_audible(0.0, 1.0));
+        assert!(!cues_audible(1.0, 0.0));
+        assert!(!cues_audible(f32::NAN, 1.0));
+        assert!(!cues_audible(1.0, -0.5));
+        assert_eq!(effective_effects(1.5, 0.5), 0.5);
+    }
 
     /// Every name resolves in the client's interface-sound table, as `PlaySoundByName` looks it up.
     #[test]

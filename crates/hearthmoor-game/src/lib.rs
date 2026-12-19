@@ -28,6 +28,7 @@ mod quests;
 mod realm;
 mod rng;
 mod save;
+mod settings;
 mod skills;
 mod sounds;
 mod stockui;
@@ -67,6 +68,7 @@ impl Plugin for HearthmoorPlugin {
     fn build(&self, app: &mut App) {
         let zone = data::Zone::load_or_empty();
         let (save, save_lock) = save::read();
+        let settings = settings::Settings::load();
         let book = quests::Book::northshire();
         for missing in zone.unknown_references(&book) {
             warn!("hearthmoor: quest content: {missing}");
@@ -93,6 +95,8 @@ impl Plugin for HearthmoorPlugin {
             .init_resource::<creatures::Respawns>()
             .init_resource::<ui::Chronicle>()
             .insert_resource(save_lock)
+            .insert_resource(settings)
+            .init_resource::<settings::SettingsMenu>()
             .insert_resource(skills::Skills::from_save(&save))
             .insert_resource(save::belongings(&save, &book, &zone_items))
             .insert_resource(realm::roster(&name))
@@ -108,13 +112,15 @@ impl Plugin for HearthmoorPlugin {
                 Update,
                 stockui::trim.run_if(benilla_app::host::ingame_ui_up),
             )
-            // Last, so it sees an exit asked for anywhere in the frame.
-            .add_systems(Last, (save::autosave, ui::play_cues))
+            // Last, so it sees an exit asked for anywhere in the frame and applies settings after
+            // engine CVar startup sync.
+            .add_systems(Last, (save::autosave, settings::apply_live, ui::play_cues))
             .add_systems(
                 Update,
                 (
                     camera::cursor_ground,
                     npcs::label_clicks,
+                    settings::handle_input,
                     hero::read_input,
                     combat::ability_keys,
                     hero::drive_hero,
@@ -156,7 +162,9 @@ impl Plugin for HearthmoorPlugin {
                 (
                     ui::action_clicks,
                     ui::style_clicks,
+                    ui::settings_clicks,
                     ui::refresh_style,
+                    ui::refresh_settings,
                     dialog::dialog_actions,
                     ui::refresh_skills,
                     ui::refresh_bar,

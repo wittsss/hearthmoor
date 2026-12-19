@@ -12,6 +12,7 @@ use super::hero::{hero_start, Hero, MoveOrder};
 use super::quests::{AbilityLanded, Killed, Quests};
 use super::realm::Belongings;
 use super::rng::Rng;
+use super::settings::{Settings, SettingsMenu};
 use super::skills::{CombatStyle, Skill, Skills};
 use super::ui::Chronicle;
 use super::units::{self, flat, Fx};
@@ -351,10 +352,23 @@ fn roll(rng: &mut Rng, base: f32) -> (f32, bool) {
     (d.max(1.0), crit)
 }
 
-/// 1 to 4 press the abilities. Nothing but the white swing fires on its own.
-pub(super) fn ability_keys(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<HeroState>) {
-    for a in &mut state.abilities {
-        if keys.just_pressed(a.key) {
+/// Configured ability keys (default 1 to 4) press the abilities. Nothing but the white swing
+/// fires on its own, and ability keys pause while a keybind is being captured.
+pub(super) fn ability_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    settings: Res<Settings>,
+    menu: Res<SettingsMenu>,
+    mut state: ResMut<HeroState>,
+) {
+    if menu.blocks_abilities() {
+        return;
+    }
+    for (i, a) in state.abilities.iter_mut().enumerate() {
+        let key = settings.ability_key(i).unwrap_or(a.key);
+        if a.key != key {
+            a.key = key;
+        }
+        if keys.just_pressed(key) {
             a.press();
         }
     }
@@ -364,6 +378,7 @@ pub(super) fn ability_keys(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<He
 pub(super) fn sync_unlocks(
     quests: Res<Quests>,
     skills: Res<Skills>,
+    settings: Option<Res<Settings>>,
     mut state: ResMut<HeroState>,
     mut chronicle: ResMut<Chronicle>,
     mut synced: Local<bool>,
@@ -373,12 +388,16 @@ pub(super) fn sync_unlocks(
     }
     // What the save already held is not news; every ability unlocked after that is told once.
     let tell = *synced;
-    for a in &mut state.abilities {
+    for (i, a) in state.abilities.iter_mut().enumerate() {
         let def = a.def;
         let now = def.unlocked_at(skills.level(def.unlock.skill)) && quests.unlocked(&def.key);
         if now && !a.unlocked && tell {
+            let bind = settings
+                .as_deref()
+                .and_then(|s| s.ability_label(i))
+                .map_or_else(|| def.slot.to_string(), str::to_string);
             chronicle.say(
-                format!("You can now use {} (press {})!", def.name, def.slot),
+                format!("You can now use {} (press {})!", def.name, bind),
                 0xA8C8F0,
             );
             chronicle.cue(super::sounds::LEVEL_UP);
@@ -1061,5 +1080,50 @@ mod tests {
             "today's first swing is kept: {low}"
         );
         assert!(high > low);
+    }
+
+    #[test]
+    fn ability_keys_follow_live_settings_and_pause_while_rebinding() {
+        let mut app = App::new();
+        let mut settings = Settings::default();
+        assert!(settings.rebind(0, KeyCode::KeyQ));
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(settings)
+            .init_resource::<SettingsMenu>()
+            .init_resource::<HeroState>()
+            .add_systems(Update, ability_keys);
+
+        // Old key (1) no longer triggers slot 0.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Digit1);
+        app.update();
+        assert!(!app.world().resource::<HeroState>().abilities[0].pressed);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+
+        // While capturing a keybind, pressing the bound key (Q) does not fire.
+        app.world_mut().resource_mut::<SettingsMenu>().capturing = Some(1);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyQ);
+        app.update();
+        assert!(!app.world().resource::<HeroState>().abilities[0].pressed);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+
+        // Once capture ends, pressing Q fires slot 0.
+        app.world_mut().resource_mut::<SettingsMenu>().capturing = None;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyQ);
+        app.update();
+        assert!(app.world().resource::<HeroState>().abilities[0].pressed);
+        assert_eq!(
+            app.world().resource::<HeroState>().abilities[0].key,
+            KeyCode::KeyQ
+        );
     }
 }
