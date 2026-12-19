@@ -293,6 +293,107 @@ pub(super) fn money_event(copper: u32) -> SessionEvent {
     }
 }
 
+/// `SMSG_GAMEOBJECT_QUERY_RESPONSE` for a template entry from `Zone` (falling back to `nodes.toml`
+/// for outdoor crafting stations), or `GameObjectUnknown` when absent.
+pub(super) fn gameobject_info_event(entry: u32, zone: &Zone) -> SessionEvent {
+    if let Some(def) = zone.gameobject(entry) {
+        let mut data = [0i32; 24];
+        data[0] = def.data0;
+        return SessionEvent::GameObjectInfo {
+            entry,
+            type_id: def.kind,
+            display_id: def.display,
+            name: def.name.clone(),
+            data,
+        };
+    }
+    if let Some((type_id, display_id, name, data0)) = super::gather::book().go_template_info(entry)
+    {
+        let mut data = [0i32; 24];
+        data[0] = data0;
+        return SessionEvent::GameObjectInfo {
+            entry,
+            type_id,
+            display_id,
+            name,
+            data,
+        };
+    }
+    SessionEvent::GameObjectUnknown { entry }
+}
+
+/// `SMSG_SPELL_START` for a timed hero cast (e.g. the 3.0 s mining swing cast bar).
+pub(super) fn spell_start_event(spell_id: u32, cast_time_ms: u32) -> SessionEvent {
+    SessionEvent::SpellStart {
+        caster: PLAYER_GUID,
+        spell_id,
+        cast_flags: 0,
+        cast_time_ms,
+        target: None,
+        ammo_display_id: None,
+    }
+}
+
+/// `SMSG_CAST_RESULT` (success) and `SMSG_SPELL_GO` for a completed timed hero cast.
+/// `go_target` is kept `None` so `benilla-app` does not arm a chest loot-kneel latch while
+/// Hearthmoor deposits gathered ore directly into the backpack.
+pub(super) fn spell_complete_events(spell_id: u32) -> [SessionEvent; 2] {
+    [
+        SessionEvent::CastResult {
+            spell_id,
+            success: true,
+            reason: None,
+            arg: None,
+        },
+        SessionEvent::SpellGo {
+            caster: PLAYER_GUID,
+            spell_id,
+            cast_flags: 0x100,
+            hits: Vec::new(),
+            misses: Vec::new(),
+            target: None,
+            go_target: None,
+            target_mask: 0,
+            source: None,
+            dest: None,
+            ammo_display_id: None,
+            item_caster: None,
+            unit_caster: PLAYER_GUID,
+        },
+    ]
+}
+
+/// `SMSG_CAST_RESULT` (failure, reason `0x23` `SPELL_FAILED_INTERRUPTED`) to abort an active
+/// cast bar cleanly on move, combat/damage, Escape, or death.
+pub(super) fn spell_cancel_event(spell_id: u32) -> SessionEvent {
+    SessionEvent::CastResult {
+        spell_id,
+        success: false,
+        reason: Some(0x23),
+        arg: None,
+    }
+}
+
+pub(super) fn send_spell_start(link: Option<&OfflineLink>, spell_id: u32, cast_time_ms: u32) {
+    if let Some(link) = link {
+        let _ = link.events.send(spell_start_event(spell_id, cast_time_ms));
+    }
+}
+
+pub(super) fn send_spell_complete(link: Option<&OfflineLink>, spell_id: u32) {
+    if let Some(link) = link {
+        for ev in spell_complete_events(spell_id) {
+            let _ = link.events.send(ev);
+        }
+    }
+}
+
+pub(super) fn send_spell_cancel(link: Option<&OfflineLink>, spell_id: u32) {
+    if let Some(link) = link {
+        let _ = link.events.send(spell_cancel_event(spell_id));
+    }
+}
+
 pub(super) fn change_events(change: &Change, b: &Belongings, zone: &Zone) -> Vec<SessionEvent> {
     let mut out: Vec<SessionEvent> = change
         .created
@@ -448,6 +549,19 @@ pub(super) fn serve(
             send(item_create(st, &zone));
         }
         send(SessionEvent::ObjectUpdateEnd);
+        // Warm the client's GameObject template cache for local nodes and outdoor stations so
+        // hover tooltips and the mining cursor work immediately.
+        let mut sent_gos = std::collections::HashSet::new();
+        for def in &zone.0.gameobject {
+            if sent_gos.insert(def.entry) {
+                send(gameobject_info_event(def.entry, &zone));
+            }
+        }
+        for (entry, _, _, _, _) in super::gather::book().all_go_templates() {
+            if sent_gos.insert(entry) {
+                send(gameobject_info_event(entry, &zone));
+            }
+        }
         info!(
             "hearthmoor: realm created the hero with {} items",
             b.inv.items().count()
@@ -462,6 +576,10 @@ pub(super) fn serve(
                     entry: *entry,
                     info: zone.item(*entry).map(|d| Box::new(d.info())),
                 });
+                continue;
+            }
+            ClientCommand::GameObjectQuery { entry, .. } => {
+                send(gameobject_info_event(*entry, &zone));
                 continue;
             }
             ClientCommand::NameQuery { guid } => {
@@ -664,5 +782,99 @@ mod tests {
         let r = roster("Recruit");
         assert_eq!(r.pending_pick, Some(PLAYER_GUID));
         assert_eq!(r.chars[0].name, "Recruit");
+    }
+
+    #[test]
+    fn gameobject_query_answers_from_zone_and_nodes_book() {
+        let zone = Zone(
+            toml::from_str(
+                r#"
+name = "Test"
+map = 0
+start = [0, 0, 0]
+
+[[gameobject]]
+entry = 1731
+type = 3
+display = 310
+name = "Copper Vein"
+size = 0.5
+data0 = 38
+"#,
+            )
+            .unwrap(),
+        );
+        match gameobject_info_event(1731, &zone) {
+            SessionEvent::GameObjectInfo {
+                entry,
+                type_id,
+                display_id,
+                name,
+                data,
+            } => {
+                assert_eq!((entry, type_id, display_id, data[0]), (1731, 3, 310, 38));
+                assert_eq!(name, "Copper Vein");
+            }
+            other => panic!("expected GameObjectInfo, got {other:?}"),
+        }
+        // Outdoor Forge from nodes.toml when absent from zone file.
+        match gameobject_info_event(1685, &zone) {
+            SessionEvent::GameObjectInfo {
+                entry,
+                type_id,
+                name,
+                data,
+                ..
+            } => {
+                assert_eq!((entry, type_id, data[0]), (1685, 8, 3));
+                assert_eq!(name, "Forge");
+            }
+            other => panic!("expected GameObjectInfo for Forge, got {other:?}"),
+        }
+        assert!(matches!(
+            gameobject_info_event(999_999, &zone),
+            SessionEvent::GameObjectUnknown { entry: 999_999 }
+        ));
+    }
+
+    #[test]
+    fn mining_cast_events_carry_player_guid_and_spell_id() {
+        assert!(matches!(
+            spell_start_event(2575, 3000),
+            SessionEvent::SpellStart {
+                caster: PLAYER_GUID,
+                spell_id: 2575,
+                cast_time_ms: 3000,
+                ..
+            }
+        ));
+        let [res, go] = spell_complete_events(2575);
+        assert!(matches!(
+            res,
+            SessionEvent::CastResult {
+                spell_id: 2575,
+                success: true,
+                reason: None,
+                arg: None
+            }
+        ));
+        assert!(matches!(
+            go,
+            SessionEvent::SpellGo {
+                caster: PLAYER_GUID,
+                spell_id: 2575,
+                go_target: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            spell_cancel_event(2575),
+            SessionEvent::CastResult {
+                spell_id: 2575,
+                success: false,
+                reason: Some(0x23),
+                arg: None
+            }
+        ));
     }
 }

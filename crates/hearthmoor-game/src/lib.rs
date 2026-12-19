@@ -19,6 +19,7 @@ mod devrun;
 mod dialog;
 mod durability;
 mod effects;
+mod gather;
 mod guide;
 mod hero;
 mod inventory;
@@ -81,6 +82,7 @@ impl Plugin for HearthmoorPlugin {
             .init_resource::<camera::CursorGround>()
             .init_resource::<hero::MoveOrder>()
             .init_resource::<npcs::TalkOrder>()
+            .init_resource::<gather::Gathering>()
             .init_resource::<dialog::Dialog>()
             .init_resource::<combat::Target>()
             .init_resource::<loot::LootRequests>()
@@ -100,6 +102,8 @@ impl Plugin for HearthmoorPlugin {
             .insert_resource(quests::Quests::new(book, &save))
             .add_message::<quests::Killed>()
             .add_message::<quests::AbilityLanded>()
+            .add_message::<gather::GatherEvent>()
+            .add_message::<gather::StationClicked>()
             .add_plugins(devrun::plugin)
             .add_plugins(bugreport::plugin)
             .add_systems(Startup, (ui::setup, dialog::setup, guide::setup).chain())
@@ -132,11 +136,15 @@ impl Plugin for HearthmoorPlugin {
                 (
                     realm::serve,
                     hero::adopt,
-                    creatures::spawn_zone,
-                    npcs::spawn_npcs,
-                    creatures::respawn,
+                    (
+                        creatures::spawn_zone,
+                        npcs::spawn_npcs,
+                        gather::spawn_world_objects,
+                    )
+                        .chain(),
+                    (creatures::respawn, gather::respawn_nodes).chain(),
                     creatures::think,
-                    npcs::settle,
+                    (npcs::settle, gather::settle_objects).chain(),
                     npcs::reach_talk,
                     combat::sync_unlocks,
                     combat::hero_attacks,
@@ -148,6 +156,7 @@ impl Plugin for HearthmoorPlugin {
                     combat::reap,
                     combat::hero_vitals,
                     durability::wear_on_death,
+                    gather::tick_gathering,
                     dialog::track,
                     realm::sync_stats,
                 )
