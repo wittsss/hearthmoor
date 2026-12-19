@@ -5,9 +5,11 @@
 //! [`benilla_app::host`], so a change here rebuilds this crate alone.
 //!
 //! Click the ground to walk, click a creature (or Tab) to fight it until it falls, click a person
-//! to talk, 1 and 2 for the abilities once a trainer teaches them. Every skill levels 1–99 by use,
-//! RuneScape-style ([`skills`]); Northshire's quests ([`quests`]) are the tutorial.
+//! to talk, 1 to 4 for the abilities once their skills reach the level ([`abilities`]). Attack,
+//! Strength and Defence level 1–99 by use, RuneScape-style ([`skills`]); Northshire's quests
+//! ([`quests`]) are the tutorial.
 
+mod abilities;
 mod bugreport;
 mod camera;
 mod combat;
@@ -16,6 +18,7 @@ mod data;
 mod devrun;
 mod dialog;
 mod durability;
+mod effects;
 mod guide;
 mod hero;
 mod inventory;
@@ -85,6 +88,8 @@ impl Plugin for HearthmoorPlugin {
             .init_resource::<vendor::VendorRequests>()
             .init_resource::<vendor::Shop>()
             .init_resource::<combat::HeroState>()
+            .insert_resource(save.style())
+            .init_resource::<effects::Afflictions>()
             .init_resource::<creatures::Respawns>()
             .init_resource::<ui::Chronicle>()
             .insert_resource(save_lock)
@@ -131,7 +136,7 @@ impl Plugin for HearthmoorPlugin {
                     npcs::reach_talk,
                     combat::sync_unlocks,
                     combat::hero_attacks,
-                    combat::cast_abilities,
+                    (combat::cast_abilities, combat::tick_effects).chain(),
                     combat::creature_attacks,
                     loot::roll_deaths,
                     loot::serve_loot,
@@ -150,6 +155,8 @@ impl Plugin for HearthmoorPlugin {
                 Update,
                 (
                     ui::action_clicks,
+                    ui::style_clicks,
+                    ui::refresh_style,
                     dialog::dialog_actions,
                     ui::refresh_skills,
                     ui::refresh_bar,

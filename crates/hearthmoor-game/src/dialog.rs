@@ -356,8 +356,8 @@ pub(super) fn draw_dialog(
     });
 }
 
-/// Pays a quest's reward: XP and a new ability. Its items come from [`super::realm`], which sees
-/// the quest done.
+/// Pays a quest's XP reward. Its items come from [`super::realm`], and any ability it teaches
+/// unlocks and announces itself once in [`super::combat::sync_unlocks`].
 fn pay(
     q: &QuestDef,
     skills: &mut Skills,
@@ -369,21 +369,13 @@ fn pay(
         let Some(&xp) = q.reward.xp.get(s.key()) else {
             continue;
         };
-        if let Some(level) = skills.add(s, xp as f32) {
+        if let Some((_, level)) = skills.add(s, xp as f32) {
             if let Some(h) = hero {
                 fx.word(h, format!("{} {level}!", s.name()), units::COLOR_LEVEL);
             }
             chronicle.say(format!("{} reached level {level}!", s.name()), 0xF2CF6B);
             chronicle.cue(sounds::LEVEL_UP);
         }
-    }
-    if let Some(s) = q.reward.unlock.as_deref().and_then(Skill::from_key) {
-        let key = match s {
-            Skill::HeroicStrike => " (press 1)",
-            Skill::ThunderClap => " (press 2)",
-            _ => "",
-        };
-        chronicle.say(format!("You learned {}{key}!", s.name()), 0xA8C8F0);
     }
 }
 
@@ -591,7 +583,7 @@ pub(super) fn track(
     zone: Res<Zone>,
     mut quests: ResMut<Quests>,
     skills: Res<Skills>,
-    mut last_levels: Local<Option<[u32; 4]>>,
+    mut last_levels: Local<Option<[u32; Skill::ALL.len()]>>,
     mut fx: Fx,
     mut chronicle: ResMut<Chronicle>,
     hero: Query<Entity, With<Hero>>,
@@ -601,7 +593,7 @@ pub(super) fn track(
         notes.extend(quests.on_kill(k.entry, &mut rng, &skills));
     }
     for u in uses.read() {
-        notes.extend(quests.on_ability(u.skill, u.targets, &skills));
+        notes.extend(quests.on_ability(&u.ability, u.targets, &skills));
     }
     let levels = Skill::ALL.map(|s| skills.level(s));
     if let Some(before) = *last_levels {

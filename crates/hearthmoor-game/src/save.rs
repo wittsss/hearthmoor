@@ -1,6 +1,6 @@
-//! The save game, `benilla-config/hearthmoor/save.toml`: the hero's name, skill XP, quest progress
-//! and belongings. Read once at start, written a few seconds after a skill changes, at once after a
-//! quest step or an item move, and on exit.
+//! The save game, `benilla-config/hearthmoor/save.toml`: the hero's name, skill XP, combat style,
+//! quest progress and belongings. Read once at start, written a few seconds after a skill changes,
+//! at once after a quest step, an item move or a style change, and on exit.
 //!
 //! Every save carries a `version`. A save from an older build is upgraded on load, one step of
 //! [`MIGRATIONS`] at a time, after a copy of it is kept as `save.toml.v<N>.bak`. A save from a newer
@@ -13,14 +13,20 @@ use serde::{Deserialize, Serialize};
 
 use super::quests::Quests;
 use super::realm::Belongings;
-use super::skills::Skills;
+use super::skills::{self, CombatStyle, Skills};
 
 /// Seconds a skill change may wait before it is written.
 const SKILL_SAVE_EVERY: f32 = 10.0;
 
 /// One step up the save format: `MIGRATIONS[n]` turns a version `n` save into version `n + 1`. It
 /// works on the raw TOML, so it can rename or reshape what the current [`SaveFile`] no longer reads.
-/// A new format adds a step at the end; old steps never change.
+///
+/// How to change the save format: add a step at the end, which bumps [`CURRENT`]; old steps never
+/// change. A field that reads as its default when absent needs only an empty step for the stamp. A
+/// step that needs a rule the game has since changed keeps its own copy of the old rule here, as
+/// 3 -> 4 does the old XP curve, and a change to the XP curve [`skills::xp_for_level`] freezes the
+/// current one here first, for the step that converts from it. Add a test that a save of the last
+/// version upgrades as intended, and keep the oldest fixture upgrading all the way.
 type Migration = fn(&mut toml::Table);
 
 const MIGRATIONS: &[Migration] = &[
@@ -30,7 +36,66 @@ const MIGRATIONS: &[Migration] = &[
     |_| {},
     // 2 -> 3: durability lost per item. A save from before it has gear as new.
     |_| {},
+    // 3 -> 4: Attack, Strength and Defence on RuneScape's curve replace Melee, Defence, Heroic
+    // Strike and Thunder Clap; the combat style is new and reads as Accurate.
+    v3_combat_skills,
 ];
+
+/// Version 3's skill curve, Hearthmoor's own: `40 · (level − 1)^2.2` XP to reach a level, capped at
+/// 99.
+fn v3_xp_for_level(level: u32) -> u64 {
+    if level <= 1 {
+        return 0;
+    }
+    (40.0 * f64::from(level - 1).powf(2.2)).round() as u64
+}
+
+fn v3_level_for_xp(xp: u64) -> u32 {
+    let mut l = 1;
+    while l < skills::MAX_LEVEL && xp >= v3_xp_for_level(l + 1) {
+        l += 1;
+    }
+    l
+}
+
+/// Version 3 XP as version 4 XP: the same level, and the same share of the way to the next one, on
+/// [`skills::xp_for_level`]. Level 99 is version 4's level 99.
+fn v4_xp_from_v3(xp: u64) -> u64 {
+    let l = v3_level_for_xp(xp);
+    if l >= skills::MAX_LEVEL {
+        return skills::xp_for_level(l);
+    }
+    let (a, b) = (v3_xp_for_level(l), v3_xp_for_level(l + 1));
+    let (na, nb) = (skills::xp_for_level(l), skills::xp_for_level(l + 1));
+    let into = u128::from(xp - a) * u128::from(nb - na) / u128::from(b - a);
+    na + into as u64
+}
+
+/// 3 -> 4, converting by level: Attack and Strength take the old Melee level, Defence keeps its own,
+/// and the ability skills go, since abilities no longer level. Quests are untouched, so the quest
+/// that taught Thunder Clap stays done; it asked for Melee 5, which is now Strength 5.
+fn v3_combat_skills(save: &mut toml::Table) {
+    let Some(toml::Value::Table(xp)) = save.get_mut("xp") else {
+        return;
+    };
+    let old = |xp: &mut toml::Table, key: &str| match xp.remove(key) {
+        Some(toml::Value::Integer(v)) => Some(v.max(0) as u64),
+        _ => None,
+    };
+    let melee = old(xp, "melee");
+    let defence = old(xp, "defence");
+    for gone in ["heroic_strike", "thunder_clap"] {
+        xp.remove(gone);
+    }
+    let new = |v: u64| toml::Value::Integer(v4_xp_from_v3(v).min(i64::MAX as u64) as i64);
+    if let Some(m) = melee {
+        xp.insert("attack".into(), new(m));
+        xp.insert("strength".into(), new(m));
+    }
+    if let Some(d) = defence {
+        xp.insert("defence".into(), new(d));
+    }
+}
 
 /// The version this build writes.
 pub(super) const CURRENT: u32 = MIGRATIONS.len() as u32;
@@ -49,6 +114,9 @@ pub(super) struct SaveFile {
     /// XP by skill key.
     #[serde(default)]
     pub(super) xp: BTreeMap<String, u64>,
+    /// The combat style by name, lower case; Accurate when absent or unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) style: Option<String>,
     /// Quests taken, by id.
     #[serde(default)]
     pub(super) quests: BTreeMap<String, QuestSave>,
@@ -68,6 +136,21 @@ pub(super) struct ItemSave {
     /// Durability points lost.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(super) lost: u32,
+}
+
+impl SaveFile {
+    /// The combat style the hero last fought in.
+    pub(super) fn style(&self) -> CombatStyle {
+        self.style
+            .as_deref()
+            .and_then(|key| CombatStyle::ALL.into_iter().find(|s| style_key(*s) == key))
+            .unwrap_or_default()
+    }
+}
+
+/// The key a combat style is saved by: its name in lower case.
+fn style_key(style: CombatStyle) -> String {
+    style.name().to_ascii_lowercase()
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -203,9 +286,10 @@ fn write(save: &SaveFile) {
     }
 }
 
-fn snapshot(skills: &Skills, quests: &Quests, b: &Belongings) -> SaveFile {
+fn snapshot(skills: &Skills, style: CombatStyle, quests: &Quests, b: &Belongings) -> SaveFile {
     let mut save = SaveFile {
         version: CURRENT,
+        style: Some(style_key(style)),
         ..default()
     };
     skills.write_save(&mut save);
@@ -268,25 +352,32 @@ pub(super) fn belongings(
     Belongings::new(inv, name, save.money)
 }
 
-/// Writes the game when a quest moved, a while after a skill did, and on the way out.
+/// Writes the game when a quest or the style moved, a while after a skill did, and on the way out.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn autosave(
     time: Res<Time<Real>>,
     mut since: Local<f32>,
+    mut saved_style: Local<Option<CombatStyle>>,
     mut exits: MessageReader<AppExit>,
     lock: Res<SaveLock>,
+    style: Res<CombatStyle>,
     mut skills: ResMut<Skills>,
     mut quests: ResMut<Quests>,
     mut b: ResMut<Belongings>,
 ) {
     *since += time.delta_secs();
+    // The style as loaded counts as saved, so a start alone writes nothing.
+    let style_moved = *saved_style.get_or_insert(*style) != *style;
     let exiting = exits.read().count() > 0;
-    let due = quests.dirty || b.dirty || (skills.dirty && *since >= SKILL_SAVE_EVERY);
+    let due =
+        quests.dirty || b.dirty || style_moved || (skills.dirty && *since >= SKILL_SAVE_EVERY);
     if !(due || exiting && skills.dirty) {
         return;
     }
     if lock.writable {
-        write(&snapshot(&skills, &quests, &b));
+        write(&snapshot(&skills, *style, &quests, &b));
     }
+    *saved_style = Some(*style);
     skills.dirty = false;
     quests.dirty = false;
     b.dirty = false;
@@ -295,7 +386,12 @@ pub(super) fn autosave(
 
 #[cfg(test)]
 mod tests {
+    use super::super::skills::{Skill, MAX_LEVEL};
     use super::*;
+
+    /// A version 3 save, the last before Attack and Strength: Melee 7 halfway to 8, Defence 3,
+    /// Heroic Strike 5, Thunder Clap 2, and the Thunder Clap quest handed in.
+    const V3_SAVE: &str = include_str!("../fixtures/save-v3.toml");
 
     /// A save written before versions, as the game wrote it on 2026-12-18.
     const V0_SAVE: &str = r#"
@@ -329,8 +425,78 @@ count = 1
             panic!("didn't read");
         };
         assert_eq!(from, 0);
-        assert_eq!(save.xp["melee"], 12);
+        // Melee 1, 12 of the 40 to level 2: Attack and Strength 1, 12/40 of the 83.
+        assert_eq!((save.xp["attack"], save.xp["strength"]), (24, 24));
+        assert!(!save.xp.contains_key("melee"));
         assert!(save.quests.is_empty());
+        assert_eq!(save.style(), CombatStyle::Accurate);
+    }
+
+    /// Converted by level: Attack and Strength from Melee, Defence from Defence, each the same
+    /// share of the way to its next level; the ability skills dropped; quests and the rest kept.
+    #[test]
+    fn a_version_3_save_converts_its_skills_by_level() {
+        let Parsed::Ok { save, from } = parse(V3_SAVE) else {
+            panic!("didn't read");
+        };
+        assert_eq!((from, save.version), (3, 4));
+        // Melee 2,477: 416 of the 832 from 7 to 8. New 7 is 650 and 8 is 801: 650 + 416·151/832.
+        // Defence 184, exactly level 3, is the new level 3's 174.
+        let want: BTreeMap<String, u64> = [("attack", 725), ("defence", 174), ("strength", 725)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        assert_eq!(save.xp, want, "no old keys left");
+        let skills = Skills::from_save(&save);
+        for (skill, level) in [
+            (Skill::Attack, 7),
+            (Skill::Strength, 7),
+            (Skill::Defence, 3),
+        ] {
+            assert_eq!(skills.level(skill), level, "{skill:?}");
+        }
+        for skill in [Skill::Attack, Skill::Strength] {
+            assert!((skills.progress(skill) - 0.5).abs() < 0.01, "{skill:?}");
+        }
+        assert_eq!(skills.progress(Skill::Defence), 0.0);
+        // Thunder Clap stays taught: its quest is still done, and Strength 7 meets its level 5.
+        assert!(save.quests["thunder"].done);
+        let quests = Quests::new(super::super::quests::Book::northshire(), &save);
+        assert!(quests.unlocked("thunder_clap"));
+        let clap = super::super::abilities::book()
+            .ability("thunder_clap")
+            .unwrap();
+        assert!(clap.unlocked_at(skills.level(clap.unlock.skill)));
+        assert_eq!((save.name.as_deref(), save.money), (Some("Aldric"), 245));
+        assert_eq!(
+            save.items.as_ref().map(|i| (i.len(), i[0].lost)),
+            Some((2, 4))
+        );
+        assert_eq!(save.style(), CombatStyle::Accurate);
+    }
+
+    /// Every old level lands on the same new level, and progress within it never runs backwards.
+    #[test]
+    fn the_conversion_keeps_every_level() {
+        let mut last = 0;
+        for xp in (0..v3_xp_for_level(MAX_LEVEL) + 50).step_by(97) {
+            let new = v4_xp_from_v3(xp);
+            assert_eq!(
+                skills::level_for_xp(new),
+                v3_level_for_xp(xp),
+                "old XP {xp}"
+            );
+            assert!(new >= last, "old XP {xp}");
+            last = new;
+        }
+        for level in 1..=MAX_LEVEL {
+            assert_eq!(
+                v4_xp_from_v3(v3_xp_for_level(level)),
+                skills::xp_for_level(level),
+                "level {level}"
+            );
+        }
+        assert_eq!(v4_xp_from_v3(u64::MAX), skills::xp_for_level(MAX_LEVEL));
     }
 
     #[test]
@@ -341,8 +507,11 @@ count = 1
         assert_eq!(from, 0);
         assert_eq!(save.version, CURRENT);
         assert_eq!(save.name.as_deref(), Some("Aldric"));
-        assert_eq!(save.xp["melee"], 2300);
-        assert_eq!(save.xp["heroic_strike"], 120);
+        // Melee 2,300 is level 7, 239 of 832 into it; Defence 410 is level 3, 226 of 264.
+        assert_eq!(save.xp.len(), 3);
+        assert_eq!(save.xp["attack"], 650 + 239 * 151 / 832);
+        assert_eq!(save.xp["strength"], save.xp["attack"]);
+        assert_eq!(save.xp["defence"], 174 + 226 * 102 / 264);
         assert!(save.quests["wolves"].done);
         assert_eq!(save.quests["discipline"].progress, vec![2]);
         let items = save.items.unwrap();
@@ -353,20 +522,41 @@ count = 1
     #[test]
     fn every_version_upgrades_to_the_current_one() {
         for v in 0..=CURRENT {
-            let Parsed::Ok { save, from } = parse(&format!("version = {v}\n[xp]\nmelee = 5\n"))
+            let Parsed::Ok { save, from } = parse(&format!("version = {v}\n[xp]\ndefence = 184\n"))
             else {
                 panic!("version {v} didn't read");
             };
-            assert_eq!((from, save.version, save.xp["melee"]), (v, CURRENT, 5));
+            // 184 is the old curve's level 3, which is 174 on the new one; a version 4 save
+            // already holds new XP, so it is kept as it is.
+            let want = if v < 4 { 174 } else { 184 };
+            assert_eq!((from, save.version, save.xp["defence"]), (v, CURRENT, want));
         }
     }
 
     #[test]
     fn a_save_from_a_newer_build_is_refused() {
+        assert_eq!(CURRENT, 4);
+        assert_eq!(parse("version = 5\n"), Parsed::Newer(5));
         assert_eq!(
             parse(&format!("version = {}\n", CURRENT + 1)),
             Parsed::Newer(CURRENT + 1)
         );
+    }
+
+    #[test]
+    fn the_style_reads_back_and_an_unknown_one_is_accurate() {
+        for style in CombatStyle::ALL {
+            let save = SaveFile {
+                style: Some(style_key(style)),
+                ..default()
+            };
+            assert_eq!(save.style(), style);
+        }
+        let odd = SaveFile {
+            style: Some("berserk".into()),
+            ..default()
+        };
+        assert_eq!(odd.style(), CombatStyle::Accurate);
     }
 
     #[test]
@@ -379,7 +569,9 @@ count = 1
     #[test]
     fn a_save_round_trips() {
         let mut save = SaveFile::default();
+        save.xp.insert("attack".into(), 725);
         save.xp.insert("defence".into(), 77);
+        save.style = Some(style_key(CombatStyle::Aggressive));
         save.quests.insert(
             "wolves".into(),
             QuestSave {
@@ -405,13 +597,13 @@ count = 1
         save.version = CURRENT;
         let text = toml::to_string(&save).unwrap();
         assert!(text.starts_with(&format!("version = {CURRENT}")));
-        assert_eq!(
-            parse(&text),
-            Parsed::Ok {
-                save,
-                from: CURRENT
-            }
-        );
+        assert!(text.contains("style = \"aggressive\""), "{text}");
+        let Parsed::Ok { save: back, from } = parse(&text) else {
+            panic!("didn't read");
+        };
+        assert_eq!(from, CURRENT);
+        assert_eq!(back.style(), CombatStyle::Aggressive);
+        assert_eq!(back, save);
     }
 
     #[test]

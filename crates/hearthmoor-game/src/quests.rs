@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use bevy::prelude::*;
 use serde::Deserialize;
 
+use super::abilities;
 use super::rng::Rng;
 use super::save::{QuestSave, SaveFile};
 use super::skills::{Skill, Skills};
@@ -20,9 +21,10 @@ pub(super) struct Killed {
 }
 
 /// An ability landed on `targets` foes at once.
-#[derive(Message, Clone, Copy, Debug)]
+#[derive(Message, Clone, Debug)]
 pub(super) struct AbilityLanded {
-    pub(super) skill: Skill,
+    /// The ability's key in `abilities.toml`.
+    pub(super) ability: String,
     pub(super) targets: u32,
 }
 
@@ -93,7 +95,8 @@ pub(super) enum Objective {
         chance: f32,
     },
     Use {
-        skill: String,
+        /// An ability's key in `abilities.toml`.
+        ability: String,
         count: u32,
         #[serde(default = "one")]
         min_targets: u32,
@@ -165,7 +168,7 @@ pub(super) struct Reward {
     /// XP by skill key.
     #[serde(default)]
     pub(super) xp: BTreeMap<String, u64>,
-    /// The ability the hero learns, by skill key.
+    /// The ability a trainer teaches, by its key in `abilities.toml`.
     #[serde(default)]
     pub(super) unlock: Option<String>,
     /// Items given into the pack, by `item_template` entry.
@@ -174,7 +177,7 @@ pub(super) struct Reward {
 }
 
 impl Reward {
-    /// "120 Melee XP, 80 Defence XP, learn Heroic Strike", with each item named by `item`.
+    /// "120 Attack XP, 80 Defence XP, learn Heroic Strike", with each item named by `item`.
     pub(super) fn describe(&self, item: impl Fn(u32) -> String) -> Vec<String> {
         let mut out = Vec::new();
         for s in Skill::ALL {
@@ -182,8 +185,12 @@ impl Reward {
                 out.push(format!("{xp} {} XP", s.name()));
             }
         }
-        if let Some(s) = self.unlock.as_deref().and_then(Skill::from_key) {
-            out.push(format!("New ability: {}", s.name()));
+        if let Some(a) = self
+            .unlock
+            .as_deref()
+            .and_then(|k| abilities::book().ability(k))
+        {
+            out.push(format!("New ability: {}", a.name));
         }
         for e in &self.items {
             out.push(format!("Item: {}", item(*e)));
@@ -243,9 +250,12 @@ impl Book {
                     out.push(format!("{}: an objective needs 0", q.id));
                 }
                 match o {
-                    Objective::Use { skill, .. } | Objective::Level { skill, .. }
-                        if Skill::from_key(skill).is_none() =>
+                    Objective::Use { ability, .. }
+                        if abilities::book().ability(ability).is_none() =>
                     {
+                        out.push(format!("{}: no ability `{ability}`", q.id));
+                    }
+                    Objective::Level { skill, .. } if Skill::from_key(skill).is_none() => {
                         out.push(format!("{}: no skill `{skill}`", q.id));
                     }
                     Objective::Collect { chance, from, .. }
@@ -262,10 +272,7 @@ impl Book {
                 }
             }
             if let Some(u) = &q.reward.unlock {
-                if !matches!(
-                    Skill::from_key(u),
-                    Some(Skill::HeroicStrike | Skill::ThunderClap)
-                ) {
+                if abilities::book().ability(u).is_none() {
                     out.push(format!("{}: `{u}` is not an ability", q.id));
                 }
             }
@@ -547,14 +554,14 @@ impl Quests {
         notes
     }
 
-    pub(super) fn on_ability(&mut self, skill: Skill, targets: u32, skills: &Skills) -> Vec<Note> {
+    pub(super) fn on_ability(&mut self, ability: &str, targets: u32, skills: &Skills) -> Vec<Note> {
         let mut notes = Vec::new();
         for qi in 0..self.book.quest.len() {
             for i in 0..self.book.quest[qi].objective.len() {
                 let hit = matches!(
                     &self.book.quest[qi].objective[i],
-                    Objective::Use { skill: s, min_targets, .. }
-                        if Skill::from_key(s) == Some(skill) && targets >= *min_targets
+                    Objective::Use { ability: a, min_targets, .. }
+                        if a == ability && targets >= *min_targets
                 );
                 if hit {
                     notes.extend(self.bump(qi, i, skills, false));
@@ -590,12 +597,16 @@ impl Quests {
         notes
     }
 
-    /// Learned from a quest handed in.
-    pub(super) fn unlocked(&self, skill: Skill) -> bool {
-        self.book
+    /// Taught: no quest teaches the ability, or one that does is handed in. Its skill level is a
+    /// separate gate ([`super::abilities::AbilityDef::unlocked_at`]).
+    pub(super) fn unlocked(&self, ability: &str) -> bool {
+        let mut teachers = self
+            .book
             .quest
             .iter()
-            .any(|q| self.is_done(&q.id) && q.reward.unlock.as_deref() == Some(skill.key()))
+            .filter(|q| q.reward.unlock.as_deref() == Some(ability))
+            .peekable();
+        teachers.peek().is_none() || teachers.any(|q| self.is_done(&q.id))
     }
 
     pub(super) fn all_done(&self) -> bool {
@@ -710,9 +721,9 @@ mod tests {
     fn ability_uses_need_enough_targets() {
         let (mut q, s) = fresh();
         q.state.insert("crowd".into(), QState::Active(vec![0]));
-        assert!(q.on_ability(Skill::ThunderClap, 1, &s).is_empty());
-        assert!(q.on_ability(Skill::HeroicStrike, 3, &s).is_empty());
-        assert_eq!(q.on_ability(Skill::ThunderClap, 2, &s).len(), 1);
+        assert!(q.on_ability("thunder_clap", 1, &s).is_empty());
+        assert!(q.on_ability("heroic_strike", 3, &s).is_empty());
+        assert_eq!(q.on_ability("thunder_clap", 2, &s).len(), 1);
     }
 
     #[test]
@@ -721,8 +732,11 @@ mod tests {
         q.state.insert("thunder".into(), QState::Active(vec![0]));
         let t = q.book.quest("thunder").unwrap();
         assert!(!q.ready(t, &s));
-        s.add(Skill::Melee, super::super::skills::xp_for_level(5) as f32);
-        let notes = q.on_level(Skill::Melee, &s);
+        s.add(
+            Skill::Strength,
+            super::super::skills::xp_for_level(5) as f32,
+        );
+        let notes = q.on_level(Skill::Strength, &s);
         assert!(notes.contains(&Note::Ready {
             id: "thunder".into()
         }));
@@ -732,10 +746,12 @@ mod tests {
     #[test]
     fn rewards_unlock_abilities_and_name_items() {
         let (mut q, _) = fresh();
-        assert!(!q.unlocked(Skill::HeroicStrike));
+        assert!(!q.unlocked("heroic_strike"));
         q.state.insert("trainer".into(), QState::Done);
-        assert!(q.unlocked(Skill::HeroicStrike));
-        assert!(!q.unlocked(Skill::ThunderClap));
+        assert!(q.unlocked("heroic_strike"));
+        assert!(!q.unlocked("thunder_clap"));
+        // Nobody teaches Rend: its skill level is all it asks.
+        assert!(q.unlocked("rend"));
         let scrap = q.book.quest("scrap").unwrap();
         let lines = scrap.reward.describe(|e| format!("#{e}"));
         assert!(lines.contains(&"Item: #1161".to_string()), "{lines:?}");
@@ -798,10 +814,11 @@ mod tests {
                             q.on_kill(from[0], &mut rng, &s);
                         }
                         Objective::Use {
-                            skill, min_targets, ..
+                            ability,
+                            min_targets,
+                            ..
                         } => {
-                            let sk = Skill::from_key(skill).unwrap();
-                            q.on_ability(sk, *min_targets, &s);
+                            q.on_ability(ability, *min_targets, &s);
                         }
                         Objective::Level { skill, level } => {
                             let sk = Skill::from_key(skill).unwrap();
@@ -813,6 +830,44 @@ mod tests {
             }
         }
         assert!(q.all_done());
-        assert!(q.unlocked(Skill::ThunderClap));
+        assert!(q.unlocked("thunder_clap"));
+    }
+
+    /// The Thunder Clap trainer wants Strength 5, and the use goals name abilities by key.
+    #[test]
+    fn the_clap_quest_asks_for_strength_and_the_use_goals_name_abilities() {
+        let b = book();
+        assert!(matches!(
+            b.quest("thunder").unwrap().objective[..],
+            [Objective::Level { ref skill, level: 5 }] if skill == "strength"
+        ));
+        let uses: Vec<&str> = b
+            .quest
+            .iter()
+            .flat_map(|q| &q.objective)
+            .filter_map(|o| match o {
+                Objective::Use { ability, .. } => Some(ability.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(uses, ["heroic_strike", "thunder_clap"]);
+    }
+
+    #[test]
+    fn a_goal_naming_an_unknown_ability_or_skill_is_a_problem() {
+        let mut b = book();
+        b.quest[3].objective = vec![Objective::Use {
+            ability: "fireball".into(),
+            count: 1,
+            min_targets: 1,
+            label: "x".into(),
+        }];
+        b.quest[4].objective = vec![Objective::Level {
+            skill: "melee".into(),
+            level: 3,
+        }];
+        let problems = b.problems().join("\n");
+        assert!(problems.contains("no ability `fireball`"), "{problems}");
+        assert!(problems.contains("no skill `melee`"), "{problems}");
     }
 }

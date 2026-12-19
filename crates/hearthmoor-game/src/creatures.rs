@@ -6,6 +6,7 @@ use bevy::prelude::*;
 
 use super::combat::{HeroState, MELEE_REACH};
 use super::data::Zone;
+use super::effects::Afflictions;
 use super::hero::{Hero, RUN_SPEED};
 use super::rng::Rng;
 use super::units::{self, face, flat, wow_to_bevy, UnitSpec};
@@ -211,12 +212,18 @@ pub(super) fn respawn(
     }
 }
 
+/// How far a creature at `speed` yards a second moves in `dt`, without overshooting `dist`.
+fn step_length(speed: f32, dt: f32, dist: f32) -> f32 {
+    (speed * dt).min(dist)
+}
+
 /// Wandering, chasing and going home.
 pub(super) fn think(
     time: Res<Time>,
     world: WorldPoint,
     state: Res<HeroState>,
     skills: Res<super::skills::Skills>,
+    afflictions: Res<Afflictions>,
     mut rng: ResMut<Rng>,
     mut commands: Commands,
     hero: Query<&Transform, With<Hero>>,
@@ -268,6 +275,7 @@ pub(super) fn think(
                 }
             }
         }
+        let pace = afflictions.speed(e);
         let (dest, speed, walking) = match c.mode {
             Mode::Chase => match hero_pos {
                 Some(h) if flat(pos - c.home).length() < LEASH => {
@@ -299,6 +307,8 @@ pub(super) fn think(
             }
             Mode::Dead => (None, 0.0, false),
         };
+        // Dazed and the like scale the pace itself, so the step and the animation speed agree.
+        let speed = speed * pace;
 
         let mut moved = false;
         let mut new_pos = pos;
@@ -306,7 +316,7 @@ pub(super) fn think(
             let to = flat(dest - pos);
             let dist = to.length();
             if dist > 0.3 {
-                let step = (speed * dt).min(dist);
+                let step = step_length(speed, dt, dist);
                 new_pos += to / dist * step;
                 face(&mut tf, to, dt);
                 moved = true;
@@ -354,5 +364,19 @@ mod tests {
         assert!(aggro_radius(1, 5) > AGGRO_RADIUS);
         assert_eq!(aggro_radius(40, 1), AGGRO_MIN);
         assert_eq!(aggro_radius(1, 60), AGGRO_MAX);
+    }
+
+    #[test]
+    fn a_dazed_creature_covers_half_the_ground() {
+        use super::super::effects::Effect;
+        let mut afflictions = Afflictions::default();
+        let e = World::new().spawn_empty().id();
+        let (run, dt) = (RUN_SPEED, 0.5);
+        let free = step_length(run * afflictions.speed(e), dt, 100.0);
+        afflictions.on(e).apply(Effect::Dazed, 0.0);
+        let dazed = step_length(run * afflictions.speed(e), dt, 100.0);
+        assert!((dazed - free * 0.5).abs() < 1e-5, "{dazed} vs {free}");
+        // It still stops at its goal rather than overshooting.
+        assert_eq!(step_length(run * afflictions.speed(e), dt, 0.1), 0.1);
     }
 }

@@ -289,14 +289,13 @@ impl Fx<'_> {
         self.number(anchor, amount, crit, damage_color(kind));
     }
 
-    /// A floating grey "Miss" over `anchor`.
-    #[allow(dead_code)] // ready for miss outcomes without changing combat damage formulas
-    pub(super) fn miss(&mut self, anchor: Entity) {
+    /// A floating grey word over `anchor` for a blow that did no damage: "Dodge", "Block".
+    pub(super) fn avoid(&mut self, anchor: Entity, what: &'static str) {
         self.text.write(CombatTextSpawn {
             anchor,
-            text: TextBody::Literal("Miss".into()),
+            text: TextBody::Literal(what.into()),
             category: 3,
-            color: Some(damage_color(DamageKind::Miss)),
+            color: Some(damage_color(DamageKind::Avoided)),
         });
     }
 
@@ -327,23 +326,26 @@ impl Fx<'_> {
 pub(super) enum DamageKind {
     Hit,
     Crit,
-    #[allow(dead_code)] // wired for miss outcomes without changing combat damage formulas
-    Miss,
+    /// A dodge or a block: nothing was dealt.
+    Avoided,
 }
 
 pub(super) const COLOR_HIT: u32 = 0xFFFF_FFFF;
 pub(super) const COLOR_CRIT: u32 = 0xFFFF_DE00;
-pub(super) const COLOR_MISS: u32 = 0xFFA0_A0A0;
+pub(super) const COLOR_AVOIDED: u32 = 0xFFA0_A0A0;
 pub(super) const COLOR_HURT: u32 = 0xFFFF_3030;
 pub(super) const COLOR_LEVEL: u32 = 0xFFF2_CF6B;
+/// A bleed's tick, and the name of an effect that lands.
+pub(super) const COLOR_BLEED: u32 = 0xFFD0_4A4A;
+pub(super) const COLOR_EFFECT: u32 = 0xFFE8_B068;
 
 /// ARGB (`0xAARRGGBB`) colour for a floating damage outcome: white for hits, yellow for crits,
-/// grey for misses.
+/// grey for a dodge or a block.
 pub(super) const fn damage_color(kind: DamageKind) -> u32 {
     match kind {
         DamageKind::Hit => COLOR_HIT,
         DamageKind::Crit => COLOR_CRIT,
-        DamageKind::Miss => COLOR_MISS,
+        DamageKind::Avoided => COLOR_AVOIDED,
     }
 }
 
@@ -352,9 +354,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn damage_color_matches_hit_crit_and_miss() {
+    fn damage_color_matches_hit_crit_and_avoided() {
         assert_eq!(damage_color(DamageKind::Hit), 0xFFFF_FFFF);
         assert_eq!(damage_color(DamageKind::Crit), 0xFFFF_DE00);
-        assert_eq!(damage_color(DamageKind::Miss), 0xFFA0_A0A0);
+        assert_eq!(damage_color(DamageKind::Avoided), 0xFFA0_A0A0);
+        // Dodge and Block read grey: equal red, green and blue.
+        let c = damage_color(DamageKind::Avoided);
+        assert_eq!((c >> 16) & 0xFF, c & 0xFF);
+        assert_eq!((c >> 8) & 0xFF, c & 0xFF);
     }
 }

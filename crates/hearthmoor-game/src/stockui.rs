@@ -54,8 +54,11 @@ if LootFrame then
     LootFrame:ClearAllPoints()
     LootFrame:SetPoint("CENTER", UIParent, "CENTER", -230, 60)
 end
--- Hearthmoor's own keys: Tab picks a fight, 1 and 2 the abilities.
-for _, key in ipairs({ "TAB", "SHIFT-TAB", "CTRL-TAB", "1", "2", "SHIFT-1", "SHIFT-2" }) do
+-- Hearthmoor's own keys: Tab picks a fight, 1 to 4 the abilities.
+for _, key in ipairs({
+    "TAB", "SHIFT-TAB", "CTRL-TAB",
+    "1", "2", "3", "4", "SHIFT-1", "SHIFT-2", "SHIFT-3", "SHIFT-4",
+}) do
     SetBinding(key)
 end
 "#;

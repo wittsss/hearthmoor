@@ -7,7 +7,8 @@ use bevy::prelude::*;
 use super::combat::{HeroState, Target};
 use super::creatures::Creature;
 use super::data::Zone;
-use super::skills::{Skill, Skills};
+use super::effects::Afflictions;
+use super::skills::{CombatStyle, Skill, Skills};
 
 const PANEL: u32 = 0x18110B;
 const PANEL_ALPHA: f32 = 0.86;
@@ -18,6 +19,9 @@ pub(super) const DIM: u32 = 0x9A8F80;
 const BAR_BG: u32 = 0x0B0806;
 const HEALTH: u32 = 0x3FB04A;
 const ENEMY_HEALTH: u32 = 0xC8382E;
+/// An ability button whose payoff is ready: a bright edge over a warm fill.
+const GLOW: u32 = 0xFFE680;
+const GLOW_FILL: u32 = 0x4A3510;
 /// Lines the chronicle keeps on screen.
 const CHRONICLE_LINES: usize = 10;
 
@@ -47,6 +51,12 @@ impl Chronicle {
             self.lines.pop_front();
         }
         self.changed = true;
+    }
+
+    /// The lines said so far, oldest first.
+    #[cfg(test)]
+    pub(super) fn said(&self) -> Vec<&str> {
+        self.lines.iter().map(|(t, _)| t.as_str()).collect()
     }
 
     /// Plays an interface sound, a `SoundEntries` name ([`super::sounds`]).
@@ -112,6 +122,11 @@ pub(super) struct SlotCooldown(usize);
 pub(super) struct SlotCooldownText(usize);
 #[derive(Component)]
 pub(super) struct SlotLevel(usize);
+/// One of the three combat-style buttons.
+#[derive(Component)]
+pub(super) struct StyleButton(CombatStyle);
+#[derive(Component)]
+pub(super) struct StyleLabel(CombatStyle);
 #[derive(Component)]
 pub(super) struct TargetRoot;
 #[derive(Component)]
@@ -188,6 +203,13 @@ pub(super) fn setup(
 ) {
     let font: Handle<Font> = assets.load("mpq://Fonts/FRIZQT__.TTF");
     let f = &font;
+    info!(
+        "hearthmoor: {} kit, {} ({} max), {} abilities on the bar",
+        state.kit.name,
+        state.kit.resource.name(),
+        state.kit.max,
+        state.abilities.len()
+    );
 
     // Header, top left.
     commands.spawn((
@@ -242,7 +264,7 @@ pub(super) fn setup(
         }
         p.spawn(text(
             f,
-            "Click: walk / fight / talk   Tab: next foe\n1, 2: abilities\nWheel: zoom   Q/E or middle-drag: turn",
+            "Click: walk / fight / talk   Tab: next foe\n1-4: abilities\nWheel: zoom   Q/E or middle-drag: turn",
             11.0,
             DIM,
         ));
@@ -254,8 +276,8 @@ pub(super) fn setup(
             position_type: PositionType::Absolute,
             bottom: Val::Px(18.0),
             left: Val::Percent(50.0),
-            margin: UiRect::left(Val::Px(-170.0)),
-            width: Val::Px(340.0),
+            margin: UiRect::left(Val::Px(-220.0)),
+            width: Val::Px(440.0),
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Center,
             row_gap: Val::Px(8.0),
@@ -275,8 +297,40 @@ pub(super) fn setup(
             hp.spawn(bar(14.0, HEALTH, HpFill));
             hp.spawn((text(f, "", 12.0, TEXT), HpText));
         });
+        // The combat style: which skill the damage the hero deals trains.
         p.spawn(Node {
-            column_gap: Val::Px(10.0),
+            width: Val::Percent(100.0),
+            column_gap: Val::Px(4.0),
+            ..default()
+        })
+        .with_children(|row| {
+            for style in CombatStyle::ALL {
+                row.spawn((
+                    Button,
+                    panel(Node {
+                        flex_grow: 1.0,
+                        flex_basis: Val::Px(0.0),
+                        padding: UiRect::axes(Val::Px(4.0), Val::Px(3.0)),
+                        justify_content: JustifyContent::Center,
+                        ..default()
+                    }),
+                    StyleButton(style),
+                ))
+                .with_children(|b| {
+                    b.spawn((
+                        text(
+                            f,
+                            format!("{} ({})", style.name(), style.skill().name()),
+                            12.0,
+                            DIM,
+                        ),
+                        StyleLabel(style),
+                    ));
+                });
+            }
+        });
+        p.spawn(Node {
+            column_gap: Val::Px(8.0),
             ..default()
         })
         .with_children(|slots| {
@@ -285,7 +339,7 @@ pub(super) fn setup(
                     .spawn((
                         Button,
                         panel(Node {
-                            width: Val::Px(150.0),
+                            width: Val::Px(104.0),
                             height: Val::Px(58.0),
                             padding: UiRect::all(Val::Px(6.0)),
                             flex_direction: FlexDirection::Column,
@@ -314,11 +368,11 @@ pub(super) fn setup(
                             ..default()
                         })
                         .with_children(|l| {
-                            l.spawn(text(f, format!("[{}]", a.key_label), 13.0, DIM));
+                            l.spawn(text(f, format!("[{}]", a.def.slot), 13.0, DIM));
                             l.spawn((text(f, "", 13.0, GOLD), SlotCooldownText(i)));
                         });
-                        s.spawn(text(f, a.skill.name(), 15.0, TEXT));
-                        s.spawn((text(f, "Lv 1", 12.0, GOLD), SlotLevel(i)));
+                        s.spawn(text(f, a.def.name.clone(), 12.0, TEXT));
+                        s.spawn((text(f, "", 11.0, GOLD), SlotLevel(i)));
                     });
             }
         });
@@ -384,6 +438,48 @@ pub(super) fn action_clicks(
     }
 }
 
+/// A left click picks the combat style.
+pub(super) fn style_clicks(
+    mouse: Res<ButtonInput<MouseButton>>,
+    buttons: Query<(&Interaction, &StyleButton)>,
+    mut style: ResMut<CombatStyle>,
+    mut chronicle: ResMut<Chronicle>,
+) {
+    for (interaction, button) in &buttons {
+        if *interaction == Interaction::Pressed
+            && mouse.just_pressed(MouseButton::Left)
+            && *style != button.0
+        {
+            *style = button.0;
+            chronicle.say(
+                format!(
+                    "{}: the damage you deal trains {}.",
+                    button.0.name(),
+                    button.0.skill().name()
+                ),
+                0xC8BEA8,
+            );
+        }
+    }
+}
+
+/// Lights the chosen style's button.
+pub(super) fn refresh_style(
+    style: Res<CombatStyle>,
+    mut buttons: Query<(&mut BorderColor, &StyleButton)>,
+    mut labels: Query<(&mut TextColor, &StyleLabel)>,
+) {
+    if !style.is_changed() {
+        return;
+    }
+    for (mut border, b) in &mut buttons {
+        *border = BorderColor::all(rgb(if b.0 == *style { GOLD } else { EDGE }));
+    }
+    for (mut color, l) in &mut labels {
+        color.0 = rgb(if l.0 == *style { GOLD } else { DIM });
+    }
+}
+
 fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -440,12 +536,15 @@ pub(super) fn refresh_skills(
 pub(super) fn refresh_bar(
     state: Res<HeroState>,
     skills: Res<Skills>,
+    target: Res<Target>,
+    afflictions: Res<Afflictions>,
     mut hp_fill: Query<&mut Node, With<HpFill>>,
     mut hp_text: Query<&mut Text, With<HpText>>,
-    mut buttons: Query<(&mut BorderColor, &SlotButton)>,
+    mut buttons: Query<(&mut BorderColor, &mut BackgroundColor, &SlotButton)>,
     mut sweeps: Query<(&mut Node, &SlotCooldown), Without<HpFill>>,
     mut cd_texts: Query<(&mut Text, &SlotCooldownText), Without<HpText>>,
     mut levels: Query<(&mut Text, &SlotLevel), (Without<HpText>, Without<SlotCooldownText>)>,
+    mut shown: Local<[Option<LockState>; 4]>,
 ) {
     let share = if state.max_hp > 0.0 {
         (state.hp / state.max_hp).clamp(0.0, 1.0)
@@ -467,22 +566,30 @@ pub(super) fn refresh_bar(
         };
         set_text(&mut t, now);
     }
-    for (mut border, b) in &mut buttons {
+    let target_fx = target.entity.and_then(|e| afflictions.get(e));
+    for (mut border, mut fill, b) in &mut buttons {
         let a = &state.abilities[b.0];
-        let want = if a.is_buffered() {
-            rgb(GOLD)
+        // Glows while it is ready, affordable, and what it pays off is there.
+        let glowing = state.glows(b.0, target_fx);
+        let (edge, back) = if glowing {
+            (rgb(GLOW), rgb(GLOW_FILL).with_alpha(0.92))
+        } else if a.is_buffered() {
+            (rgb(GOLD), panel_color())
         } else {
-            rgb(EDGE)
+            (rgb(EDGE), panel_color())
         };
-        if border.top != want {
-            *border = BorderColor::all(want);
+        if border.top != edge {
+            *border = BorderColor::all(edge);
+        }
+        if fill.0 != back {
+            fill.0 = back;
         }
     }
     for (mut n, s) in &mut sweeps {
         let a = &state.abilities[s.0];
         // A locked slot stays shaded over.
         let share = if a.unlocked {
-            (a.left / a.cooldown).clamp(0.0, 1.0)
+            (a.left / a.def.cooldown).clamp(0.0, 1.0)
         } else {
             1.0
         };
@@ -499,15 +606,38 @@ pub(super) fn refresh_bar(
         };
         set_text(&mut t, now);
     }
+    // The lock label is built only when a slot's lock state changes, not every frame.
     for (mut t, s) in &mut levels {
         let a = &state.abilities[s.0];
-        let now = if a.unlocked {
-            format!("Lv {}", skills.level(a.skill))
+        let lock = if a.unlocked {
+            LockState::Open
+        } else if a.def.unlocked_at(skills.level(a.def.unlock.skill)) {
+            LockState::Untaught
         } else {
-            "Not yet learned".into()
+            LockState::NeedsLevel
+        };
+        if shown.get(s.0).is_some_and(|k| *k == Some(lock)) {
+            continue;
+        }
+        let now = match lock {
+            LockState::Open => String::new(),
+            LockState::Untaught => "Not yet learned".into(),
+            LockState::NeedsLevel => a.def.needs(),
         };
         set_text(&mut t, now);
+        if let Some(k) = shown.get_mut(s.0) {
+            *k = Some(lock);
+        }
     }
+}
+
+/// Why an action-bar slot is locked, which is all its label depends on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LockState {
+    Open,
+    /// The skill level is there; the trainer's quest is not done.
+    Untaught,
+    NeedsLevel,
 }
 
 /// Writes `now` into `t` only when it differs, so an unchanged label is not flagged `Changed`
