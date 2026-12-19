@@ -8,6 +8,7 @@ use bevy::prelude::*;
 use serde::Deserialize;
 
 use super::abilities;
+use super::craft;
 use super::rng::Rng;
 use super::save::{QuestSave, SaveFile};
 use super::skills::{Skill, Skills};
@@ -174,6 +175,9 @@ pub(super) struct Reward {
     /// Items given into the pack, by `item_template` entry.
     #[serde(default)]
     pub(super) items: Vec<u32>,
+    /// Recipes taught when the quest is handed in, by their key in `recipes.toml`.
+    #[serde(default)]
+    pub(super) recipes: Vec<String>,
 }
 
 impl Reward {
@@ -194,6 +198,12 @@ impl Reward {
         }
         for e in &self.items {
             out.push(format!("Item: {}", item(*e)));
+        }
+        for r in &self.recipes {
+            let name = craft::book()
+                .recipe(r)
+                .map_or(r.as_str(), |d| d.name.as_str());
+            out.push(format!("Recipe: {name}"));
         }
         out
     }
@@ -278,6 +288,13 @@ impl Book {
             }
             if q.reward.items.contains(&0) {
                 out.push(format!("{}: a reward item with no entry", q.id));
+            }
+            for r in &q.reward.recipes {
+                if r.is_empty() {
+                    out.push(format!("{}: a reward recipe with no key", q.id));
+                } else if craft::book().recipe(r).is_none() {
+                    out.push(format!("{}: `{r}` is not a recipe", q.id));
+                }
             }
         }
         out
@@ -755,6 +772,23 @@ mod tests {
         let scrap = q.book.quest("scrap").unwrap();
         let lines = scrap.reward.describe(|e| format!("#{e}"));
         assert!(lines.contains(&"Item: #1161".to_string()), "{lines:?}");
+        assert!(
+            lines.contains(&"Recipe: Copper Dagger".to_string()),
+            "{lines:?}"
+        );
+        assert_eq!(scrap.reward.recipes, ["copper_dagger"]);
+    }
+
+    #[test]
+    fn a_reward_naming_an_unknown_or_empty_recipe_is_a_problem() {
+        let mut b = book();
+        b.quest[0].reward.recipes = vec!["".into(), "mithril_sword".into()];
+        let problems = b.problems().join("\n");
+        assert!(problems.contains("no key"), "{problems}");
+        assert!(
+            problems.contains("`mithril_sword` is not a recipe"),
+            "{problems}"
+        );
     }
 
     /// Every quest past the first fight hands over a piece of real gear, and no two the same.

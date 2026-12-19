@@ -13,6 +13,7 @@ mod abilities;
 mod bugreport;
 mod camera;
 mod combat;
+mod craft;
 mod creatures;
 mod data;
 mod devrun;
@@ -74,6 +75,10 @@ impl Plugin for HearthmoorPlugin {
         }
         let zone_items = data::Zone(zone.0.clone());
         let name = save.name.clone().unwrap_or_else(|| "Recruit".into());
+        let belongings = save::belongings(&save, &book, &zone_items);
+        let quests = quests::Quests::new(book, &save);
+        let mut known_recipes = craft::KnownRecipes::seeded(craft::book());
+        known_recipes.sync_from_quests(&quests);
         // Present before `OnEnter(InWorld)`, where the UI lifecycle decides not to load FrameXML.
         app.insert_resource(benilla_app::host::CaptureMode)
             .insert_resource(zone)
@@ -96,17 +101,24 @@ impl Plugin for HearthmoorPlugin {
             .init_resource::<ui::Chronicle>()
             .insert_resource(save_lock)
             .insert_resource(skills::Skills::from_save(&save))
-            .insert_resource(save::belongings(&save, &book, &zone_items))
+            .insert_resource(belongings)
             .insert_resource(realm::roster(&name))
             .init_resource::<stockui::StockCalls>()
-            .insert_resource(quests::Quests::new(book, &save))
+            .init_resource::<craft::CraftPanel>()
+            .insert_resource(known_recipes)
+            .insert_resource(quests)
             .add_message::<quests::Killed>()
             .add_message::<quests::AbilityLanded>()
             .add_message::<gather::GatherEvent>()
             .add_message::<gather::StationClicked>()
+            .add_message::<craft::CraftEvent>()
+            .add_message::<craft::OpenCraftPanel>()
             .add_plugins(devrun::plugin)
             .add_plugins(bugreport::plugin)
-            .add_systems(Startup, (ui::setup, dialog::setup, guide::setup).chain())
+            .add_systems(
+                Startup,
+                (ui::setup, dialog::setup, craft::setup, guide::setup).chain(),
+            )
             .add_systems(Update, daylight)
             .add_systems(
                 Update,
@@ -177,6 +189,13 @@ impl Plugin for HearthmoorPlugin {
                     ui::refresh_chronicle,
                     dialog::draw_dialog,
                     dialog::draw_tracker,
+                    (
+                        craft::sync_quest_recipes,
+                        craft::panel_input,
+                        craft::panel_actions,
+                        craft::draw_panel,
+                    )
+                        .chain(),
                     npcs::place_labels,
                     guide::point_the_way,
                 )
