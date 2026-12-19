@@ -1,6 +1,7 @@
 //! The interface, in Hearthmoor's dark-and-gold style and the client's own font: the skills
 //! panel, the hero's health and action bar, the target frame and the chronicle.
 
+use benilla_app::host::HitFlash;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
@@ -518,36 +519,27 @@ fn set_text(t: &mut Mut<Text>, now: String) {
     }
 }
 
-/// Duration of the target-frame hit flash, seconds.
-const TARGET_FLASH_S: f32 = 0.12;
+/// Duration of the hit flash, on the target frame and on the struck model, seconds.
+pub(super) const TARGET_FLASH_S: f32 = 0.12;
 
 #[allow(clippy::type_complexity)] // one Bevy system's disjoint UI queries
 pub(super) fn refresh_target(
     time: Res<Time>,
     target: Res<Target>,
-    creatures: Query<&Creature>,
+    creatures: Query<(&Creature, Option<&HitFlash>)>,
     mut root: Query<(&mut Node, &mut BorderColor), With<TargetRoot>>,
     mut name: Query<&mut Text, With<TargetName>>,
     mut hp: Query<&mut Text, (With<TargetHp>, Without<TargetName>)>,
     mut fill: Query<&mut Node, (With<TargetFill>, Without<TargetRoot>)>,
-    mut flash: Local<(Option<Entity>, f32, f32)>,
 ) {
-    let c = target.entity.and_then(|e| creatures.get(e).ok());
-    let hp_now = c.map_or(0.0, |c| c.hp);
-    if flash.0 == target.entity && target.entity.is_some() && hp_now < flash.1 {
-        flash.2 = TARGET_FLASH_S;
-    } else if flash.0 != target.entity {
-        flash.2 = 0.0;
-    } else {
-        flash.2 = (flash.2 - time.delta_secs()).max(0.0);
-    }
-    flash.0 = target.entity;
-    flash.1 = hp_now;
-    let border = if flash.2 > 0.0 {
-        rgb(0xFF6A5A)
-    } else {
-        rgb(EDGE)
-    };
+    let hit = target.entity.and_then(|e| creatures.get(e).ok());
+    let c = hit.map(|(c, _)| c);
+    // The frame flashes with the target's model: the [`HitFlash`] a hit put on it lands with the
+    // blow (`combat::land_swings`), not when its damage was computed.
+    let flashing = hit
+        .and_then(|(_, f)| f)
+        .is_some_and(|f| f.until > time.elapsed_secs());
+    let border = if flashing { rgb(0xFF6A5A) } else { rgb(EDGE) };
     for (mut n, mut b) in &mut root {
         let want = if c.is_some() {
             Display::Flex

@@ -86,6 +86,32 @@ impl Creature {
             self.swing_t = self.swing_t.max(0.6);
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn test_dummy(mode: Mode) -> Self {
+        Self {
+            spawn: 0,
+            entry: 1,
+            name: "Wolf".into(),
+            level: 1,
+            hp: if mode == Mode::Dead { 0.0 } else { 42.0 },
+            max_hp: 42.0,
+            damage: 5.0,
+            attack_s: 2.0,
+            swing_t: 0.0,
+            home: Vec3::ZERO,
+            wander: 0.0,
+            radius: 1.0,
+            walk: 1.0,
+            run: 1.0,
+            mode,
+            goal: None,
+            idle_t: 0.0,
+            dead_t: 0.0,
+            respawn_s: 30.0,
+            grounded: true,
+        }
+    }
 }
 
 /// Corpses waiting to come back: their spawn row and seconds left.
