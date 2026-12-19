@@ -157,6 +157,19 @@ buys the pick about three and a half game minutes in, reaches Mining 5 just past
 Blacksmithing 5 about two game minutes before the last quest is handed in (23 game minutes in all),
 with 22-23 ore mined from 13-14 veins and no deaths.
 
+### Herbalism
+
+Wild herbs (`content/nodes.toml`) — Peacebloom, Silverleaf and Earthroot — are gathered bare-handed
+(no tool required) with a 2-second Herb Gathering cast, 1 herb per node (1–2 for Earthroot), 22.5
+Herbalism XP per herb, and a 60-second respawn. The zone file carries three exported herb spots to
+the west; 15 outdoor `[[node_spawn]]` placements in `nodes.toml` sit along the Northshire quest path
+(wolf treeline, road east, Echo Ridge outskirts, and the vineyard). Gathering trains the node's own
+skill (`Mining` from veins, `Herbalism` from herbs), and the Skills panel displays all seven skills
+(including `Herbalism` and `Alchemy`). Against RuneScape's curve (level 5 at 388 XP), a
+`HEARTHMOOR_AUTOQUEST` + `HEARTHMOOR_AUTOCRAFT` run (`HEARTHMOOR_SEED=42`, 16×) gathers 19 herbs
+along the 21-minute chain and reaches Herbalism 5 at 13.8 game minutes alongside Mining 5 (11.2 min)
+and Blacksmithing 5 (15.4 min).
+
 ### Death and repairs
 
 Death costs durability, not money. Each death takes 10% of maximum durability from every worn item
@@ -182,12 +195,13 @@ mended.
 - `HEARTHMOOR_EXIT_WHEN_DONE=1` quits when the chain is done.
 - `HEARTHMOOR_AUTOCRAFT=1` plays the trades, with `HEARTHMOOR_AUTOQUEST=1` or alone. It buys a
   Mining Pick from a vendor once the purse allows (alone, it first fights and loots the copper, and
-  sells junk toward it), mines the veins within 40 yards of its quest (any within 400 yards alone)
-  through the real gathering swing, smelts at the Forge and smiths the best known recipe at the
-  Anvil through the crafting panel's own `craft::craft_recipe`, wears what it may through the stock
-  bag, and sells the spare pieces. With the quest bot it goes out only between that bot's steps, and
-  gives an errand up when something chases the hero. The log has `bot: craft: ...` lines per errand
-  and `bot: milestone Mining 5 at ...` (also Mining 10, Blacksmithing 5 and 10).
+  sells junk toward it), mines the veins and gathers the herbs within 40 yards of its quest (any
+  within 400 yards alone) through the real gathering cast, smelts at the Forge and smiths the best
+  known recipe at the Anvil through the crafting panel's own `craft::craft_recipe`, wears what it
+  may through the stock bag, and sells the spare pieces. With the quest bot it goes out only between
+  that bot's steps, and gives an errand up when something chases the hero. The log has
+  `bot: craft: ...` lines per errand and `bot: milestone Mining 5 at ...` (also Mining 10,
+  Blacksmithing 5 and 10, Herbalism 5 and 10).
 - `HEARTHMOOR_TOUR=1` visits each quest giver, logs whether they stand indoors and takes a picture.
 - `HEARTHMOOR_SPEED=3` runs game time at 3× (clamped to `0.1`–`16`). Above 4×, `Time<Virtual>`'s
   `max_delta` shrinks (`(1.0 / speed).min(0.25)`) because Bevy clamps raw frame time before scaling,
@@ -250,11 +264,12 @@ off, by `HEARTHMOOR_MAX_S` or a closed window (`completed` 0, whatever was reach
 - `<stamp>-run.csv`: one row. Game and real time, deaths, kills, `xp_per_game_hour`,
   `deaths_per_game_hour`, the final skill levels, `copper_end`, `copper_gained` and
   `repair_copper` (all copper spent: the repair bills, and with `HEARTHMOOR_AUTOCRAFT` the pick's
-  81). With `HEARTHMOOR_AUTOCRAFT` the row ends with `ore_mined`, `veins_mined`, `bars_smelted`,
-  `items_crafted`, `items_equipped` (kinds of crafted piece worn), `pick_bought_s` and
-  `mining_5_s`, `mining_10_s`, `blacksmithing_5_s`, `blacksmithing_10_s`: game seconds from the run
-  clock's start to each, empty when not reached. The columns are always in the header, and empty
-  without the craft bot, so `scripts/balance-report.py` reads either.
+  81). With `HEARTHMOOR_AUTOCRAFT` the row gains `ore_mined`, `veins_mined`, `bars_smelted`,
+  `items_crafted`, `items_equipped` (kinds of crafted piece worn), `pick_bought_s`, `mining_5_s`,
+  `mining_10_s`, `blacksmithing_5_s`, `blacksmithing_10_s`, `herbs_gathered`, `herbalism_5_s` and
+  `herbalism_10_s`: game seconds from the run clock's start to each milestone, empty when not
+  reached. The columns are always in the header, and empty without the craft bot, so
+  `scripts/balance-report.py` reads either.
 
 The log says `balance: run <stamp> clock started`, a `balance: quest ...` line per hand-in and
 `balance: wrote ...` at the end; a run is valid when it has all of them and `bot: every quest is

@@ -7,10 +7,14 @@
 [client.items]
 mining_pick = 2901
 copper_ore = 2770
+peacebloom = 2447
+silverleaf = 765
+earthroot = 2449
 
 [[node]]
 key = "copper_vein"
 name = "Copper Vein"
+skill = "mining"
 tool_item = "mining_pick"
 swing_secs = 3.0
 yield_item = "copper_ore"
@@ -25,6 +29,60 @@ client_go_type = 3
 client_display = 310
 client_scale = 0.5
 client_lock_id = 38
+
+[[node]]
+key = "peacebloom"
+name = "Peacebloom"
+skill = "herbalism"
+swing_secs = 2.0
+yield_item = "peacebloom"
+yield_min = 1
+yield_max = 1
+respawn_secs = 60.0
+xp_per_item = 22.5
+interact_range = 5.0
+client_go_entry = 1618
+client_cast_spell = 2366
+client_go_type = 3
+client_display = 269
+client_scale = 0.5
+client_lock_id = 29
+
+[[node]]
+key = "silverleaf"
+name = "Silverleaf"
+skill = "herbalism"
+swing_secs = 2.0
+yield_item = "silverleaf"
+yield_min = 1
+yield_max = 1
+respawn_secs = 60.0
+xp_per_item = 22.5
+interact_range = 5.0
+client_go_entry = 1617
+client_cast_spell = 2366
+client_go_type = 3
+client_display = 270
+client_scale = 0.6
+client_lock_id = 29
+
+[[node]]
+key = "earthroot"
+name = "Earthroot"
+skill = "herbalism"
+swing_secs = 2.0
+yield_item = "earthroot"
+yield_min = 1
+yield_max = 2
+respawn_secs = 60.0
+xp_per_item = 22.5
+interact_range = 5.0
+client_go_entry = 1619
+client_cast_spell = 2366
+client_go_type = 3
+client_display = 414
+client_scale = 0.4
+client_lock_id = 30
 
 [[station]]
 key = "forge"
@@ -130,3 +188,87 @@ facing = 1.7
 node = "copper_vein"
 pos = [-9060.0, -282.0, 74.0]
 facing = 4.4
+
+# Wild herbs on open ground along the Northshire quest path, beside the zone file's three
+# exported spots to the west: Silverleaf along treelines, Peacebloom across meadows and roads,
+# Earthroot on the rocky slopes of Echo Ridge and the vineyard ridge (WoW coordinates; height
+# settles onto the terrain).
+
+# Wolf treeline north and west of the abbey.
+[[node_spawn]]
+node = "silverleaf"
+pos = [-8952.0, -82.0, 88.3]
+facing = 1.2
+
+[[node_spawn]]
+node = "peacebloom"
+pos = [-8922.0, -56.0, 89.0]
+facing = 3.7
+
+[[node_spawn]]
+node = "silverleaf"
+pos = [-8968.0, -102.0, 86.0]
+facing = 5.1
+
+[[node_spawn]]
+node = "peacebloom"
+pos = [-8984.0, -84.0, 88.0]
+facing = 2.0
+
+# Road east and the woods beside the abbey.
+[[node_spawn]]
+node = "peacebloom"
+pos = [-8846.0, -124.0, 81.4]
+facing = 0.5
+
+[[node_spawn]]
+node = "silverleaf"
+pos = [-8850.0, -86.0, 83.4]
+facing = 4.2
+
+[[node_spawn]]
+node = "peacebloom"
+pos = [-8824.0, -158.0, 81.5]
+facing = 2.8
+
+# Echo Ridge outskirts.
+[[node_spawn]]
+node = "silverleaf"
+pos = [-8804.0, -104.0, 84.5]
+facing = 1.9
+
+[[node_spawn]]
+node = "peacebloom"
+pos = [-8786.0, -170.0, 81.7]
+facing = 5.5
+
+[[node_spawn]]
+node = "earthroot"
+pos = [-8758.0, -148.0, 84.0]
+facing = 0.9
+
+[[node_spawn]]
+node = "earthroot"
+pos = [-8774.0, -118.0, 83.5]
+facing = 3.1
+
+# Path south and the Northshire vineyard.
+[[node_spawn]]
+node = "peacebloom"
+pos = [-8950.0, -248.0, 76.7]
+facing = 1.6
+
+[[node_spawn]]
+node = "silverleaf"
+pos = [-8984.0, -220.0, 73.6]
+facing = 4.8
+
+[[node_spawn]]
+node = "peacebloom"
+pos = [-9008.0, -322.0, 75.7]
+facing = 0.3
+
+[[node_spawn]]
+node = "earthroot"
+pos = [-9038.0, -366.0, 74.5]
+facing = 2.5

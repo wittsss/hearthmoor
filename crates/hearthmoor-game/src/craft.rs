@@ -638,7 +638,7 @@ pub(super) fn panel_input(
     }
 }
 
-/// Applies Mining and Blacksmithing XP from [`GatherEvent`] and [`CraftEvent`] messages and
+/// Applies gathering and crafting XP from [`GatherEvent`] and [`CraftEvent`] messages and
 /// announces any level-ups.
 pub(super) fn apply_profession_xp(
     mut gather_events: MessageReader<GatherEvent>,
@@ -659,7 +659,9 @@ pub(super) fn apply_profession_xp(
         }
     };
     for ev in gather_events.read() {
-        award(Skill::Mining, ev.xp);
+        if let Some(skill) = Skill::from_key(&ev.skill) {
+            award(skill, ev.xp);
+        }
     }
     for ev in craft_events.read() {
         if let Some(skill) = Skill::from_key(&ev.skill_key) {
@@ -1503,5 +1505,54 @@ mod tests {
             .recipe
             .iter()
             .any(|r| r.skill == "blacksmithing" && r.level == 1 && r.default_known));
+    }
+
+    #[test]
+    fn apply_profession_xp_routes_veins_to_mining_and_herbs_to_herbalism() {
+        use benilla_app::host::{
+            CastEvent, CombatTextSpawn, PlaySeq, SpellGoTargets, SwingMessage,
+        };
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut app = App::new();
+        app.insert_resource(Skills::from_save(&super::super::save::SaveFile::default()));
+        app.init_resource::<Chronicle>();
+        app.init_resource::<Time<()>>();
+        app.init_resource::<PlaySeq>();
+        app.add_message::<CastEvent>();
+        app.add_message::<SpellGoTargets>();
+        app.add_message::<SwingMessage>();
+        app.add_message::<CombatTextSpawn>();
+        app.add_message::<GatherEvent>();
+        app.add_message::<CraftEvent>();
+
+        app.world_mut()
+            .resource_mut::<Messages<GatherEvent>>()
+            .write(GatherEvent {
+                node_key: "copper_vein".into(),
+                skill: "mining".into(),
+                item_entry: 2770,
+                count: 2,
+                xp: 35.0,
+            });
+        app.world_mut()
+            .resource_mut::<Messages<GatherEvent>>()
+            .write(GatherEvent {
+                node_key: "peacebloom".into(),
+                skill: "herbalism".into(),
+                item_entry: 2447,
+                count: 1,
+                xp: 12.5,
+            });
+
+        app.world_mut()
+            .run_system_once(apply_profession_xp)
+            .expect("apply_profession_xp runs");
+
+        let skills = app.world().resource::<Skills>();
+        assert_eq!(skills.xp_exact(Skill::Mining), 35.0);
+        assert_eq!(skills.xp_exact(Skill::Herbalism), 12.5);
+        assert_eq!(skills.xp_exact(Skill::Blacksmithing), 0.0);
+        assert_eq!(skills.xp_exact(Skill::Alchemy), 0.0);
     }
 }

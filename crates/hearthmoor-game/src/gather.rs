@@ -1,10 +1,10 @@
-//! Gathering nodes (Mining veins), outdoor crafting stations (Forge, Anvil), and the timed
-//! gathering swing state machine.
+//! Gathering nodes (Mining veins, Herbalism herbs), outdoor crafting stations (Forge, Anvil),
+//! and the timed gathering cast state machine.
 //!
 //! All gameplay rules live in `content/nodes.toml` under semantic keys (`"copper_vein"`,
-//! `"mining_pick"`, `"copper_ore"`, `"forge"`, `"anvil"`). WoW 1.12.1 entry, display, lock,
-//! spell-focus, and cast-spell ids are isolated in the TOML client-adapter fields and translated
-//! at the boundary (`units::spawn_gameobject`, `realm::*`).
+//! `"peacebloom"`, `"mining_pick"`, `"copper_ore"`, `"forge"`, `"anvil"`). WoW 1.12.1 entry,
+//! display, lock, spell-focus, and cast-spell ids are isolated in the TOML client-adapter fields
+//! and translated at the boundary (`units::spawn_gameobject`, `realm::*`).
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -25,6 +25,7 @@ use super::loot::Looting;
 use super::npcs::TalkOrder;
 use super::realm::{self, Belongings, PLAYER_GUID};
 use super::rng::Rng;
+use super::skills::Skill;
 use super::ui::Chronicle;
 use super::units::{self, flat, wow_to_bevy, GameObjectSpec};
 
@@ -71,8 +72,12 @@ pub struct ClientAdapter {
 pub struct NodeDef {
     pub key: String,
     pub name: String,
-    /// Semantic item key for the required gathering tool (e.g. `"mining_pick"`).
-    pub tool_item: String,
+    /// Semantic skill key trained by this node (e.g. `"mining"`, `"herbalism"`).
+    pub skill: String,
+    /// Semantic item key for the required gathering tool (e.g. `"mining_pick"`), or `None` when
+    /// no tool is required (wild herbs).
+    #[serde(default)]
+    pub tool_item: Option<String>,
     /// Duration of one gathering swing, seconds.
     pub swing_secs: f32,
     /// Semantic item key yielded on completion (e.g. `"copper_ore"`).
@@ -212,11 +217,16 @@ impl NodeBook {
             if !node_keys.insert(n.key.as_str()) {
                 return Err(format!("duplicate node key {:?}", n.key));
             }
-            if self.item_entry(&n.tool_item).is_none_or(|e| e == 0) {
-                return Err(format!(
-                    "node {:?}: tool_item {:?} missing in [client.items]",
-                    n.key, n.tool_item
-                ));
+            if Skill::from_key(&n.skill).is_none() {
+                return Err(format!("node {:?}: unknown skill {:?}", n.key, n.skill));
+            }
+            if let Some(tool) = &n.tool_item {
+                if self.item_entry(tool).is_none_or(|e| e == 0) {
+                    return Err(format!(
+                        "node {:?}: tool_item {:?} missing in [client.items]",
+                        n.key, tool
+                    ));
+                }
             }
             if self.item_entry(&n.yield_item).is_none_or(|e| e == 0) {
                 return Err(format!(
@@ -374,11 +384,12 @@ pub fn book() -> &'static NodeBook {
     &BOOK
 }
 
-/// Emitted when a gathering swing finishes and the yielded items are added to the pack.
-/// Wire a `MessageReader<GatherEvent>` to award `Skill::Mining` XP.
+/// Emitted when a gathering cast finishes and the yielded items are added to the pack.
+/// Wire a `MessageReader<GatherEvent>` to award XP to `Skill::from_key(&ev.skill)`.
 #[derive(Message, Clone, Debug, PartialEq)]
 pub struct GatherEvent {
     pub node_key: String,
+    pub skill: String,
     pub item_entry: u32,
     pub count: u32,
     pub xp: f32,
@@ -877,7 +888,15 @@ pub(super) fn tick_gathering(
             gather.cancel_requested = false;
             realm::send_spell_cancel(link.as_deref(), swing.spell_id);
             if took_damage || interrupts.target.attacking || interrupts.hero_state.dead() {
-                chronicle.say("Mining interrupted.", 0xFF6A5A);
+                let what = if book()
+                    .node(&swing.node_key)
+                    .is_some_and(|d| d.skill == "mining")
+                {
+                    "Mining"
+                } else {
+                    "Gathering"
+                };
+                chronicle.say(format!("{what} interrupted."), 0xFF6A5A);
             }
             return;
         }
@@ -934,18 +953,20 @@ pub(super) fn tick_gathering(
             let Some(def) = book().node(&node.key) else {
                 return;
             };
-            let Some(tool_entry) = book().item_entry(&def.tool_item) else {
-                return;
-            };
-            if !has_tool(&belongings.inv, tool_entry) {
-                if gather.quiet_t <= 0.0 {
-                    gather.quiet_t = REFUSAL_QUIET_S;
-                    let tool_name = zone
-                        .item(tool_entry)
-                        .map_or("Mining Pick", |d| d.name.as_str());
-                    chronicle.say(format!("Requires a {tool_name}."), 0xFF6A5A);
+            if let Some(tool_key) = &def.tool_item {
+                let Some(tool_entry) = book().item_entry(tool_key) else {
+                    return;
+                };
+                if !has_tool(&belongings.inv, tool_entry) {
+                    if gather.quiet_t <= 0.0 {
+                        gather.quiet_t = REFUSAL_QUIET_S;
+                        let tool_name = zone
+                            .item(tool_entry)
+                            .map_or(tool_key.as_str(), |d| d.name.as_str());
+                        chronicle.say(format!("Requires a {tool_name}."), 0xFF6A5A);
+                    }
+                    return;
                 }
-                return;
             }
             let cast_time_ms = (def.swing_secs * 1000.0).round() as u32;
             realm::send_spell_start(link.as_deref(), def.client_cast_spell, cast_time_ms);
@@ -1054,6 +1075,7 @@ fn complete_swing(
             let xp = def.xp_per_item * count as f32;
             gather_events.write(GatherEvent {
                 node_key: def.key.clone(),
+                skill: def.skill.clone(),
                 item_entry,
                 count,
                 xp,
@@ -1064,14 +1086,24 @@ fn complete_swing(
             } else {
                 item_name
             };
+            let verb = if def.skill == "mining" {
+                "mine"
+            } else {
+                "gather"
+            };
             chronicle.cue(super::sounds::LOOT);
-            chronicle.say(format!("You mine {what}."), 0x7CDB6A);
+            chronicle.say(format!("You {verb} {what}."), 0x7CDB6A);
         }
         Err(refused) => {
             realm::send_spell_cancel(link, swing.spell_id);
             if refused.code == inventory::err::INVENTORY_FULL {
+                let verb = if def.skill == "mining" {
+                    "mine"
+                } else {
+                    "gather"
+                };
                 chronicle.say(
-                    format!("Your pack is full: cannot mine {item_name}."),
+                    format!("Your pack is full: cannot {verb} {item_name}."),
                     0xFF6A5A,
                 );
             } else {
@@ -1180,9 +1212,13 @@ respawn_s = 300
         let parsed = NodeBook::parse(DATA).expect("content/nodes.toml must validate");
         assert_eq!(parsed.item_entry("mining_pick"), Some(2901));
         assert_eq!(parsed.item_entry("copper_ore"), Some(2770));
+        assert_eq!(parsed.item_entry("peacebloom"), Some(2447));
+        assert_eq!(parsed.item_entry("silverleaf"), Some(765));
+        assert_eq!(parsed.item_entry("earthroot"), Some(2449));
 
         let vein = parsed.node("copper_vein").expect("copper_vein defined");
-        assert_eq!(vein.tool_item, "mining_pick");
+        assert_eq!(vein.skill, "mining");
+        assert_eq!(vein.tool_item.as_deref(), Some("mining_pick"));
         assert_eq!(vein.yield_item, "copper_ore");
         assert!((vein.swing_secs - 3.0).abs() < 1e-6);
         assert_eq!((vein.yield_min, vein.yield_max), (1, 2));
@@ -1190,6 +1226,25 @@ respawn_s = 300
         assert!((vein.xp_per_item - 17.5).abs() < 1e-6);
         assert_eq!(vein.client_go_entry, 1731);
         assert_eq!(vein.client_cast_spell, 2575);
+
+        for (key, item, entry, display, lock, bounds) in [
+            ("peacebloom", "peacebloom", 1618, 269, 29, (1, 1)),
+            ("silverleaf", "silverleaf", 1617, 270, 29, (1, 1)),
+            ("earthroot", "earthroot", 1619, 414, 30, (1, 2)),
+        ] {
+            let herb = parsed.node(key).expect(key);
+            assert_eq!(herb.skill, "herbalism");
+            assert_eq!(herb.tool_item, None, "{key} requires no tool");
+            assert_eq!(herb.yield_item, item);
+            assert!((herb.swing_secs - 2.0).abs() < 1e-6);
+            assert_eq!((herb.yield_min, herb.yield_max), bounds);
+            assert!((herb.respawn_secs - 60.0).abs() < 1e-6);
+            assert!(herb.xp_per_item > 0.0);
+            assert_eq!(herb.client_go_entry, entry);
+            assert_eq!(herb.client_display, display);
+            assert_eq!(herb.client_lock_id, lock);
+            assert_eq!(herb.client_cast_spell, 2366);
+        }
 
         let forge = parsed.station("forge").expect("forge defined");
         let anvil = parsed.station("anvil").expect("anvil defined");
@@ -1323,6 +1378,7 @@ respawn_s = 300
         let events: Vec<&GatherEvent> = reader.read(messages).collect();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].node_key, "copper_vein");
+        assert_eq!(events[0].skill, "mining");
         assert_eq!(events[0].item_entry, 2770);
         assert_eq!(events[0].count, ore_count);
         assert!((events[0].xp - 17.5 * ore_count as f32).abs() < 1e-5);
@@ -1608,5 +1664,211 @@ respawn_s = 300
             .collect();
         assert!(stations.contains(&StationKind::Forge));
         assert!(stations.contains(&StationKind::Anvil));
+    }
+
+    fn test_zone_with_herbs() -> Zone {
+        let toml = r#"
+name = "Northshire Valley"
+map = 0
+start = [-8949.95, -132.49, 83.53]
+
+[[item]]
+entry = 2447
+name = "Peacebloom"
+class = 7
+subclass = 0
+display = 7396
+quality = 1
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 765
+name = "Silverleaf"
+class = 7
+subclass = 0
+display = 18088
+quality = 1
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 2449
+name = "Earthroot"
+class = 7
+subclass = 0
+display = 1464
+quality = 1
+inventory_type = 0
+stackable = 20
+
+[[gameobject]]
+entry = 1618
+type = 3
+display = 269
+name = "Peacebloom"
+size = 0.5
+data0 = 29
+
+[[gameobject]]
+entry = 1619
+type = 3
+display = 414
+name = "Earthroot"
+size = 0.4
+data0 = 30
+"#;
+        Zone(toml::from_str::<ZoneFile>(toml).expect("herb test zone parses"))
+    }
+
+    #[test]
+    fn herbs_gather_without_any_tool_and_emit_herbalism_xp() {
+        let mut app = setup_test_app(test_zone_with_herbs(), false, 42);
+        let node_pos = Vec3::new(10.0, 0.0, 10.0);
+        app.world_mut()
+            .spawn((Hero, Transform::from_translation(node_pos + Vec3::X * 2.0)));
+
+        // Peacebloom: 2.0 s gather, always yields 1, no tool needed.
+        let peacebloom = app
+            .world_mut()
+            .spawn((
+                GatherNode {
+                    key: "peacebloom".into(),
+                    spawn_id: 1,
+                    wow_pos: [-8922.0, -68.0, 88.8],
+                    facing: 0.0,
+                    rotation: [0.0; 4],
+                    interact_range: 5.0,
+                    grounded: true,
+                },
+                Transform::from_translation(node_pos),
+            ))
+            .id();
+
+        app.world_mut()
+            .resource_mut::<Gathering>()
+            .click_node(peacebloom);
+        tick_once(&mut app, 0.016);
+        assert!(
+            app.world().resource::<Gathering>().swing.is_some(),
+            "herbs must start gathering with an empty pack (no tool)"
+        );
+        tick_once(&mut app, 1.9);
+        assert!(
+            app.world().resource::<Gathering>().swing.is_some(),
+            "2.0 s cast must not finish at 1.9 s"
+        );
+        tick_once(&mut app, 0.2);
+        assert!(app.world().resource::<Gathering>().swing.is_none());
+        assert!(app.world().get_entity(peacebloom).is_err());
+
+        // Earthroot: 2.0 s gather, yields 1..=2, no tool needed.
+        let earthroot = app
+            .world_mut()
+            .spawn((
+                GatherNode {
+                    key: "earthroot".into(),
+                    spawn_id: 2,
+                    wow_pos: [-8754.0, -170.0, 85.0],
+                    facing: 0.0,
+                    rotation: [0.0; 4],
+                    interact_range: 5.0,
+                    grounded: true,
+                },
+                Transform::from_translation(node_pos),
+            ))
+            .id();
+
+        app.world_mut()
+            .resource_mut::<Gathering>()
+            .click_node(earthroot);
+        tick_once(&mut app, 0.016);
+        tick_once(&mut app, 2.1);
+        assert!(app.world().resource::<Gathering>().swing.is_none());
+        assert!(app.world().get_entity(earthroot).is_err());
+
+        let pb_xp = book().node("peacebloom").unwrap().xp_per_item;
+        let er_xp = book().node("earthroot").unwrap().xp_per_item;
+        let inv = &app.world().resource::<Belongings>().inv;
+        assert_eq!(inv.count_of(2447), 1);
+        let er_count = inv.count_of(2449);
+        assert!((1..=2).contains(&er_count), "earthroot count {er_count}");
+
+        let messages = app.world().resource::<Messages<GatherEvent>>();
+        let mut reader = messages.get_cursor();
+        let events: Vec<&GatherEvent> = reader.read(messages).collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].node_key, "peacebloom");
+        assert_eq!(events[0].skill, "herbalism");
+        assert_eq!(events[0].item_entry, 2447);
+        assert_eq!(events[0].count, 1);
+        assert!((events[0].xp - pb_xp).abs() < 1e-5);
+
+        assert_eq!(events[1].node_key, "earthroot");
+        assert_eq!(events[1].skill, "herbalism");
+        assert_eq!(events[1].item_entry, 2449);
+        assert_eq!(events[1].count, er_count);
+        assert!((events[1].xp - er_xp * er_count as f32).abs() < 1e-5);
+    }
+
+    #[test]
+    fn node_validation_rejects_unknown_skill_and_allows_optional_tool() {
+        let mut parsed = NodeBook::parse(DATA).expect("nodes.toml valid");
+        parsed.node[0].skill = "fishing".into();
+        assert!(parsed
+            .validate()
+            .unwrap_err()
+            .contains("unknown skill \"fishing\""));
+    }
+
+    #[test]
+    fn client_dbc_matches_node_locks_and_cast_spells() {
+        let data = benilla_formats::wow_data_or_skip!();
+        let mut chain = benilla_formats::open_chain(&data).expect("open MPQ chain");
+        let locks = benilla_formats::load_lock_catalog(&mut chain).expect("load Lock.dbc");
+        let spells = benilla_formats::load_spell_catalog(&mut chain).expect("load Spell.dbc");
+        let parsed = NodeBook::parse(DATA).expect("nodes.toml valid");
+
+        for n in &parsed.node {
+            let lock_id = u32::try_from(n.client_lock_id).expect("positive lock id");
+            let slots = locks.slots(lock_id).expect("lock row in Lock.dbc");
+            let spell = spells.get(n.client_cast_spell).expect("spell in Spell.dbc");
+            let expected_lock_type = match n.skill.as_str() {
+                "mining" => 3,
+                "herbalism" => 2,
+                other => panic!("unexpected gather skill {other}"),
+            };
+            assert_eq!(slots[0].key_type, benilla_formats::LOCK_KEY_SKILL);
+            assert_eq!(
+                slots[0].index, expected_lock_type,
+                "{}: lock {lock_id} LockType",
+                n.key
+            );
+            assert_eq!(
+                spell.open_lock_type(),
+                Some(expected_lock_type),
+                "{}: cast spell {} opens LockType",
+                n.key,
+                n.client_cast_spell
+            );
+            if let Some(tool_key) = &n.tool_item {
+                let tool = parsed.item_entry(tool_key).unwrap();
+                assert!(
+                    spell.totems.contains(&tool),
+                    "{}: spell {} totems {:?} should contain {tool}",
+                    n.key,
+                    n.client_cast_spell,
+                    spell.totems
+                );
+            } else {
+                assert_eq!(
+                    spell.totems,
+                    [0, 0],
+                    "{}: tool-less node spell {} should have no totems",
+                    n.key,
+                    n.client_cast_spell
+                );
+            }
+        }
     }
 }
