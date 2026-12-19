@@ -110,6 +110,20 @@ teaches one thing:
 | 14 | Herbs for Merissa | Merissa Stilwell | Herbalism: hand in 3 Peacebloom and 2 Silverleaf (needs `pelts`) | Herbalism XP |
 | 15 | The Healer's Draught | Merissa | Alchemy: brew 2 Minor Healing Potions | Alchemy XP, Minor Healing Potion |
 | 16 | A Craftsman's Standing | Janos Hammerknuckle | Reach Blacksmithing 3 and Alchemy 3 | Mining and Herbalism XP |
+| 17 | Wolves Across the Border | Eagan Peltskinner | Collect Tough Wolf Meat (8) | Attack & Strength XP |
+| 18 | Kobold Camp Cleanup | McBride | Slay Kobold Vermin (12) | Tarnished Chain Bracers |
+| 19 | Investigate Echo Ridge | McBride | Collect Kobold Mining Candles (10) | Tarnished Chain Gloves |
+| 20 | Skirmish at Echo Ridge | McBride | Slay Kobold Workers (12) & Kobold Laborers (4) | Tarnished Chain Leggings |
+| 21 | Brotherhood of Thieves | Deputy Willem | Collect Red Burlap Bandanas (12) | Tarnished Chain Boots |
+| 22 | Milly Osworth | Willem → Milly Osworth | Speak with Milly | Defence XP |
+| 23 | Milly's Harvest | Milly Osworth | Recover Milly's Harvest crates (10) | Attack & Defence XP |
+| 24 | Grape Manifest | Milly → Brother Danil | Deliver manifest | Tarnished Chain Belt |
+| 25 | Stolen Abbey Supplies | Brother Danil | Recover Abbey Supply Crates (10) | Attack, Strength & Defence XP |
+| 26 | Iron Defence | Llane Beshere | Reach Defence 18 | Tarnished Chain Vest |
+| 27 | Shadows at the Shack | Deputy Willem | Slay Defias Thugs (16) | Attack, Strength & Defence XP |
+| 28 | Bounty on Garrick Padfoot | Deputy Willem | Capstone: Garrick's Head (Garrick Padfoot) | Small Lustrous Pearl |
+
+Quests 17-28 are the rest of vanilla Northshire, ending on the bounty on Garrick Padfoot.
 
 Quests 12-16 are the trades line. They ask for no fight, so a hero can take them as soon as the
 quest they need is done and finish them beside its other work. Rewards are small beside the skill

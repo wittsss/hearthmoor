@@ -1286,6 +1286,53 @@ fn try_drink_elixir(
     true
 }
 
+/// Carried items the quest bot may sell at a vendor: grey junk, non-potion food/drink, and
+/// white armor/one-handers already outclassed by what the hero wears. Tools, trade goods,
+/// potions/elixirs, and unequipped upgrades are kept.
+fn sellable_junk(inv: &Inventory, zone: &Zone) -> Vec<u64> {
+    let consumables = super::consume::book();
+    inv.items()
+        .filter(|(slot, st)| {
+            if *slot < PACK_FIRST {
+                return false;
+            }
+            let Some(d) = zone.item(st.entry) else {
+                return false;
+            };
+            if d.sell_price == 0 {
+                return false;
+            }
+            if d.quality == 0 {
+                return true;
+            }
+            if d.quality != 1 {
+                return false;
+            }
+            if d.class == 0 && consumables.by_client_item(d.entry).is_none() {
+                return true;
+            }
+            // Obsolete non-tool armor or one-handed weapon already outclassed by worn gear.
+            if d.inventory_type == 0
+                || (d.class == 2 && (d.subclass == 14 || d.inventory_type == 17))
+            {
+                return false;
+            }
+            let slots = super::inventory::slots_for(d.inventory_type);
+            !slots.is_empty()
+                && slots.iter().all(|&eq| {
+                    inv.get(eq)
+                        .and_then(|w| zone.item(w.entry))
+                        .is_some_and(|w| match d.class {
+                            4 => w.armor >= d.armor,
+                            2 => w.dmg_min + w.dmg_max >= d.dmg_min + d.dmg_max,
+                            _ => false,
+                        })
+                })
+        })
+        .map(|(_, st)| st.guid)
+        .collect()
+}
+
 /// Plays the quest chain.
 #[allow(clippy::too_many_arguments)]
 fn autoquest(
@@ -1374,8 +1421,16 @@ fn autoquest(
                 Action::Accept(id.clone())
             }
             Page::Complete(id) => {
-                shots.ask(now, 0.0, "complete");
-                Action::Complete(id.clone())
+                let wants = quests
+                    .book
+                    .quest(id)
+                    .map_or(0, |q| q.reward.items.len() as u32);
+                if wants > quests.pack_room {
+                    Action::Close
+                } else {
+                    shots.ask(now, 0.0, "complete");
+                    Action::Complete(id.clone())
+                }
             }
             Page::Progress(_) => Action::Close,
         };
@@ -1650,21 +1705,12 @@ fn autoquest(
         return;
     }
 
-    // A pack nearly full of junk goes to the nearest vendor: sell every grey item, then move on.
+    // A pack nearly full goes to the nearest vendor: sell every grey item, plus obsolete
+    // replaced white gear and non-potion food so longer quest chains never deadlock on a full bag.
     let free = (PACK_FIRST..SLOTS as u8)
         .filter(|s| purse.inv.get(*s).is_none())
         .count();
-    let junk: Vec<u64> = purse
-        .inv
-        .items()
-        .filter(|(slot, st)| {
-            *slot >= PACK_FIRST
-                && zone
-                    .item(st.entry)
-                    .is_some_and(|d| d.quality == 0 && d.sell_price > 0)
-        })
-        .map(|(_, st)| st.guid)
-        .collect();
+    let junk = sellable_junk(&purse.inv, &zone);
     // Worn gear half gone (or broken) wants an armorer.
     let worn_out = purse.inv.equipped().any(|(_, st)| {
         zone.item(st.entry)

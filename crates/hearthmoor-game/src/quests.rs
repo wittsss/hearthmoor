@@ -1270,7 +1270,13 @@ mod tests {
     #[test]
     fn the_trade_quests_name_real_items_recipes_and_skills() {
         let b = book();
-        let ids: Vec<&str> = b.quest.iter().skip(11).map(|q| q.id.as_str()).collect();
+        let ids: Vec<&str> = b
+            .quest
+            .iter()
+            .skip(11)
+            .take(5)
+            .map(|q| q.id.as_str())
+            .collect();
         assert_eq!(ids, ["bars", "dagger", "herbs", "draught", "craftsman"]);
         // Every delivered item is a reference the zone file must hold.
         let items: Vec<u32> = b
@@ -1281,7 +1287,7 @@ mod tests {
             .collect();
         assert_eq!(items, [BAR, PEACEBLOOM, SILVERLEAF]);
         // The rewards are small beside the skill curve (level 2 is 83 XP, level 5 is 388).
-        for q in b.quest.iter().skip(11) {
+        for q in b.quest.iter().skip(11).take(5) {
             for (skill, xp) in &q.reward.xp {
                 assert!(*xp <= 60, "{}: {xp} {skill} XP is not small", q.id);
             }
