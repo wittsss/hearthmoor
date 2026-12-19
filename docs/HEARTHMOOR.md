@@ -105,6 +105,18 @@ teaches one thing:
 | 9 | The Echo Ridge Kobolds | McBride | — | Outfitter Belt |
 | 10 | Brigands in the Vineyard | McBride | Tougher foes | Layered Tunic |
 | 11 | The Man Behind the Mask | McBride | A boss: Garrick Padfoot | Pikeman Shield |
+| 12 | Wolves Across the Border | Eagan Peltskinner | Collect Tough Wolf Meat (8) | Attack & Strength XP |
+| 13 | Kobold Camp Cleanup | McBride | Slay Kobold Vermin (12) | Tarnished Chain Bracers |
+| 14 | Investigate Echo Ridge | McBride | Collect Kobold Mining Candles (10) | Tarnished Chain Gloves |
+| 15 | Skirmish at Echo Ridge | McBride | Slay Kobold Workers (12) & Kobold Laborers (4) | Tarnished Chain Leggings |
+| 16 | Brotherhood of Thieves | Deputy Willem | Collect Red Burlap Bandanas (12) | Tarnished Chain Boots |
+| 17 | Milly Osworth | Willem → Milly Osworth | Speak with Milly | Defence XP |
+| 18 | Milly's Harvest | Milly Osworth | Recover Milly's Harvest crates (10) | Attack & Defence XP |
+| 19 | Grape Manifest | Milly → Brother Danil | Deliver manifest | Tarnished Chain Belt |
+| 20 | Stolen Abbey Supplies | Brother Danil | Recover Abbey Supply Crates (10) | Attack, Strength & Defence XP |
+| 21 | Iron Defence | Llane Beshere | Reach Defence 18 | Tarnished Chain Vest |
+| 22 | Shadows at the Shack | Deputy Willem | Slay Defias Thugs (16) | Attack, Strength & Defence XP |
+| 23 | Bounty on Garrick Padfoot | Deputy Willem | Capstone: Garrick's Head (Garrick Padfoot) | Small Lustrous Pearl |
 
 A gold label points the way to the nearest thing the quest log wants: a foe to fight, the person to
 hand a finished quest to, or, with nothing taken, someone with a quest to give. It sits over the
