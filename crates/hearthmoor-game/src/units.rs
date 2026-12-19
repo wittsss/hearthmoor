@@ -34,7 +34,7 @@ pub(super) const FACTION_MONSTER: u32 = 14;
 const HIGH_CREATURE: u64 = 0xF130 << 48;
 
 /// `HITINFO_CRITICALHIT`, the critical-strike bit on `SwingMessage` / `AttackerState`.
-const HITINFO_CRITICAL: u32 = 0x80;
+pub(super) const HITINFO_CRITICAL: u32 = 0x80;
 
 /// TARGET_FLAG_UNIT, the GO target mask of a cast on a unit.
 const TARGET_FLAG_UNIT: u16 = 0x2;

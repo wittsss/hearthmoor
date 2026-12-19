@@ -15,7 +15,7 @@ use super::rng::Rng;
 use super::skills::{CombatStyle, Skill, Skills};
 use super::ui::Chronicle;
 use super::units::{self, flat, Fx};
-use benilla_app::host::{Guid, ObjectStore, OfflineLink};
+use benilla_app::host::{Guid, HitFlash, ObjectStore, OfflineLink, SwingLanded};
 use bevy::ecs::system::SystemParam;
 
 /// Melee reach from the hero's centre to a body's edge, yards.
@@ -399,6 +399,46 @@ fn defeated(c: &Creature, chronicle: &mut Chronicle, kills: &mut MessageWriter<K
     kills.write(Killed { entry: c.entry });
 }
 
+/// Brightens a struck unit's model for the hit flash, as long as the target frame's.
+fn flash(commands: &mut Commands, e: Entity, now: f32) {
+    commands.entity(e).try_insert(HitFlash {
+        until: now + super::ui::TARGET_FLASH_S,
+    });
+}
+
+/// A melee hit's floating number and flashes, the moment the client lands it ([`SwingLanded`],
+/// one per swing [`Fx::melee_swing`] routed through the offline link). It runs in the input
+/// stage, the frame after the impact key: ahead of the client's animation driver, which arms the
+/// victim's flinch that frame, and of the floating-text append, so number, flashes and flinch all
+/// land on one frame. Damage, health and XP were settled when the swing was computed.
+pub(super) fn land_swings(
+    time: Res<Time>,
+    mut commands: Commands,
+    mut landed: MessageReader<SwingLanded>,
+    mut fx: Fx,
+    hero: Query<(), With<Hero>>,
+    creatures: Query<&Creature>,
+) {
+    let now = time.elapsed_secs();
+    for l in landed.read() {
+        let Some(victim) = l.victim else { continue };
+        let crit = l.hit_info & units::HITINFO_CRITICAL != 0;
+        let damage = l.damage as f32;
+        if hero.contains(victim) {
+            fx.number(victim, damage, crit, units::COLOR_HURT);
+        } else if creatures.get(victim).is_ok_and(Creature::alive) {
+            fx.damage(victim, damage, crit);
+        } else {
+            // A killing blow's number went up when it was computed (`hero_attacks`), and skipping
+            // dead creatures prevents a later flush or non-lootable impact from duplicating it.
+            continue;
+        }
+        if !l.text_only {
+            flash(&mut commands, victim, now);
+        }
+    }
+}
+
 /// The hero swings at its target while it is in reach.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn hero_attacks(
@@ -450,9 +490,15 @@ pub(super) fn hero_attacks(
         swing_damage(skills.level(Skill::Strength), worn.weapon()),
     );
     fx.melee_swing(hero_e, hero_guid.0, e, c_guid.0, dmg, crit);
-    fx.damage(e, dmg, crit);
     let landed = dmg.min(c.hp);
-    if strike(&mut c, c_guid.0, &mut store, fx.link(), dmg) {
+    let killed = strike(&mut c, c_guid.0, &mut store, fx.link(), dmg);
+    // Over the link the number waits for the impact ([`land_swings`]), but a killing blow's
+    // shows now: its corpse may turn lootable first, and `0x624552` shows nothing on one.
+    if fx.link().is_none() || killed {
+        fx.damage(e, dmg, crit);
+        flash(&mut commands, e, time.elapsed_secs());
+    }
+    if killed {
         defeated(&c, &mut chronicle, &mut kills);
         target.attacking = false;
     }
@@ -575,6 +621,7 @@ pub(super) fn cast_abilities(
                 Some(base) => {
                     let (dmg, crit) = roll(&mut rng, base * mult);
                     fx.damage(e, dmg, crit);
+                    flash(&mut commands, e, time.elapsed_secs());
                     dealt += dmg.min(c.hp);
                     if strike(&mut c, c_guid.0, &mut store, fx.link(), dmg) {
                         defeated(&c, &mut chronicle, &mut kills);
@@ -688,7 +735,11 @@ pub(super) fn creature_attacks(
             let dmg = (raw * (1.0 - mitigation(defence, armor, c.level))).max(1.0);
             state.hp -= dmg;
             fx.melee_swing(e, c_guid.0, hero_e, hero_guid.0, dmg, crit);
-            fx.number(hero_e, dmg, crit, units::COLOR_HURT);
+            // Over the link the number waits for the impact ([`land_swings`]).
+            if fx.link().is_none() {
+                fx.number(hero_e, dmg, crit, units::COLOR_HURT);
+                flash(&mut commands, hero_e, time.elapsed_secs());
+            }
             state.took(dmg);
             let reached = skills.train_taken(dmg);
             announce_level(reached, &mut fx, &mut chronicle, hero_e);
@@ -1061,5 +1112,119 @@ mod tests {
             "today's first swing is kept: {low}"
         );
         assert!(high > low);
+    }
+
+    #[test]
+    fn land_swings_routes_numbers_and_flashes_by_victim_and_text_only() {
+        use benilla_app::host::{
+            CastEvent, CombatTextSpawn, PlaySeq, SpellGoTargets, SwingMessage, TextBody,
+        };
+        use bevy::ecs::message::{MessageCursor, Messages};
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<PlaySeq>()
+            .add_message::<CastEvent>()
+            .add_message::<SpellGoTargets>()
+            .add_message::<SwingMessage>()
+            .add_message::<CombatTextSpawn>()
+            .add_message::<SwingLanded>()
+            .add_systems(Update, land_swings);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(1.0));
+
+        let hero = app.world_mut().spawn(Hero).id();
+        let alive = app
+            .world_mut()
+            .spawn(Creature::test_dummy(Mode::Chase))
+            .id();
+        let dead = app.world_mut().spawn(Creature::test_dummy(Mode::Dead)).id();
+        let flushed = app
+            .world_mut()
+            .spawn(Creature::test_dummy(Mode::Chase))
+            .id();
+
+        app.world_mut()
+            .resource_mut::<Messages<SwingLanded>>()
+            .write_batch([
+                SwingLanded {
+                    attacker: alive,
+                    victim: Some(hero),
+                    hit_info: 0x2 | units::HITINFO_CRITICAL,
+                    damage: 14,
+                    text_only: false,
+                },
+                SwingLanded {
+                    attacker: hero,
+                    victim: Some(alive),
+                    hit_info: 0x2,
+                    damage: 9,
+                    text_only: false,
+                },
+                SwingLanded {
+                    attacker: hero,
+                    victim: Some(dead),
+                    hit_info: 0x2,
+                    damage: 12,
+                    text_only: false,
+                },
+                SwingLanded {
+                    attacker: hero,
+                    victim: Some(flushed),
+                    hit_info: 0x2,
+                    damage: 7,
+                    text_only: true,
+                },
+                SwingLanded {
+                    attacker: hero,
+                    victim: None,
+                    hit_info: 0x2,
+                    damage: 5,
+                    text_only: false,
+                },
+            ]);
+        app.update();
+
+        let mut cursor = MessageCursor::<CombatTextSpawn>::default();
+        let spawned: Vec<_> = cursor
+            .read(app.world().resource::<Messages<CombatTextSpawn>>())
+            .map(|s| {
+                let text = match &s.text {
+                    TextBody::Literal(t) => t.clone(),
+                    _ => String::new(),
+                };
+                (s.anchor, text, s.category, s.color)
+            })
+            .collect();
+        assert_eq!(
+            spawned,
+            vec![
+                (hero, "14".into(), 2, Some(units::COLOR_HURT)),
+                (alive, "9".into(), 0, Some(0xFFFFFFFF)),
+                (flushed, "7".into(), 0, Some(0xFFFFFFFF)),
+            ],
+            "hero crit, alive creature, and text-only flush spawn numbers; dead and None do not"
+        );
+        assert_eq!(
+            app.world().get::<HitFlash>(hero),
+            Some(&HitFlash {
+                until: 1.0 + crate::ui::TARGET_FLASH_S
+            })
+        );
+        assert_eq!(
+            app.world().get::<HitFlash>(alive),
+            Some(&HitFlash {
+                until: 1.0 + crate::ui::TARGET_FLASH_S
+            })
+        );
+        assert!(
+            app.world().get::<HitFlash>(dead).is_none(),
+            "dead creature does not flash"
+        );
+        assert!(
+            app.world().get::<HitFlash>(flushed).is_none(),
+            "text-only flush does not flash"
+        );
     }
 }

@@ -36,6 +36,7 @@ mod front_tests;
 #[cfg(test)]
 mod gate_tests;
 mod highlight;
+pub use highlight::HitFlash;
 pub(crate) mod hover;
 mod live;
 pub(crate) use live::SelectionLive;

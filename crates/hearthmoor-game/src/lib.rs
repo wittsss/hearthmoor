@@ -117,6 +117,10 @@ impl Plugin for HearthmoorPlugin {
                     npcs::label_clicks,
                     hero::read_input,
                     combat::ability_keys,
+                    // Here, the frame after a swing's impact key, so its number, both flashes and
+                    // the client's flinch (armed by its animation driver after this stage) land on
+                    // one frame.
+                    combat::land_swings,
                     hero::drive_hero,
                     camera::place_camera,
                 )
