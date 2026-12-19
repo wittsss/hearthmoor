@@ -1,5 +1,5 @@
 //! The stock interface, trimmed to what Hearthmoor uses: the bags, the character window, the loot
-//! and merchant windows, item tooltips and the popups and error lines they raise. The rest of FrameXML (the action bar,
+//! and merchant windows, the casting bar, item tooltips and the popups and error lines they raise. The rest of FrameXML (the action bar,
 //! unit frames, minimap, chat) duplicates Hearthmoor's own panels, so it is hidden once the UI is
 //! up, and the stock key bindings that Hearthmoor's own keys mean something else by are cleared
 //! for the session (never saved).
@@ -26,7 +26,7 @@ local frames = {
     "MainMenuBar", "MultiBarBottomLeft", "MultiBarBottomRight", "MultiBarLeft", "MultiBarRight",
     "PlayerFrame", "TargetFrame", "PartyMemberFrame1", "PartyMemberFrame2", "PartyMemberFrame3",
     "PartyMemberFrame4", "MinimapCluster", "BuffFrame", "TemporaryEnchantFrame",
-    "DurabilityFrame", "ChatFrameMenuButton", "ChatFrameEditBox", "CastingBarFrame",
+    "DurabilityFrame", "ChatFrameMenuButton", "ChatFrameEditBox",
 }
 for i = 1, 7 do
     table.insert(frames, "ChatFrame" .. i)
@@ -53,6 +53,14 @@ if LootFrame then
     table.insert(UISpecialFrames, "LootFrame")
     LootFrame:ClearAllPoints()
     LootFrame:SetPoint("CENTER", UIParent, "CENTER", -230, 60)
+end
+-- Keep the stock cast bar visible above Hearthmoor's bottom HP/action bar for timed gathers.
+if CastingBarFrame then
+    if UIPARENT_MANAGED_FRAME_POSITIONS then
+        UIPARENT_MANAGED_FRAME_POSITIONS["CastingBarFrame"] = nil
+    end
+    CastingBarFrame:ClearAllPoints()
+    CastingBarFrame:SetPoint("BOTTOM", UIParent, "BOTTOM", 0, 175)
 end
 -- Hearthmoor's own keys: Tab picks a fight, 1 to 4 the abilities.
 for _, key in ipairs({

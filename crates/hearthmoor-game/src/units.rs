@@ -32,6 +32,25 @@ pub(super) const FACTION_FRIENDLY: u32 = 35;
 pub(super) const FACTION_MONSTER: u32 = 14;
 
 const HIGH_CREATURE: u64 = 0xF130 << 48;
+/// `HIGHGUID_GAMEOBJECT`.
+pub(super) const HIGH_GAMEOBJECT: u64 = 0xF110 << 48;
+
+/// 1.12.1 `OBJECT_FIELD_ENTRY` and `GAMEOBJECT_FIELD_*` indices (`UpdateFields.h` at 5875).
+const FIELD_OBJECT_ENTRY: u16 = 3;
+const FIELD_GO_DISPLAYID: u16 = 8;
+const FIELD_GO_FLAGS: u16 = 9;
+const FIELD_GO_ROTATION: u16 = 10;
+const FIELD_GO_STATE: u16 = 14;
+const FIELD_GO_POS_X: u16 = 15;
+const FIELD_GO_POS_Y: u16 = 16;
+const FIELD_GO_POS_Z: u16 = 17;
+const FIELD_GO_FACING: u16 = 18;
+const FIELD_GO_DYN_FLAGS: u16 = 19;
+const FIELD_GO_FACTION: u16 = 20;
+const FIELD_GO_TYPE_ID: u16 = 21;
+
+/// `GO_STATE_READY`, the ready-to-interact state.
+const GO_STATE_READY: u32 = 1;
 
 /// `HITINFO_CRITICALHIT`, the critical-strike bit on `SwingMessage` / `AttackerState`.
 const HITINFO_CRITICAL: u32 = 0x80;
@@ -125,6 +144,68 @@ pub(super) fn spawn_unit(commands: &mut Commands, spec: &UnitSpec, pos: Vec3, ya
             ObjectStore(ObjectFields::from_pairs(&pairs)),
             benilla_app::host::MovementState::default(),
             Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(yaw)),
+            Visibility::default(),
+            HmEntity,
+        ))
+        .id()
+}
+
+pub(super) struct GameObjectSpec {
+    pub serial: u64,
+    pub entry: u32,
+    pub go_type: u32,
+    pub display: u32,
+    pub scale: f32,
+    pub rotation: [f32; 4],
+}
+
+/// Spawn a GameObject the attach builds a model for, grounded via `terrain_height_under` when the
+/// terrain chunk is loaded; the caller adds its own components.
+pub(super) fn spawn_gameobject(
+    commands: &mut Commands,
+    world: Option<&benilla_world::world_point::WorldPoint>,
+    spec: &GameObjectSpec,
+    wow_pos: [f32; 3],
+    facing: f32,
+) -> Entity {
+    let mut pos = wow_to_bevy(wow_pos);
+    if let Some(h) = world.and_then(|w| w.terrain_height_under(pos)) {
+        pos.y = h;
+    }
+    let scale = if spec.scale > 0.0 { spec.scale } else { 1.0 };
+    let guid = HIGH_GAMEOBJECT | (spec.serial & 0x0000_FFFF_FFFF_FFFF);
+    let pairs: Vec<(u16, u32)> = vec![
+        (0, guid as u32),
+        (1, (guid >> 32) as u32),
+        // OBJECT_FIELD_TYPE: object | gameobject.
+        (2, 0x21),
+        (FIELD_OBJECT_ENTRY, spec.entry),
+        (4, scale.to_bits()),
+        (FIELD_GO_DISPLAYID, spec.display),
+        (FIELD_GO_FLAGS, 0),
+        (FIELD_GO_ROTATION, spec.rotation[0].to_bits()),
+        (FIELD_GO_ROTATION + 1, spec.rotation[1].to_bits()),
+        (FIELD_GO_ROTATION + 2, spec.rotation[2].to_bits()),
+        (FIELD_GO_ROTATION + 3, spec.rotation[3].to_bits()),
+        (FIELD_GO_STATE, GO_STATE_READY),
+        (FIELD_GO_POS_X, wow_pos[0].to_bits()),
+        (FIELD_GO_POS_Y, wow_pos[1].to_bits()),
+        (FIELD_GO_POS_Z, pos.y.to_bits()),
+        (FIELD_GO_FACING, facing.to_bits()),
+        (FIELD_GO_DYN_FLAGS, 0),
+        (FIELD_GO_FACTION, 0),
+        (FIELD_GO_TYPE_ID, spec.go_type),
+    ];
+    commands
+        .spawn((
+            Guid(guid),
+            NetEntity {
+                kind: benilla_protocol::EntityKind::GameObject,
+                display_id: Some(spec.display),
+                scale,
+            },
+            ObjectStore(ObjectFields::from_pairs(&pairs)),
+            Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(facing)),
             Visibility::default(),
             HmEntity,
         ))
@@ -362,5 +443,40 @@ mod tests {
         let c = damage_color(DamageKind::Avoided);
         assert_eq!((c >> 16) & 0xFF, c & 0xFF);
         assert_eq!((c >> 8) & 0xFF, c & 0xFF);
+    }
+
+    #[test]
+    fn spawn_gameobject_writes_guid_kind_and_descriptor() {
+        let mut world = World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let entity = {
+            let mut commands = Commands::new(&mut queue, &world);
+            spawn_gameobject(
+                &mut commands,
+                None,
+                &GameObjectSpec {
+                    serial: 42,
+                    entry: 1731,
+                    go_type: 3,
+                    display: 310,
+                    scale: 0.5,
+                    rotation: [0.0, 0.0, 0.317, 0.948],
+                },
+                [-9074.68, 25.989, 97.504],
+                0.646,
+            )
+        };
+        queue.apply(&mut world);
+
+        let guid = world.get::<Guid>(entity).unwrap();
+        assert_eq!(guid.0, HIGH_GAMEOBJECT | 42);
+        let net = world.get::<NetEntity>(entity).unwrap();
+        assert_eq!(net.kind, benilla_protocol::EntityKind::GameObject);
+        assert_eq!(net.display_id, Some(310));
+        assert!((net.scale - 0.5).abs() < 1e-6);
+        let store = world.get::<ObjectStore>(entity).unwrap();
+        assert_eq!(store.0.object_entry(), Some(1731));
+        assert_eq!(store.0.gameobject_type_id(), 3);
+        assert_eq!(store.0.gameobject_state(), Some(GO_STATE_READY));
     }
 }
