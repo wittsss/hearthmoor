@@ -13,10 +13,10 @@ another provider or change plans, and update §1.
 ```yaml
 project: hearthmoor-wow (benilla + Hearthmoor)
 routing_mode: hybrid                             # task class first (§3); implementation picks by path (§2)
-orchestrator: gemini-4-neon @ thought_level=high # or claude-opus-5-5 @ effort=medium
+orchestrator: gemini-4-neon @ thought_level=high # at most ONE claude-opus-5-5 orchestrator at a time (§4.0)
 claude_plan: Pro
 antigravity_plan: AI Pro                         # Pool B Gemini refreshes every 5h; Pool C partner Claude separate
-antigravity_claude_pool: enabled                 # Pool C surge buffer for Sonnet CI / Opus reviews when Pool A is hot
+antigravity_claude_pool: reserve                 # Pool C is small: one short Opus review, nothing long (§4.0)
 fable_budget_per_session: 0                      # Use Gemini 4 Carbon (Pool B) first; ask owner before Fable
 offload_claude_direct_over: 50%                  # Pool A pressure valve (Pro's 5h window is small) — see §4
 offload_antigravity_gemini_over: 70%             # Pool B pressure valve — see §4
@@ -31,7 +31,7 @@ three maximizes throughput without hitting limits:
 |---|---|---|---|
 | **Pool A** | Claude (`claudeAgent`) | `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` *(legacy snapshots excluded)* | Direct Claude Pro subscription (5-hour window + weekly cap). `claude-fable-5-2` may require separate usage credits. |
 | **Pool B** | Antigravity — Native Gemini (`antigravity`) | `gemini-4-carbon`, `gemini-4-neon`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, `gemini-helium`, `gemini-4-hydrogen` | Antigravity Gemini pool (5-hour + weekly refresh on AI Pro). All Gemini models share Pool B. |
-| **Pool C** | Antigravity — Partner Claude (`antigravity`) | `claude-opus-5-5`, `claude-sonnet-5-5` | **Separate partner quota pool** inside Antigravity (draining Pool A or Pool B does not drain Pool C; consumes faster per turn than Gemini). Treat as a surge buffer for Sonnet CI/terminal work and Opus reviews. |
+| **Pool C** | Antigravity — Partner Claude (`antigravity`) | `claude-opus-5-5`, `claude-sonnet-5-5` | **Separate partner quota pool** inside Antigravity (draining Pool A or Pool B does not drain Pool C). **Very small**: on 2026-12-19 an Opus review hit its 5-hour cap after about 3 minutes, and a Sonnet bot run used up the weekly cap (reset about 2026-12-26). A reserve for one short Opus review, never for long runs. |
 | — | Codex, Grok Build (`cursor`), OpenCode, fx, Kiro, Muse Code, Pi | — | Disabled |
 
 ## 2. Path table (for implementation work)
@@ -77,18 +77,33 @@ The orchestrator classifies each request into **one** class from top to bottom (
 
 ## 4. Three-pool usage-limit guardrails
 
+0. **Where Pool A actually goes (measured 2026-12-19).** The children already run mostly on Pool B.
+   Pool A is drained by the long Opus threads the owner talks to: every turn resends the whole
+   conversation, so a turn late in a 900-turn thread costs many times a turn in a fresh one.
+   - **Fresh thread per milestone.** When a milestone lands (merged, plan doc updated), the
+     orchestrator stops and the owner opens a new orchestrator thread with a short handoff: the
+     plan doc link, the branch, the last commit, the next step. Don't carry one orchestrator
+     thread across days. An orchestrator that reaches roughly 300 turns says so and offers the
+     handoff text.
+   - **At most one Opus orchestrator at a time.** Every other top-level thread runs on
+     `gemini-4-neon` (Pool B, `thought_level: high`). Keep the Opus thread for planning, design
+     and final review, where the model matters most.
+   - **Pool C is a reserve, not a spillway.** It is too small for terminal or bot-run work (see
+     §1). Spend it only on one short Opus review when Pool A is hot; when it reports a quota
+     error, route to Pool B and don't retry Pool C until its reset.
+
 1. **Cheapest-first escalation ladders:**
    - **Antigravity Gemini (Pool B):** `gemini-helium` → `gemini-pro-orchestrator-neon` → `gemini-4-neon` (`high` → `xhigh`) → `gemini-4-carbon`
    - **Claude (Pool A → Pool C):** `claude-haiku-5-5` → `claude-sonnet-5-5` → `claude-opus-5-5` → `claude-fable-5-2`
    - Move up one rung only after a **failed attempt** or a clear complexity signal (§3 rows 1, 3, 5).
 2. **Pool A pressure valve (Direct Claude > `offload_claude_direct_over` or rate-limited):**
-   - **Step 1 (reserve Claude):** Spill `claude-sonnet-5-5` (CI/scripts/tests) and `claude-opus-5-5` (critical reviews) to **Pool C** (`providerInstanceId: "antigravity"`).
-   - **Step 2 (shift to Gemini):** Route implementation and refactoring to **Pool B** (`gemini-4-neon`, `gemini-pro-orchestrator-neon`, `gemini-helium`), and keep Pool A strictly for Haiku/emergency Opus.
+   - **Step 1 (shift to Gemini):** Route implementation, refactoring, CI, scripts and tests to **Pool B** (`gemini-4-neon`, `gemini-pro-orchestrator-neon`, `gemini-helium`), and keep Pool A strictly for Haiku and the one Opus orchestrator.
+   - **Step 2 (reserve):** A critical Opus review may go to **Pool C** (`providerInstanceId: "antigravity"`) if it has quota left; otherwise `gemini-4-neon` reviews alone.
 3. **Pool B pressure valve (Antigravity Gemini > `offload_antigravity_gemini_over` or rate-limited):**
    - Remember that **Helium, Hydrogen, Neon, Carbon, and Orchestrator all share Pool B**—falling back from Helium to Hydrogen does *not* bypass a Pool B cap.
    - Shift implementation/UI/scoped fixes to `claude-sonnet-5-5` (Pool A → Pool C), complex refactors/reviews to `claude-opus-5-5` (Pool A → Pool C), and mechanical work to `claude-haiku-5-5` (Pool A).
 4. **Protect Pool C (Antigravity partner Claude):**
-   - Partner Claude models consume Pool C faster per turn than Gemini consumes Pool B. Treat Pool C as a **surge buffer** for Sonnet CI/terminal work and Opus reviews—never spend Pool C on tasks `gemini-helium` or `claude-haiku-5-5` can handle.
+   - Pool C is the smallest pool (§1, §4.0). Never send it bot runs, builds, terminal loops or anything `gemini-helium`, `gemini-4-neon` or `claude-haiku-5-5` can handle.
 5. **Fable credit guardrail:**
    - Default to `gemini-4-carbon` (Pool B, included quota) for frontier architecture/audits first. Ask the owner before delegating to `claude-fable-5-2`.
 6. **Keep child briefs tight and self-contained:**
