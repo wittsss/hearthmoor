@@ -5,13 +5,16 @@
 //! - `HEARTHMOOR_AUTOQUEST=1` plays the quests: talks, accepts, fights what each objective asks,
 //!   rests when hurt, hands in. `HEARTHMOOR_EXIT_WHEN_DONE=1` quits once every quest is done.
 //! - `HEARTHMOOR_AUTOCRAFT=1` plays the trades, alone or with `HEARTHMOOR_AUTOQUEST=1`: buys a Mining
-//!   Pick from a vendor once the purse allows (alone, it fights and loots for the copper first),
+//!   Pick from a vendor once the purse allows (alone, it first fights and loots for the copper),
 //!   mines the veins and gathers the herbs it passes through the real gathering cast, smelts the
 //!   ore at the Forge and smiths the best recipe it knows at the Anvil (the panel's own
-//!   `craft::craft_recipe`), wears what it may through the stock bag, and sells the spares. With
-//!   the quest bot it takes a detour only in the gaps between the quest bot's own steps. Milestones
-//!   (`Mining 5`, `Blacksmithing 10`, `Herbalism 5`, ...) are logged with the ore, herbs, bars and
-//!   pieces so far, and ride the balance CSV (below).
+//!   `craft::craft_recipe`), buys Empty Vials from Brother Danil when it has herbs for a brew,
+//!   brews potions and elixirs anywhere (healing potions first, keeping 2 in the pack, then
+//!   elixirs), wears what it may through the stock bag, and sells the spares. In quest fights it
+//!   drinks a healing potion below 40% health and uses an elixir before a named or elite fight.
+//!   With the quest bot it takes a detour only in the gaps between the quest bot's own steps.
+//!   Milestones (`Mining 5`, `Blacksmithing 10`, `Herbalism 5`, `Alchemy 5`, ...) are logged with
+//!   the ore, herbs, bars, pieces and potions so far, and ride the balance CSV (below).
 //! - `HEARTHMOOR_TOUR=1` stands the hero beside each quest person in turn, logs whether they stand
 //!   indoors, and takes a picture of each, then quits.
 //! - `HEARTHMOOR_SPEED=<x>` runs game time `x` times as fast (0.1 to 16); the virtual clock's
@@ -49,7 +52,8 @@
 //!   `veins_mined`, `bars_smelted`, `items_crafted`, `items_equipped` (kinds of crafted piece
 //!   worn), `pick_bought_s`, the game seconds from the run clock's start to `mining_5_s`,
 //!   `mining_10_s`, `blacksmithing_5_s` and `blacksmithing_10_s`, then `herbs_gathered`,
-//!   `herbalism_5_s` and `herbalism_10_s` (empty when not reached or off).
+//!   `herbalism_5_s`, `herbalism_10_s`, `potions_brewed`, `potions_drunk`, `alchemy_5_s` and
+//!   `alchemy_10_s` (empty when not reached or off).
 
 use super::abilities::{self, AbilityDef};
 use super::craft::{self, CraftEvent, CraftPanel, KnownRecipes, RecipeBook, RecipeDef};
@@ -223,7 +227,7 @@ pub(super) fn plugin(app: &mut App) {
 type Corpses<'w, 's> = Query<'w, 's, (Entity, &'static Transform), (With<Loot>, Without<Hero>)>;
 
 /// Free pack slots at or under which the bot sells its junk.
-const BOT_SELL_AT: usize = 3;
+const BOT_SELL_AT: usize = 1;
 
 /// What the bot loots and sells with: the looting state, corpses with loot, the pack and purse,
 /// the shop, and the two request queues it presses through.
@@ -439,6 +443,8 @@ pub(super) struct Bot {
     said: String,
     /// A craft errand is under way (`autocraft`): the quest bot leaves the hero to it.
     craft_hold: bool,
+    /// Potions and elixirs the bot drank during the run.
+    potions_drunk: u32,
     /// What the bot's fights cost, for the balance probe's kit columns.
     stats: KitStats,
 }
@@ -892,14 +898,107 @@ fn loot_window(
     true
 }
 
-/// Movement, talk, combat stance, afflictions and landed abilities read by [`autoquest`].
+/// Movement, talk, combat stance, afflictions, landed abilities and consumables read by
+/// [`autoquest`].
 type FightState<'w, 's> = (
     ResMut<'w, TalkOrder>,
     ResMut<'w, MoveOrder>,
     ResMut<'w, CombatStyle>,
     Res<'w, Afflictions>,
     MessageReader<'w, 's, AbilityLanded>,
+    Res<'w, super::consume::ConsumeCooldowns>,
+    ResMut<'w, super::consume::ConsumeRequests>,
 );
+
+/// Whether `c` is a named (unique single-spawn) or elite/boss (`rank > 0`) creature in `zone`.
+fn is_named_or_elite(zone: &Zone, c: &Creature) -> bool {
+    zone.creature(c.entry).is_some_and(|d| d.rank > 0) || zone.spawn_count(c.entry) == 1
+}
+
+/// First backpack slot holding an elixir whose buff is not yet active on the hero and whose
+/// cooldown group is ready.
+fn find_ready_elixir_slot(
+    inv: &Inventory,
+    effects: &Effects,
+    cooldowns: &super::consume::ConsumeCooldowns,
+) -> Option<(u8, &'static str)> {
+    let catalog = super::consume::book();
+    (PACK_FIRST..SLOTS as u8).find_map(|slot| {
+        let st = inv.get(slot)?;
+        let def = catalog.by_client_item(st.entry)?;
+        match def.effect {
+            super::consume::ConsumableEffect::Buff { buff, .. }
+                if !effects.has(buff) && cooldowns.ready(&def.group) =>
+            {
+                Some((slot, def.name.as_str()))
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Queues drinking a ready healing potion from the pack when the hero is below 40% health.
+fn try_drink_heal(
+    zone: &Zone,
+    state: &HeroState,
+    inv: &Inventory,
+    cooldowns: &super::consume::ConsumeCooldowns,
+    use_reqs: &mut super::consume::ConsumeRequests,
+    bot: &mut Bot,
+) -> bool {
+    if state.dead()
+        || state.max_hp <= 0.0
+        || state.hp / state.max_hp >= 0.40
+        || !use_reqs.0.is_empty()
+    {
+        return false;
+    }
+    let Some(slot) = super::consume::find_ready_heal_slot(inv, cooldowns) else {
+        return false;
+    };
+    let name = inv
+        .get(slot)
+        .and_then(|st| zone.item(st.entry))
+        .map_or("healing potion", |d| d.name.as_str());
+    info!(
+        "bot: drinking {name} in slot {slot} at {:.0}/{:.0} hp",
+        state.hp, state.max_hp
+    );
+    use_reqs.0.push(ClientCommand::UseItem {
+        bag_index: super::inventory::BAG_PLAYER,
+        slot,
+        spell_index: 0,
+        target: benilla_protocol::messages::UseItemTarget::SelfImplicit,
+    });
+    bot.potions_drunk += 1;
+    true
+}
+
+/// Queues drinking a ready elixir from the pack before or during a named/elite fight.
+fn try_drink_elixir(
+    foe_name: &str,
+    state: &HeroState,
+    inv: &Inventory,
+    cooldowns: &super::consume::ConsumeCooldowns,
+    use_reqs: &mut super::consume::ConsumeRequests,
+    bot: &mut Bot,
+) -> bool {
+    if state.dead() || !use_reqs.0.is_empty() {
+        return false;
+    }
+    let Some((slot, name)) = find_ready_elixir_slot(inv, &state.effects, cooldowns) else {
+        return false;
+    };
+    info!("bot: drinking {name} in slot {slot} for {foe_name:?}");
+    use_reqs.0.push(ClientCommand::UseItem {
+        bag_index: super::inventory::BAG_PLAYER,
+        slot,
+        spell_index: 0,
+        target: benilla_protocol::messages::UseItemTarget::SelfImplicit,
+    });
+    bot.potions_drunk += 1;
+    true
+}
 
 /// Plays the quest chain.
 #[allow(clippy::too_many_arguments)]
@@ -915,7 +1014,7 @@ fn autoquest(
     mut chronicle: ResMut<Chronicle>,
     mut state: ResMut<HeroState>,
     mut target: ResMut<Target>,
-    (mut talk, mut order, mut style, afflictions, mut landed): FightState,
+    (mut talk, mut order, mut style, afflictions, mut landed, cooldowns, mut use_reqs): FightState,
     hero: Query<(Entity, &Transform), With<Hero>>,
     npcs: Query<(Entity, &Npc, &Transform), Without<Hero>>,
     creatures: Query<(Entity, &Transform, &Creature), Without<Hero>>,
@@ -1024,7 +1123,50 @@ fn autoquest(
 
     // Abilities: pressed in linked order, one at a time, so setups land before payoffs.
     let crowd = crowd_goal(&quests, &skills);
-    let hunted = creatures.iter().any(|(_, _, c)| c.mode == Mode::Chase);
+    let hunted = creatures
+        .iter()
+        .any(|(_, _, c)| c.alive() && c.mode == Mode::Chase);
+    let in_fight = target.attacking || hunted;
+
+    // Consumables in quest fights: drink a healing potion below 40% HP, and drink any carried
+    // elixir before or while facing a named/elite creature.
+    if !shop.is_open() {
+        let drank_heal = in_fight
+            && try_drink_heal(
+                &zone,
+                &state,
+                &purse.inv,
+                &cooldowns,
+                &mut use_reqs,
+                &mut bot,
+            );
+        if !drank_heal {
+            let boss_name = target
+                .entity
+                .filter(|_| target.attacking)
+                .and_then(|e| creatures.get(e).ok())
+                .filter(|(_, _, c)| c.alive() && is_named_or_elite(&zone, c))
+                .map(|(_, _, c)| c.name.as_str())
+                .or_else(|| {
+                    creatures
+                        .iter()
+                        .find(|(_, _, c)| {
+                            c.alive() && c.mode == Mode::Chase && is_named_or_elite(&zone, c)
+                        })
+                        .map(|(_, _, c)| c.name.as_str())
+                });
+            if let Some(name) = boss_name {
+                try_drink_elixir(
+                    name,
+                    &state,
+                    &purse.inv,
+                    &cooldowns,
+                    &mut use_reqs,
+                    &mut bot,
+                );
+            }
+        }
+    }
 
     // The kit: the run's, but an open `use` objective naming another kit's ability asks for that
     // kit until it is done. A swap is the Skills panel's: alive and out of combat only.
@@ -1132,8 +1274,12 @@ fn autoquest(
         bot.resting = true;
     }
     if bot.resting {
-        if hunted || state.hp >= state.max_hp * 0.95 {
+        if hunted {
             bot.resting = false;
+        } else if state.hp >= state.max_hp * 0.95 {
+            bot.resting = false;
+            // Yield one calm frame so `autocraft` can gather/brew before the next pull.
+            return;
         } else {
             bot.say("rests".into());
             target.attacking = false;
@@ -1351,6 +1497,20 @@ fn autoquest(
         })
         .min_by(|a, b| a.1.total_cmp(&b.1));
     if let Some((e, _)) = pick {
+        if !shop.is_open() {
+            if let Ok((_, _, c)) = creatures.get(e) {
+                if is_named_or_elite(&zone, c) {
+                    try_drink_elixir(
+                        &c.name,
+                        &state,
+                        &purse.inv,
+                        &cooldowns,
+                        &mut use_reqs,
+                        &mut bot,
+                    );
+                }
+            }
+        }
         target.engage(e);
         order.0 = None;
     }
@@ -1460,25 +1620,34 @@ const CRAFT_BATCH: u32 = 8;
 const CRAFT_NEAR_BATCH: u32 = 2;
 /// Yards from a station that count as near it.
 const STATION_NEAR: f32 = 45.0;
-/// How far, yards, the bot leaves its quest for a vein, and how far it looks when it has no quest.
-const MINE_REACH_QUEST: f32 = 40.0;
+/// How far, yards, the bot leaves its quest for a node, and how far it looks when it has no quest.
+const MINE_REACH_QUEST: f32 = 45.0;
 const MINE_REACH_ALONE: f32 = 400.0;
 /// Spare pieces in the pack that are worth a trip to a vendor.
 const SPARE_SELL_AT: usize = 4;
 /// Free pack slots at or under which any spare piece is sold.
-const PACK_TIGHT: usize = 3;
+const PACK_TIGHT: usize = 1;
 /// Game seconds an errand may take before the bot gives it up.
 const ERRAND_LIMIT_S: f32 = 60.0;
-/// Game seconds a vein the bot gave up on stays off its list.
+/// Game seconds a node the bot gave up on stays off its list (shorter when a mob chased it).
 const SKIP_VEIN_S: f32 = 90.0;
+const SKIP_AGGRO_S: f32 = 20.0;
+/// Yards around a gathering node within which live creatures count as guarding it.
+const NODE_GUARD_RADIUS: f32 = 10.0;
+/// Minimum healing potions kept in the pack before preferring elixirs (and never sold below).
+const KEEP_HEAL_POTIONS: u32 = 2;
+/// Minimum of each elixir kept in the pack for named/elite fights (and never sold below).
+const KEEP_ELIXIRS: u32 = 1;
 /// The skill level pairs the bot reports reaching, in the order the CSV lists them.
-const MILESTONES: [(Skill, u32); 6] = [
+const MILESTONES: [(Skill, u32); 8] = [
     (Skill::Mining, 5),
     (Skill::Mining, 10),
     (Skill::Blacksmithing, 5),
     (Skill::Blacksmithing, 10),
     (Skill::Herbalism, 5),
     (Skill::Herbalism, 10),
+    (Skill::Alchemy, 5),
+    (Skill::Alchemy, 10),
 ];
 
 /// What the craft bot does next, by priority.
@@ -1488,6 +1657,10 @@ enum CraftStep {
     BuyPick,
     /// Alone and short of the pick's price: fight and loot for the copper.
     Earn,
+    /// Brew potions or elixirs anywhere (no station needed).
+    Brew,
+    /// Walk to a vendor that stocks Empty Vials (Brother Danil) and buy a stack.
+    BuyVials,
     /// Walk to a vendor and sell the spare pieces and junk.
     Sell,
     /// Smith the best recipe at the Anvil.
@@ -1511,6 +1684,16 @@ struct CraftView {
     pick_price: u32,
     /// A vendor with the pick in stock and nothing else to say stands in the zone.
     pick_vendor: bool,
+    /// Empty Vials currently in the pack.
+    vials: u32,
+    /// Copper one lot of Empty Vials costs at the vendor.
+    vial_price: u32,
+    /// A vendor with Empty Vials in stock and nothing else to say stands in the zone.
+    vial_vendor: bool,
+    /// How many Alchemy brews the pack's current herbs can make (ignoring Empty Vials).
+    herbs_for_brews: u32,
+    /// An Alchemy recipe the current herbs, vials, level and pack space allow right now.
+    brewable: bool,
     /// Any such vendor buys.
     vendor: bool,
     /// Spare pieces and junk a vendor pays for, and what it pays.
@@ -1531,8 +1714,9 @@ struct CraftView {
 }
 
 /// The next thing for the bot to do, by priority: a pick first (gathering herbs along the quest
-/// path while waiting to afford it), then selling, then the stations once the load is worth the
-/// walk (or the hero stands by them), then the nearest vein or herb.
+/// path while waiting to afford it), then brewing anywhere once reagents and vials are in hand,
+/// then selling spares, then buying Empty Vials when herbs await brewing, then the stations once
+/// the load is worth the walk (or the hero stands by them), then the nearest vein or herb.
 fn choose_step(v: &CraftView) -> CraftStep {
     if !v.has_pick {
         if v.pick_vendor && v.money >= v.pick_price {
@@ -1544,17 +1728,31 @@ fn choose_step(v: &CraftView) -> CraftStep {
         if !v.quest_mode {
             return CraftStep::Earn;
         }
+        if v.brewable {
+            return CraftStep::Brew;
+        }
         return if v.herb_in_reach && v.free_slots > 0 {
             CraftStep::Gather
         } else {
             CraftStep::Idle
         };
     }
+    if v.brewable {
+        return CraftStep::Brew;
+    }
     if v.vendor
         && v.spare_count > 0
         && (v.spare_count >= SPARE_SELL_AT || v.free_slots <= PACK_TIGHT)
     {
         return CraftStep::Sell;
+    }
+    if v.vial_vendor && v.herbs_for_brews > 0 && v.vials == 0 && v.free_slots > 0 {
+        if v.money >= v.vial_price {
+            return CraftStep::BuyVials;
+        }
+        if v.vendor && v.spare_count > 0 && v.money + v.spare_value >= v.vial_price {
+            return CraftStep::Sell;
+        }
     }
     let load = v.ore + v.bars;
     let worth =
@@ -1599,7 +1797,7 @@ fn best_smith<'a>(
         .iter()
         .filter(|r| {
             r.skill == "blacksmithing"
-                && r.station == craft::StationKind::Anvil
+                && r.station == Some(craft::StationKind::Anvil)
                 && known.knows(&r.key)
                 && r.level <= level
                 && (1..=bars).contains(&bars_needed(r))
@@ -1612,6 +1810,173 @@ fn best_smith<'a>(
         })
 }
 
+/// Whether `r` outputs a healing consumable (e.g. Minor Healing Potion).
+fn is_healing_recipe(book: &RecipeBook, r: &RecipeDef) -> bool {
+    book.item_entry(&r.output.item)
+        .and_then(|e| super::consume::book().by_client_item(e))
+        .is_some_and(|c| matches!(c.effect, super::consume::ConsumableEffect::Heal { .. }))
+}
+
+/// Total healing potions currently carried in the backpack.
+fn heal_potions_in_pack(inv: &Inventory) -> u32 {
+    let catalog = super::consume::book();
+    inv.items()
+        .filter(|(slot, _)| *slot >= PACK_FIRST)
+        .filter(|(_, st)| {
+            catalog
+                .by_client_item(st.entry)
+                .is_some_and(|c| matches!(c.effect, super::consume::ConsumableEffect::Heal { .. }))
+        })
+        .map(|(_, st)| st.count)
+        .sum()
+}
+
+/// Total elixirs (any buff consumable) currently carried in the backpack.
+fn elixirs_in_pack(inv: &Inventory) -> u32 {
+    let catalog = super::consume::book();
+    inv.items()
+        .filter(|(slot, _)| *slot >= PACK_FIRST)
+        .filter(|(_, st)| {
+            catalog
+                .by_client_item(st.entry)
+                .is_some_and(|c| matches!(c.effect, super::consume::ConsumableEffect::Buff { .. }))
+        })
+        .map(|(_, st)| st.count)
+        .sum()
+}
+
+/// How many Silverleaf a recipe eats (the shared reagent across starter alchemy recipes).
+fn silverleaf_cost(r: &RecipeDef) -> u32 {
+    r.inputs
+        .iter()
+        .filter(|i| i.item == "silverleaf")
+        .map(|i| i.count)
+        .sum()
+}
+
+/// The best station-less Alchemy recipe craftable right now: healing potions first until the pack
+/// holds [`KEEP_HEAL_POTIONS`], then single-Silverleaf elixirs (e.g. Lion's Strength), then one
+/// backup elixir if none is carried yet, then extra healing potions, and double-Silverleaf elixirs
+/// last so scarce Silverleaf is not spent twice when Peacebloom or Earthroot can pair with it.
+fn best_brew<'a>(
+    book: &'a RecipeBook,
+    known: &KnownRecipes,
+    level: u32,
+    inv: &Inventory,
+    defs: &[super::data::ItemDef],
+) -> Option<&'a RecipeDef> {
+    let need_heal = heal_potions_in_pack(inv) < KEEP_HEAL_POTIONS;
+    let need_any_elixir = elixirs_in_pack(inv) == 0;
+    let count_in_inv = |k: &str| book.item_entry(k).map_or(0, |e| craft::pack_count(inv, e));
+    let tier = |r: &RecipeDef| -> u8 {
+        let heal = is_healing_recipe(book, r);
+        if need_heal {
+            if heal {
+                4
+            } else if silverleaf_cost(r) <= 1 {
+                3
+            } else {
+                1
+            }
+        } else if !heal && silverleaf_cost(r) <= 1 {
+            4
+        } else if !heal && need_any_elixir {
+            3
+        } else if heal {
+            2
+        } else {
+            1
+        }
+    };
+    book.recipe
+        .iter()
+        .filter(|r| {
+            r.skill == "alchemy"
+                && r.station.is_none()
+                && known.knows(&r.key)
+                && r.level <= level
+                && craft::can_craft(
+                    r,
+                    true,
+                    level,
+                    None,
+                    count_in_inv,
+                    craft::has_pack_room(book, r, inv, defs),
+                )
+                .is_ok()
+        })
+        .max_by(|a, b| {
+            tier(a)
+                .cmp(&tier(b))
+                .then(a.xp.total_cmp(&b.xp))
+                .then(a.level.cmp(&b.level))
+                .then(a.key.cmp(&b.key))
+        })
+}
+
+/// How many station-less Alchemy brews the pack's current herbs can make (ignoring Empty Vials).
+fn brews_from_herbs(book: &RecipeBook, known: &KnownRecipes, level: u32, inv: &Inventory) -> u32 {
+    let mut herbs: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+    let mut recipes: Vec<&RecipeDef> = book
+        .recipe
+        .iter()
+        .filter(|r| {
+            r.skill == "alchemy" && r.station.is_none() && known.knows(&r.key) && r.level <= level
+        })
+        .collect();
+    for r in &recipes {
+        for input in &r.inputs {
+            if input.item != "empty_vial" {
+                herbs.entry(input.item.as_str()).or_insert_with(|| {
+                    book.item_entry(&input.item)
+                        .map_or(0, |e| craft::pack_count(inv, e))
+                });
+            }
+        }
+    }
+    let mut heal_have = heal_potions_in_pack(inv);
+    let mut count = 0;
+    loop {
+        let need_heal = heal_have < KEEP_HEAL_POTIONS;
+        recipes.sort_by(|a, b| {
+            let ta = if need_heal {
+                u8::from(is_healing_recipe(book, a))
+            } else {
+                u8::from(!is_healing_recipe(book, a))
+            };
+            let tb = if need_heal {
+                u8::from(is_healing_recipe(book, b))
+            } else {
+                u8::from(!is_healing_recipe(book, b))
+            };
+            tb.cmp(&ta)
+                .then(b.xp.total_cmp(&a.xp))
+                .then(b.level.cmp(&a.level))
+        });
+        let picked = recipes.iter().copied().find(|r| {
+            r.inputs
+                .iter()
+                .filter(|i| i.item != "empty_vial")
+                .all(|i| herbs.get(i.item.as_str()).copied().unwrap_or(0) >= i.count)
+        });
+        let Some(r) = picked else {
+            break;
+        };
+        for input in &r.inputs {
+            if input.item != "empty_vial" {
+                if let Some(have) = herbs.get_mut(input.item.as_str()) {
+                    *have -= input.count;
+                }
+            }
+        }
+        if is_healing_recipe(book, r) {
+            heal_have += r.output.count;
+        }
+        count += 1;
+    }
+    count
+}
+
 /// Item entries the book's Blacksmithing recipes make.
 fn crafted_entries(book: &RecipeBook) -> Vec<u32> {
     book.recipe
@@ -1621,27 +1986,62 @@ fn crafted_entries(book: &RecipeBook) -> Vec<u32> {
         .collect()
 }
 
-/// The pack's spare items a vendor buys, as `(guid, copper)`: grey junk, and crafted pieces beyond
-/// the one kept to wear (a kind already worn keeps none).
-fn spare_items(inv: &Inventory, zone: &Zone, crafted: &[u32]) -> Vec<(u64, u32)> {
+/// The pack's spare items a vendor buys, as `(guid, sell_count, copper)`: grey junk, crafted
+/// blacksmithing pieces beyond the one kept to wear (a kind already worn keeps none), replaced
+/// gear previously worn (now unequipped in the pack), healing potions beyond
+/// [`KEEP_HEAL_POTIONS`], and elixirs beyond [`KEEP_ELIXIRS`] of each kind. `sell_count == 0`
+/// sells the whole stack.
+fn spare_items(
+    inv: &Inventory,
+    zone: &Zone,
+    crafted: &[u32],
+    worn_ever: &std::collections::HashSet<u32>,
+) -> Vec<(u64, u8, u32)> {
     let mut kept: std::collections::HashSet<u32> = inv
         .equipped()
         .map(|(_, st)| st.entry)
         .filter(|e| crafted.contains(e))
         .collect();
     let worn = kept.clone();
+    let catalog = super::consume::book();
+    let mut kept_heal = 0u32;
+    let mut kept_elixir: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut out = Vec::new();
     for (_, st) in inv.items().filter(|(slot, _)| *slot >= PACK_FIRST) {
         let Some(d) = zone.item(st.entry).filter(|d| d.sell_price > 0) else {
             continue;
         };
-        let spare = if crafted.contains(&st.entry) {
-            worn.contains(&st.entry) || !kept.insert(st.entry)
-        } else {
-            d.quality == 0
-        };
-        if spare {
-            out.push((st.guid, d.sell_price.saturating_mul(st.count)));
+        if crafted.contains(&st.entry) {
+            if worn.contains(&st.entry) || !kept.insert(st.entry) {
+                out.push((st.guid, 0, d.sell_price.saturating_mul(st.count)));
+            }
+        } else if let Some(c) = catalog.by_client_item(st.entry) {
+            let keep = match c.effect {
+                super::consume::ConsumableEffect::Heal { .. } => {
+                    let rem = KEEP_HEAL_POTIONS.saturating_sub(kept_heal);
+                    let take = st.count.min(rem);
+                    kept_heal += take;
+                    take
+                }
+                super::consume::ConsumableEffect::Buff { .. } => {
+                    let already = kept_elixir.entry(st.entry).or_insert(0);
+                    let rem = KEEP_ELIXIRS.saturating_sub(*already);
+                    let take = st.count.min(rem);
+                    *already += take;
+                    take
+                }
+            };
+            let sell_n = st.count.saturating_sub(keep);
+            if sell_n > 0 {
+                let count = if sell_n == st.count { 0 } else { sell_n as u8 };
+                out.push((st.guid, count, d.sell_price.saturating_mul(sell_n)));
+            }
+        } else if d.quality == 0
+            || (d.inventory_type != 0
+                && !(d.class == 2 && d.subclass == 14)
+                && worn_ever.contains(&st.entry))
+        {
+            out.push((st.guid, 0, d.sell_price.saturating_mul(st.count)));
         }
     }
     out
@@ -1704,6 +2104,8 @@ struct CraftReport {
     bars_smelted: u32,
     items_crafted: u32,
     items_equipped: u32,
+    potions_brewed: u32,
+    potions_drunk: u32,
     pick_bought_s: Option<f64>,
     milestones: Milestones,
 }
@@ -1721,6 +2123,8 @@ struct Errand {
     sent: f32,
     tries: u8,
     asked_buy: bool,
+    /// Empty Vials carried before a `BuyVials` purchase, to detect when the buy lands.
+    vials_before: u32,
     /// When the sales were asked for.
     asked_sell: Option<f32>,
 }
@@ -1737,6 +2141,8 @@ pub(super) struct CraftBot {
     /// Item entries the Blacksmithing recipes make, and the kinds of them worn so far.
     crafted: Vec<u32>,
     worn: std::collections::HashSet<u32>,
+    /// All gear entries ever seen equipped on the hero, so replaced starter/quest gear sells.
+    worn_ever: std::collections::HashSet<u32>,
     /// Veins given up on, until the game second.
     skip: Vec<(Entity, f32)>,
     /// No station stands in the zone: smelting and smithing are off.
@@ -1784,6 +2190,8 @@ struct CraftCx<'w, 's> {
     loot_requests: ResMut<'w, LootRequests>,
     shop: Res<'w, Shop>,
     sales: ResMut<'w, VendorRequests>,
+    cooldowns: Res<'w, super::consume::ConsumeCooldowns>,
+    use_reqs: ResMut<'w, super::consume::ConsumeRequests>,
     craft_events: MessageWriter<'w, CraftEvent>,
     gather_events: MessageReader<'w, 's, GatherEvent>,
     hero: Query<'w, 's, (Entity, &'static Transform), With<Hero>>,
@@ -1850,14 +2258,18 @@ fn autocraft(
     for i in craft.report.milestones.observe(clock, levels) {
         let (skill, level) = MILESTONES[i];
         info!(
-            "bot: milestone {} {level} at {clock:.0} game s ({} ore mined from {} veins, {} herbs gathered, {} bars smelted, {} pieces crafted)",
+            "bot: milestone {} {level} at {clock:.0} game s ({} ore mined from {} veins, {} herbs gathered, {} bars smelted, {} pieces crafted, {} potions brewed)",
             skill.name(),
             craft.report.ore_mined,
             craft.report.veins_mined,
             craft.report.herbs_gathered,
             craft.report.bars_smelted,
-            craft.report.items_crafted
+            craft.report.items_crafted,
+            craft.report.potions_brewed
         );
+    }
+    for (_, st) in cx.belongings.inv.equipped() {
+        craft.worn_ever.insert(st.entry);
     }
     let worn_now: Vec<u32> = cx
         .belongings
@@ -1971,8 +2383,14 @@ fn craft_view(cx: &CraftCx, craft: &CraftBot, has_pick: bool, pick: u32, me: Vec
     let inv = &cx.belongings.inv;
     let ore = book.item_entry("copper_ore").map_or(0, |e| inv.count_of(e));
     let bars = book.item_entry("copper_bar").map_or(0, |e| inv.count_of(e));
+    let vial = book.item_entry("empty_vial").unwrap_or(0);
+    let vials = if vial != 0 {
+        craft::pack_count(inv, vial)
+    } else {
+        0
+    };
     let vendors = vendors(cx);
-    let spare = spare_items(inv, &cx.zone, &craft.crafted);
+    let spare = spare_items(inv, &cx.zone, &craft.crafted, &craft.worn_ever);
     let near = |kind: gather::StationKind| {
         cx.stations.iter().any(|(_, tf, st)| {
             st.kind == kind && flat(tf.translation - me).length() <= STATION_NEAR
@@ -1983,19 +2401,25 @@ fn craft_view(cx: &CraftCx, craft: &CraftBot, has_pick: bool, pick: u32, me: Vec
     } else {
         MINE_REACH_ALONE
     };
-    let level = cx.skills.level(Skill::Blacksmithing);
+    let smith_level = cx.skills.level(Skill::Blacksmithing);
+    let alch_level = cx.skills.level(Skill::Alchemy);
     CraftView {
         quest_mode: craft.quest_mode,
         has_pick,
         money: cx.belongings.money,
         pick_price: cx.zone.item(pick).map_or(u32::MAX, |d| d.buy_price),
-        pick_vendor: vendors.iter().any(|(_, _, sells_pick)| *sells_pick),
+        pick_vendor: vendors.iter().any(|v| v.sells_pick),
+        vials,
+        vial_price: cx.zone.item(vial).map_or(u32::MAX, |d| d.buy_price),
+        vial_vendor: vendors.iter().any(|v| v.sells_vial),
+        herbs_for_brews: brews_from_herbs(book, &cx.known, alch_level, inv),
+        brewable: best_brew(book, &cx.known, alch_level, inv, &cx.zone.0.item).is_some(),
         vendor: !vendors.is_empty(),
         spare_count: spare.len(),
-        spare_value: spare.iter().map(|(_, v)| *v).sum(),
+        spare_value: spare.iter().map(|(_, _, v)| *v).sum(),
         ore,
         bars,
-        smithable: best_smith(book, &cx.known, level, bars).is_some(),
+        smithable: best_smith(book, &cx.known, smith_level, bars).is_some(),
         free_slots: (PACK_FIRST..SLOTS as u8)
             .filter(|s| inv.get(*s).is_none())
             .count(),
@@ -2036,22 +2460,36 @@ fn node_usable(node: &GatherNode, inv: &Inventory) -> bool {
     }
 }
 
-/// The people who trade and have nothing else to say: `(entity, entry, sells the pick)`.
-fn vendors(cx: &CraftCx) -> Vec<(Entity, u32, bool)> {
+struct VendorInfo {
+    entity: Entity,
+    entry: u32,
+    sells_pick: bool,
+    sells_vial: bool,
+}
+
+/// The people who trade and have nothing else to say.
+fn vendors(cx: &CraftCx) -> Vec<VendorInfo> {
     let pick = gather::book().item_entry("mining_pick").unwrap_or(0);
+    let vial = craft::book().item_entry("empty_vial").unwrap_or(0);
     cx.npcs
         .iter()
         .filter_map(|(e, n, _)| {
             let v = cx.zone.vendor(n.entry)?;
             dialog::options(&cx.quests, &cx.skills, n.entry)
                 .is_empty()
-                .then_some((e, n.entry, v.items.contains(&pick)))
+                .then_some(VendorInfo {
+                    entity: e,
+                    entry: n.entry,
+                    sells_pick: v.items.contains(&pick),
+                    sells_vial: vial != 0 && v.items.contains(&vial),
+                })
         })
         .collect()
 }
 
 /// The nearest live, usable gathering node within `reach` yards that the bot has not given up on
-/// (optionally filtered to one skill key such as `"mining"` or `"herbalism"`).
+/// and that is not guarded by a multi-mob pack (optionally filtered to one skill key such as
+/// `"mining"` or `"herbalism"`).
 fn nearest_node(
     cx: &CraftCx,
     craft: &CraftBot,
@@ -2063,7 +2501,7 @@ fn nearest_node(
     let inv = &cx.belongings.inv;
     cx.nodes
         .iter()
-        .filter(|(e, _, node)| {
+        .filter(|(e, tf, node)| {
             !craft.skip.iter().any(|(s, until)| s == e && *until > now)
                 && node_usable(node, inv)
                 && skill.is_none_or(|want| {
@@ -2071,6 +2509,15 @@ fn nearest_node(
                         .node(&node.key)
                         .is_some_and(|def| def.skill == want)
                 })
+                && cx
+                    .creatures
+                    .iter()
+                    .filter(|(_, ctf, c)| {
+                        c.alive()
+                            && flat(ctf.translation - tf.translation).length() <= NODE_GUARD_RADIUS
+                    })
+                    .count()
+                    < 2
         })
         .map(|(e, tf, _)| (e, flat(tf.translation - me).length()))
         .filter(|(_, d)| *d <= reach)
@@ -2093,9 +2540,11 @@ fn begin_errand(
         sent: f32::NEG_INFINITY,
         tries: 0,
         asked_buy: false,
+        vials_before: 0,
         asked_sell: None,
     };
     match step {
+        CraftStep::Brew => {}
         CraftStep::Gather => {
             let reach = if craft.quest_mode {
                 MINE_REACH_QUEST
@@ -2122,18 +2571,26 @@ fn begin_errand(
             };
             errand.target = Some(e);
         }
-        CraftStep::BuyPick | CraftStep::Sell => {
-            let buying = step == CraftStep::BuyPick;
+        CraftStep::BuyPick | CraftStep::BuyVials | CraftStep::Sell => {
             let pick = vendors(cx)
                 .into_iter()
-                .filter(|(_, _, sells_pick)| *sells_pick || !buying)
-                .filter_map(|(e, entry, _)| {
-                    let (_, _, tf) = cx.npcs.get(e).ok()?;
-                    Some((e, entry, flat(tf.translation - me).length()))
+                .filter(|v| match step {
+                    CraftStep::BuyPick => v.sells_pick,
+                    CraftStep::BuyVials => v.sells_vial,
+                    _ => true,
+                })
+                .filter_map(|v| {
+                    let (_, _, tf) = cx.npcs.get(v.entity).ok()?;
+                    Some((v.entity, v.entry, flat(tf.translation - me).length()))
                 })
                 .min_by(|a, b| a.2.total_cmp(&b.2))?;
             errand.target = Some(pick.0);
             errand.npc = Some(pick.1);
+            if step == CraftStep::BuyVials {
+                errand.vials_before = craft::book()
+                    .item_entry("empty_vial")
+                    .map_or(0, |e| craft::pack_count(&cx.belongings.inv, e));
+            }
         }
         CraftStep::Earn | CraftStep::Idle => return None,
     }
@@ -2155,9 +2612,16 @@ fn end_errand(cx: &mut CraftCx, craft: &mut CraftBot, bot: &mut Bot, gave_up: Op
     if matches!(errand.step, CraftStep::Smelt | CraftStep::Smith) {
         cx.panel.close();
     }
-    if gave_up.is_some() && errand.step == CraftStep::Gather {
-        if let Some(e) = errand.target {
-            craft.skip.push((e, cx.time.elapsed_secs() + SKIP_VEIN_S));
+    if let Some(why) = gave_up {
+        if errand.step == CraftStep::Gather {
+            if let Some(e) = errand.target {
+                let dur = if matches!(why, "something chases the hero" | "the hero is hurt") {
+                    SKIP_AGGRO_S
+                } else {
+                    SKIP_VEIN_S
+                };
+                craft.skip.push((e, cx.time.elapsed_secs() + dur));
+            }
         }
     }
     craft.say(match gave_up {
@@ -2178,6 +2642,34 @@ fn run_errand(
         return Progress::Abort("it took too long");
     }
     match e.step {
+        CraftStep::Brew => {
+            let book = craft::book();
+            let Some(recipe) = best_brew(
+                book,
+                &cx.known,
+                cx.skills.level(Skill::Alchemy),
+                &cx.belongings.inv,
+                &cx.zone.0.item,
+            ) else {
+                return Progress::Done;
+            };
+            let crafted = craft::craft_recipe(
+                recipe,
+                None,
+                cx.link.as_deref(),
+                &cx.zone,
+                &cx.skills,
+                &cx.known,
+                &mut cx.belongings,
+                &mut cx.chronicle,
+                &mut cx.craft_events,
+            );
+            if !crafted {
+                return Progress::Abort("the brew was refused");
+            }
+            craft.report.potions_brewed += recipe.output.count;
+            Progress::Active
+        }
         CraftStep::Gather => {
             let Some(node) = e.target else {
                 return Progress::Abort("no node");
@@ -2248,8 +2740,7 @@ fn run_errand(
             }
             let crafted = craft::craft_recipe(
                 recipe,
-                kind,
-                true,
+                Some(kind),
                 cx.link.as_deref(),
                 &cx.zone,
                 &cx.skills,
@@ -2268,7 +2759,7 @@ fn run_errand(
             }
             Progress::Active
         }
-        CraftStep::BuyPick | CraftStep::Sell => {
+        CraftStep::BuyPick | CraftStep::BuyVials | CraftStep::Sell => {
             let Some(vendor) = e.target.filter(|v| cx.npcs.get(*v).is_ok()) else {
                 return Progress::Abort("no vendor");
             };
@@ -2300,38 +2791,86 @@ fn run_errand(
             let Some(guid) = cx.shop.guid() else {
                 return Progress::Active;
             };
-            let pick = gather::book().item_entry("mining_pick").unwrap_or(0);
-            let has_pick = gather::has_tool(&cx.belongings.inv, pick);
-            let price = cx.zone.item(pick).map_or(u32::MAX, |d| d.buy_price);
-            if e.step == CraftStep::BuyPick && !has_pick {
-                if !e.asked_buy && cx.belongings.money >= price {
-                    e.asked_buy = true;
-                    cx.sales.0.push(ClientCommand::BuyItem {
-                        vendor: guid,
-                        entry: pick,
-                        count: 1,
-                    });
-                    return Progress::Active;
+            if e.step == CraftStep::BuyPick {
+                let pick = gather::book().item_entry("mining_pick").unwrap_or(0);
+                let has_pick = gather::has_tool(&cx.belongings.inv, pick);
+                let price = cx.zone.item(pick).map_or(u32::MAX, |d| d.buy_price);
+                if !has_pick {
+                    if !e.asked_buy && cx.belongings.money >= price {
+                        e.asked_buy = true;
+                        cx.sales.0.push(ClientCommand::BuyItem {
+                            vendor: guid,
+                            entry: pick,
+                            count: 1,
+                        });
+                        return Progress::Active;
+                    }
+                    if e.asked_buy {
+                        // Wait for the purchase to land.
+                        return if now - e.sent > 8.0 {
+                            Progress::Abort("the purchase never landed")
+                        } else {
+                            Progress::Active
+                        };
+                    }
+                    return Progress::Abort("not enough copper for the pick");
                 }
-                if e.asked_buy {
-                    // Wait for the purchase to land.
-                    return if now - e.sent > 8.0 {
-                        Progress::Abort("the purchase never landed")
-                    } else {
-                        Progress::Active
+            } else if e.step == CraftStep::BuyVials {
+                let book = craft::book();
+                let vial = book.item_entry("empty_vial").unwrap_or(0);
+                let vials_now = if vial != 0 {
+                    craft::pack_count(&cx.belongings.inv, vial)
+                } else {
+                    0
+                };
+                if vials_now <= e.vials_before {
+                    let Some(def) = cx.zone.item(vial) else {
+                        return Progress::Abort("no empty vial item");
                     };
+                    let price = def.buy_price.max(1);
+                    let buy_count = def.buy_count.max(1);
+                    if !e.asked_buy && cx.belongings.money >= price {
+                        let needed = brews_from_herbs(
+                            book,
+                            &cx.known,
+                            cx.skills.level(Skill::Alchemy),
+                            &cx.belongings.inv,
+                        )
+                        .max(1);
+                        let want_lots = needed.div_ceil(buy_count).max(1);
+                        let max_afford = cx.belongings.money / price;
+                        let lots = want_lots.min(max_afford).clamp(1, 2) as u8;
+                        e.asked_buy = true;
+                        cx.sales.0.push(ClientCommand::BuyItem {
+                            vendor: guid,
+                            entry: vial,
+                            count: lots,
+                        });
+                        return Progress::Active;
+                    }
+                    if e.asked_buy {
+                        return if now - e.sent > 8.0 {
+                            Progress::Abort("the vial purchase never landed")
+                        } else {
+                            Progress::Active
+                        };
+                    }
+                    return Progress::Abort("not enough copper for empty vials");
                 }
-                return Progress::Abort("not enough copper for the pick");
             }
             // Sell the spares once, and call it done when they have gone from the pack.
             match e.asked_sell {
                 None => {
-                    for (item_guid, _) in spare_items(&cx.belongings.inv, &cx.zone, &craft.crafted)
-                    {
+                    for (item_guid, count, _) in spare_items(
+                        &cx.belongings.inv,
+                        &cx.zone,
+                        &craft.crafted,
+                        &craft.worn_ever,
+                    ) {
                         cx.sales.0.push(ClientCommand::SellItem {
                             vendor: guid,
                             item_guid,
-                            count: 0,
+                            count,
                         });
                     }
                     e.asked_sell = Some(now);
@@ -2397,6 +2936,16 @@ fn fend_for_itself(
         .filter(|_| cx.target.attacking)
         .and_then(|e| cx.creatures.get(e).ok())
         .is_some_and(|(_, _, c)| c.alive());
+    if (fighting || !chasers.is_empty()) && !cx.shop.is_open() {
+        try_drink_heal(
+            &cx.zone,
+            &cx.state,
+            &cx.belongings.inv,
+            &cx.cooldowns,
+            &mut cx.use_reqs,
+            bot,
+        );
+    }
     if fighting {
         return;
     }
@@ -2794,7 +3343,7 @@ const QUEST_HEADER: [&str; 22] = [
     "kits",
 ];
 
-const RUN_HEADER: [&str; 35] = [
+const RUN_HEADER: [&str; 39] = [
     "run",
     "completed",
     "speed",
@@ -2830,6 +3379,10 @@ const RUN_HEADER: [&str; 35] = [
     "herbs_gathered",
     "herbalism_5_s",
     "herbalism_10_s",
+    "potions_brewed",
+    "potions_drunk",
+    "alchemy_5_s",
+    "alchemy_10_s",
 ];
 
 /// What the kit adds to the run file, after the crafting columns, before one `lands_<ability>`
@@ -2918,7 +3471,7 @@ fn quests_csv(run: &str, rows: &[QuestRow]) -> String {
 }
 
 /// The craft bot's columns of the run file; empty when it did not run, and for a time not reached.
-fn craft_fields(c: Option<&CraftReport>) -> [String; 13] {
+fn craft_fields(c: Option<&CraftReport>) -> [String; 17] {
     let secs = |t: Option<f64>| t.map_or(String::new(), |t| format!("{t:.1}"));
     let Some(c) = c else {
         return std::array::from_fn(|_| String::new());
@@ -2938,6 +3491,10 @@ fn craft_fields(c: Option<&CraftReport>) -> [String; 13] {
         c.herbs_gathered.to_string(),
         secs(m[4]),
         secs(m[5]),
+        c.potions_brewed.to_string(),
+        c.potions_drunk.to_string(),
+        secs(m[6]),
+        secs(m[7]),
     ]
 }
 
@@ -2974,20 +3531,8 @@ fn run_csv(r: &RunRow) -> String {
         r.copper_end.to_string(),
         r.totals.gained.to_string(),
         r.totals.spent.to_string(),
-        craft[0].clone(),
-        craft[1].clone(),
-        craft[2].clone(),
-        craft[3].clone(),
-        craft[4].clone(),
-        craft[5].clone(),
-        craft[6].clone(),
-        craft[7].clone(),
-        craft[8].clone(),
-        craft[9].clone(),
-        craft[10].clone(),
-        craft[11].clone(),
-        craft[12].clone(),
     ];
+    row.extend(craft);
     row.extend([
         k.kit.clone(),
         r.totals.damage.to_string(),
@@ -3183,19 +3728,28 @@ fn record_balance(
     let done = quests.all_done();
     if done || exiting {
         bal.tracker.finish(&obs, done);
-        if let Some(c) = craft.as_deref() {
-            let r = c.report;
+        let craft_report = craft.map(|c| {
+            let mut r = c.report;
+            if let Some(b) = bot.as_deref() {
+                r.potions_drunk = b.potions_drunk;
+            }
+            r
+        });
+        if let Some(r) = craft_report {
             info!(
-                "balance: craft: {} ore from {} veins, {} herbs gathered, {} bars smelted, {} pieces crafted, {} kinds worn; Mining {}, Blacksmithing {}, Herbalism {}",
+                "balance: craft: {} ore from {} veins, {} herbs gathered, {} bars smelted, {} pieces crafted, {} kinds worn, {} potions brewed, {} potions drunk; Mining {}, Blacksmithing {}, Herbalism {}, Alchemy {}",
                 r.ore_mined,
                 r.veins_mined,
                 r.herbs_gathered,
                 r.bars_smelted,
                 r.items_crafted,
                 r.items_equipped,
+                r.potions_brewed,
+                r.potions_drunk,
                 skills.level(Skill::Mining),
                 skills.level(Skill::Blacksmithing),
-                skills.level(Skill::Herbalism)
+                skills.level(Skill::Herbalism),
+                skills.level(Skill::Alchemy)
             );
         }
         let extra = RunExtra {
@@ -3203,7 +3757,7 @@ fn record_balance(
             load_real_s: bal.load_real_s,
             levels: Skill::ALL.map(|s| skills.level(s)),
             copper_end: purse.money,
-            craft: craft.map(|c| c.report),
+            craft: craft_report,
             kit: KitReport::new(
                 run_kit(),
                 bot.as_deref().map_or(&KitStats::default(), |b| &b.stats),
@@ -3361,7 +3915,7 @@ mod tests {
         assert_eq!(lines[1].split(',').count(), run_header().len());
         assert_eq!(
             lines[1],
-            "20261218-120000,1,3,12.5,1800.0,900.0,1,0,4,990,1980.0,0.00,7,3,2,4,2,3,1,120,120,0,,,,,,,,,,,,,,warrior,0,0.0,0,0.0,0.0,0.0,0.0,0,0,0,0,0,0,0,0"
+            "20261218-120000,1,3,12.5,1800.0,900.0,1,0,4,990,1980.0,0.00,7,3,2,4,2,3,1,120,120,0,,,,,,,,,,,,,,,,,,warrior,0,0.0,0,0.0,0.0,0.0,0.0,0,0,0,0,0,0,0,0"
         );
         // No end, no row.
         let mut t = Tracker::default();
@@ -3701,6 +4255,85 @@ quality = 0
 sell_price = 5
 inventory_type = 0
 stackable = 1
+
+[[item]]
+entry = 2447
+name = "Peacebloom"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+sell_price = 10
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 765
+name = "Silverleaf"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+sell_price = 10
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 2449
+name = "Earthroot"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+sell_price = 20
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 3371
+name = "Empty Vial"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+buy_price = 20
+sell_price = 1
+buy_count = 5
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 118
+name = "Minor Healing Potion"
+class = 0
+subclass = 0
+display = 1
+quality = 1
+sell_price = 5
+inventory_type = 0
+stackable = 5
+
+[[item]]
+entry = 2454
+name = "Elixir of Lion's Strength"
+class = 0
+subclass = 0
+display = 1
+quality = 1
+sell_price = 20
+inventory_type = 0
+stackable = 5
+
+[[item]]
+entry = 5997
+name = "Elixir of Minor Defense"
+class = 0
+subclass = 0
+display = 1
+quality = 1
+sell_price = 5
+inventory_type = 0
+stackable = 5
 "#;
         Zone(toml::from_str::<crate::data::ZoneFile>(toml).expect("test zone parses"))
     }
@@ -3857,17 +4490,36 @@ stackable = 1
         inv.add(&zone.0.item, 2651, 1).unwrap();
         inv.add(&zone.0.item, 4496, 1).unwrap();
         inv.place(8, 2651, 1);
-        let spare = spare_items(&inv, &zone, &crafted);
+        let no_worn = std::collections::HashSet::new();
+        let spare = spare_items(&inv, &zone, &crafted, &no_worn);
         // One vest (the second), the pack bracers (a pair is worn), the pouch: 32 + 3 + 5.
         assert_eq!(spare.len(), 3);
-        assert_eq!(spare.iter().map(|(_, v)| *v).sum::<u32>(), 40);
+        assert_eq!(spare.iter().map(|(_, _, v)| *v).sum::<u32>(), 40);
         // Bars are never spare.
         let bar = inv
             .items()
             .find(|(_, st)| st.entry == 2840)
             .map(|(_, st)| st.guid)
             .unwrap();
-        assert!(spare.iter().all(|(g, _)| *g != bar));
+        assert!(spare.iter().all(|(g, _, _)| *g != bar));
+
+        // Healing potions keep 2 in the pack; elixirs keep 1 each; herbs and vials are never spare.
+        inv.add(&zone.0.item, 118, 4).unwrap(); // 4 healing potions -> sell 2 (10c)
+        inv.add(&zone.0.item, 2454, 2).unwrap(); // 2 lion's strength -> sell 1 (20c)
+        inv.add(&zone.0.item, 5997, 1).unwrap(); // 1 minor defense -> keep all
+        inv.add(&zone.0.item, 2447, 5).unwrap(); // Peacebloom -> never spare
+        inv.add(&zone.0.item, 3371, 5).unwrap(); // Empty Vial -> never spare
+        let spare2 = spare_items(&inv, &zone, &crafted, &no_worn);
+        assert_eq!(spare2.len(), 5);
+        assert_eq!(spare2.iter().map(|(_, _, v)| *v).sum::<u32>(), 70);
+        let heal_guid = inv
+            .items()
+            .find(|(_, st)| st.entry == 118)
+            .map(|(_, st)| st.guid)
+            .unwrap();
+        assert!(spare2
+            .iter()
+            .any(|&(g, cnt, val)| g == heal_guid && cnt == 2 && val == 10));
     }
 
     #[test]
@@ -3918,22 +4570,32 @@ stackable = 1
     #[test]
     fn each_milestone_is_reported_once_at_the_clock_it_was_reached() {
         let mut m = Milestones::default();
-        let levels = |mining: u32, smith: u32, herb: u32| {
+        let levels = |mining: u32, smith: u32, herb: u32, alch: u32| {
             move |s: Skill| match s {
                 Skill::Mining => mining,
                 Skill::Blacksmithing => smith,
                 Skill::Herbalism => herb,
+                Skill::Alchemy => alch,
                 _ => 1,
             }
         };
-        assert!(m.observe(10.0, levels(4, 1, 4)).is_empty());
-        assert_eq!(m.observe(20.0, levels(5, 1, 4)), vec![0]);
+        assert!(m.observe(10.0, levels(4, 1, 4, 4)).is_empty());
+        assert_eq!(m.observe(20.0, levels(5, 1, 4, 4)), vec![0]);
         // Several milestones at once, and never again once reached.
-        assert_eq!(m.observe(30.0, levels(10, 5, 5)), vec![1, 2, 4]);
-        assert!(m.observe(40.0, levels(10, 5, 5)).is_empty());
+        assert_eq!(m.observe(30.0, levels(10, 5, 5, 5)), vec![1, 2, 4, 6]);
+        assert!(m.observe(40.0, levels(10, 5, 5, 5)).is_empty());
         assert_eq!(
             m.at,
-            [Some(20.0), Some(30.0), Some(30.0), None, Some(30.0), None]
+            [
+                Some(20.0),
+                Some(30.0),
+                Some(30.0),
+                None,
+                Some(30.0),
+                None,
+                Some(30.0),
+                None
+            ]
         );
     }
 
@@ -3946,9 +4608,20 @@ stackable = 1
             bars_smelted: 28,
             items_crafted: 13,
             items_equipped: 2,
+            potions_brewed: 11,
+            potions_drunk: 3,
             pick_bought_s: Some(412.34),
             milestones: Milestones {
-                at: [Some(520.0), None, Some(1380.5), None, Some(1100.25), None],
+                at: [
+                    Some(520.0),
+                    None,
+                    Some(1380.5),
+                    None,
+                    Some(1100.25),
+                    None,
+                    Some(1290.75),
+                    None,
+                ],
             },
         };
         let mut t = Tracker::default();
@@ -3957,7 +4630,7 @@ stackable = 1
         let extra = |craft| RunExtra {
             speed: 16.0,
             load_real_s: 9.0,
-            levels: [4, 3, 2, 6, 5, 5, 1],
+            levels: [4, 3, 2, 6, 5, 5, 5],
             copper_end: 77,
             craft,
             kit: KitReport {
@@ -3984,7 +4657,7 @@ stackable = 1
         assert_eq!(col("level_mining"), "6");
         assert_eq!(col("level_blacksmithing"), "5");
         assert_eq!(col("level_herbalism"), "5");
-        assert_eq!(col("level_alchemy"), "1");
+        assert_eq!(col("level_alchemy"), "5");
         assert_eq!(col("ore_mined"), "31");
         assert_eq!(col("veins_mined"), "20");
         assert_eq!(col("bars_smelted"), "28");
@@ -3998,6 +4671,10 @@ stackable = 1
         assert_eq!(col("herbs_gathered"), "28");
         assert_eq!(col("herbalism_5_s"), "1100.2");
         assert_eq!(col("herbalism_10_s"), "");
+        assert_eq!(col("potions_brewed"), "11");
+        assert_eq!(col("potions_drunk"), "3");
+        assert_eq!(col("alchemy_5_s"), "1290.8");
+        assert_eq!(col("alchemy_10_s"), "");
         // Without the craft bot the crafting columns are present and empty.
         let csv = run_csv(&t.run_row("r", extra(None)).unwrap());
         let (header, row) = csv.split_once('\n').unwrap();
@@ -4006,9 +4683,75 @@ stackable = 1
         assert_eq!(row.len(), header.len());
         let first = header.iter().position(|h| *h == "ore_mined").unwrap();
         assert!(
-            row[first..first + 13].iter().all(|f| f.is_empty()),
+            row[first..first + 17].iter().all(|f| f.is_empty()),
             "{row:?}"
         );
+    }
+
+    #[test]
+    fn alchemy_bot_buys_vials_brews_healing_potions_first_and_then_elixirs() {
+        let zone = craft_zone();
+        let book = craft::book();
+        let known = KnownRecipes::seeded(book);
+
+        // With herbs for a brew and no vials: buy vials once pick is owned and copper suffices.
+        let mut v = CraftView {
+            vial_vendor: true,
+            vial_price: 20,
+            herbs_for_brews: 2,
+            vials: 0,
+            money: 20,
+            ..base_view()
+        };
+        assert_eq!(choose_step(&v), CraftStep::BuyVials);
+        // Once vials and herbs allow a brew, brewing happens anywhere immediately.
+        v.vials = 5;
+        v.brewable = true;
+        assert_eq!(choose_step(&v), CraftStep::Brew);
+
+        // Brewing order: healing potions first until the pack holds 2, then elixirs (highest XP).
+        let mut inv = Inventory::default();
+        inv.add(&zone.0.item, 2447, 2).unwrap(); // 2 Peacebloom
+        inv.add(&zone.0.item, 765, 3).unwrap(); // 3 Silverleaf
+        inv.add(&zone.0.item, 2449, 1).unwrap(); // 1 Earthroot
+        assert_eq!(brews_from_herbs(book, &known, 1, &inv), 3);
+
+        inv.add(&zone.0.item, 3371, 5).unwrap(); // 5 Empty Vials
+        let first = best_brew(book, &known, 1, &inv, &zone.0.item).unwrap();
+        assert_eq!(first.key, "minor_healing_potion");
+
+        // With 2 healing potions already in the pack, prefer the highest-XP elixir (Lion's Strength).
+        inv.add(&zone.0.item, 118, 2).unwrap();
+        let after_two = best_brew(book, &known, 1, &inv, &zone.0.item).unwrap();
+        assert_eq!(after_two.key, "elixir_of_lions_strength");
+
+        // Elixir slot selection skips already-active buffs and finds the next distinct elixir.
+        let mut elixir_inv = Inventory::default();
+        elixir_inv.add(&zone.0.item, 2454, 1).unwrap();
+        elixir_inv.add(&zone.0.item, 5997, 1).unwrap();
+        let cd = super::super::consume::ConsumeCooldowns::default();
+        let mut fx = Effects::default();
+        assert_eq!(
+            find_ready_elixir_slot(&elixir_inv, &fx, &cd).map(|(_, n)| n),
+            Some("Elixir of Lion's Strength")
+        );
+        fx.apply_buff(
+            super::super::effects::Effect::Might,
+            "battle_elixir",
+            300.0,
+            0.10,
+        );
+        assert_eq!(
+            find_ready_elixir_slot(&elixir_inv, &fx, &cd).map(|(_, n)| n),
+            Some("Elixir of Minor Defense")
+        );
+        fx.apply_buff(
+            super::super::effects::Effect::Fortified,
+            "guardian_elixir",
+            300.0,
+            0.10,
+        );
+        assert_eq!(find_ready_elixir_slot(&elixir_inv, &fx, &cd), None);
     }
 
     #[test]

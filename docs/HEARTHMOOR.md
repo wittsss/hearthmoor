@@ -47,6 +47,7 @@ corrupt).
 | Wheel, Q/E, middle-drag | Zoom, turn the camera |
 | B | The bags (the stock WoW backpack) |
 | C | The character window (the stock paper doll) |
+| K | Open/close the crafting panel (lists only recipes usable where you stand: Alchemy anywhere, plus Forge/Anvil when beside them) |
 | Right-click an item in the bags | Wear it (or take it off, from the character window), or use a potion or elixir (with no vendor window open) |
 | Drag an item out of the bags | Destroy it |
 | F12 | Save a bug report (`benilla-config/hearthmoor/bug-reports/`) |
@@ -195,6 +196,26 @@ skill (`Mining` from veins, `Herbalism` from herbs), and the Skills panel displa
 along the 21-minute chain and reaches Herbalism 5 at 13.8 game minutes alongside Mining 5 (11.2 min)
 and Blacksmithing 5 (15.4 min).
 
+### Alchemy
+
+Low-level Alchemy needs no station: press `K` anywhere to open the crafting panel (which lists only
+recipes usable where you stand — station-less Alchemy anywhere, plus Forge and Anvil tabs when
+standing beside them). Brother Danil sells Empty Vials in stacks of 5 for 20 copper (4 copper each).
+All three starter recipes in `content/recipes.toml` are known from the start:
+
+| Recipe | Alchemy | Reagents | XP | Learned |
+|---|---|---|---|---|
+| Minor Healing Potion | 1 | 1 Peacebloom, 1 Silverleaf, 1 Empty Vial | 38 | known |
+| Elixir of Minor Defense | 1 | 2 Silverleaf, 1 Empty Vial | 42 | known |
+| Elixir of Lion's Strength | 1 | 1 Earthroot, 1 Silverleaf, 1 Empty Vial | 50 | known |
+
+Against RuneScape's curve (level 5 at 388 XP), about 10 brews from herbs gathered along the
+Northshire quest path reach Alchemy 5 without grinding. In `HEARTHMOOR_AUTOQUEST` +
+`HEARTHMOOR_AUTOCRAFT` runs (16×, seeds 42 and 7), the bot buys Empty Vials from Brother Danil when
+carrying herbs for a brew, brews 12–16 potions and elixirs (reaching Alchemy 5 at 15.2 and 24.3 game
+minutes), keeps 2 healing potions in the pack, drinks below 40% health in quest fights, and drinks
+elixirs before fighting Garrick Padfoot.
+
 ### Death and repairs
 
 Death costs durability, not money. Each death takes 10% of maximum durability from every worn item
@@ -220,13 +241,16 @@ mended.
 - `HEARTHMOOR_EXIT_WHEN_DONE=1` quits when the chain is done.
 - `HEARTHMOOR_AUTOCRAFT=1` plays the trades, with `HEARTHMOOR_AUTOQUEST=1` or alone. It buys a
   Mining Pick from a vendor once the purse allows (alone, it first fights and loots the copper, and
-  sells junk toward it), mines the veins and gathers the herbs within 40 yards of its quest (any
+  sells junk toward it), mines the veins and gathers the herbs within 45 yards of its quest (any
   within 400 yards alone) through the real gathering cast, smelts at the Forge and smiths the best
-  known recipe at the Anvil through the crafting panel's own `craft::craft_recipe`, wears what it
-  may through the stock bag, and sells the spare pieces. With the quest bot it goes out only between
-  that bot's steps, and gives an errand up when something chases the hero. The log has
-  `bot: craft: ...` lines per errand and `bot: milestone Mining 5 at ...` (also Mining 10,
-  Blacksmithing 5 and 10, Herbalism 5 and 10).
+  known recipe at the Anvil through the crafting panel's own `craft::craft_recipe`, buys Empty Vials
+  from Brother Danil when it has herbs for a brew, brews potions and elixirs anywhere (healing
+  potions first, keeping 2 in the pack, then elixirs), drinks a healing potion below 40% health in
+  quest fights and an elixir before a named or elite fight, wears what it may through the stock bag,
+  and sells the spare pieces. With the quest bot it goes out only between that bot's steps, and
+  gives an errand up when something chases the hero. The log has `bot: craft: ...` lines per errand
+  and `bot: milestone Mining 5 at ...` (also Mining 10, Blacksmithing 5 and 10, Herbalism 5 and 10,
+  Alchemy 5 and 10).
 - `HEARTHMOOR_TOUR=1` visits each quest giver, logs whether they stand indoors and takes a picture.
 - `HEARTHMOOR_SPEED=3` runs game time at 3× (clamped to `0.1`–`16`). Above 4×, `Time<Virtual>`'s
   `max_delta` shrinks (`(1.0 / speed).min(0.25)`) because Bevy clamps raw frame time before scaling,
@@ -292,10 +316,11 @@ off, by `HEARTHMOOR_MAX_S` or a closed window (`completed` 0, whatever was reach
 - `<stamp>-run.csv`: one row. Game and real time, deaths, kills, `xp_per_game_hour`,
   `deaths_per_game_hour`, the final skill levels, `copper_end`, `copper_gained` and
   `repair_copper` (all copper spent: the repair bills, and with `HEARTHMOOR_AUTOCRAFT` the pick's
-  81). With `HEARTHMOOR_AUTOCRAFT` the row gains `ore_mined`, `veins_mined`, `bars_smelted`,
-  `items_crafted`, `items_equipped` (kinds of crafted piece worn), `pick_bought_s`, `mining_5_s`,
-  `mining_10_s`, `blacksmithing_5_s`, `blacksmithing_10_s`, `herbs_gathered`, `herbalism_5_s` and
-  `herbalism_10_s`: game seconds from the run clock's start to each milestone, empty when not
+  81 and Empty Vials). With `HEARTHMOOR_AUTOCRAFT` the row gains `ore_mined`, `veins_mined`,
+  `bars_smelted`, `items_crafted`, `items_equipped` (kinds of crafted piece worn), `pick_bought_s`,
+  `mining_5_s`, `mining_10_s`, `blacksmithing_5_s`, `blacksmithing_10_s`, `herbs_gathered`,
+  `herbalism_5_s`, `herbalism_10_s`, `potions_brewed`, `potions_drunk`, `alchemy_5_s` and
+  `alchemy_10_s`: game seconds from the run clock's start to each milestone, empty when not
   reached. The columns are always in the header, and empty without the craft bot, so
   `scripts/balance-report.py` reads either.
 
