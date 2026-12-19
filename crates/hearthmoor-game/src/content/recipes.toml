@@ -1,0 +1,60 @@
+# Hearthmoor's crafting recipes and semantic item mapping.
+#
+# Rules stay decoupled from client-specific IDs: recipes name items, skills, and stations by
+# semantic keys (`copper_bar`, `mining`, `forge`), while `[item_map]` is the one table mapping
+# those item keys to the client's `item_template` entries.
+#
+# Smelting trains Mining at a forge; smithing trains Blacksmithing at an anvil.
+# Recipes with `default_known = false` must be learned (for example, as a quest reward).
+
+[item_map]
+copper_ore = 2770
+copper_bar = 2840
+copper_dagger = 7166
+copper_mace = 2844
+copper_chain_vest = 3471
+rough_copper_vest = 10421
+
+[[recipe]]
+key = "smelt_copper"
+name = "Smelt Copper"
+skill = "mining"
+level = 1
+station = "forge"
+default_known = true
+inputs = [{ item = "copper_ore", count = 1 }]
+output = { item = "copper_bar", count = 1 }
+xp = 12.5
+
+[[recipe]]
+key = "copper_dagger"
+name = "Copper Dagger"
+skill = "blacksmithing"
+level = 1
+station = "anvil"
+default_known = false
+inputs = [{ item = "copper_bar", count = 6 }]
+output = { item = "copper_dagger", count = 1 }
+xp = 25.0
+
+[[recipe]]
+key = "copper_mace"
+name = "Copper Mace"
+skill = "blacksmithing"
+level = 5
+station = "anvil"
+default_known = true
+inputs = [{ item = "copper_bar", count = 6 }]
+output = { item = "copper_mace", count = 1 }
+xp = 40.0
+
+[[recipe]]
+key = "copper_chain_vest"
+name = "Copper Chain Vest"
+skill = "blacksmithing"
+level = 10
+station = "anvil"
+default_known = true
+inputs = [{ item = "copper_bar", count = 8 }]
+output = { item = "copper_chain_vest", count = 1 }
+xp = 65.0
