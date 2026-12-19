@@ -6,14 +6,21 @@
 #
 # Smelting trains Mining at a forge; smithing trains Blacksmithing at an anvil.
 # Recipes with `default_known = false` must be learned (for example, as a quest reward).
+#
+# Balance: bars per item climb 1-2 / 2 / 3 / 4 by tier, and XP per bar climbs ~16 / 18 / 20 / 21,
+# so a hero who mines along the Northshire quests (about two ore per vein, 60 s respawn) reaches
+# Blacksmithing 5 (388 XP) in about 22 bars and Blacksmithing 10 (1,154 XP) in about 60 more,
+# against RuneScape's curve (`skills::xp_for_level`). The wearing requirements (Attack, Defence)
+# come from the items themselves (`inventory::meets_requirement`), not from here.
 
 [item_map]
 copper_ore = 2770
 copper_bar = 2840
+flimsy_chain_bracers = 2651
+rough_copper_vest = 10421
 copper_dagger = 7166
 copper_mace = 2844
 copper_chain_vest = 3471
-rough_copper_vest = 10421
 
 [[recipe]]
 key = "smelt_copper"
@@ -26,6 +33,30 @@ inputs = [{ item = "copper_ore", count = 1 }]
 output = { item = "copper_bar", count = 1 }
 xp = 12.5
 
+# Tier 1, Blacksmithing 1: one or two bars, all known from the start but the dagger, which the
+# `scrap` quest teaches.
+[[recipe]]
+key = "flimsy_chain_bracers"
+name = "Flimsy Chain Bracers"
+skill = "blacksmithing"
+level = 1
+station = "anvil"
+default_known = true
+inputs = [{ item = "copper_bar", count = 1 }]
+output = { item = "flimsy_chain_bracers", count = 1 }
+xp = 16.0
+
+[[recipe]]
+key = "rough_copper_vest"
+name = "Rough Copper Vest"
+skill = "blacksmithing"
+level = 1
+station = "anvil"
+default_known = true
+inputs = [{ item = "copper_bar", count = 2 }]
+output = { item = "rough_copper_vest", count = 1 }
+xp = 36.0
+
 [[recipe]]
 key = "copper_dagger"
 name = "Copper Dagger"
@@ -33,10 +64,11 @@ skill = "blacksmithing"
 level = 1
 station = "anvil"
 default_known = false
-inputs = [{ item = "copper_bar", count = 6 }]
+inputs = [{ item = "copper_bar", count = 2 }]
 output = { item = "copper_dagger", count = 1 }
-xp = 25.0
+xp = 36.0
 
+# Tier 2, Blacksmithing 5.
 [[recipe]]
 key = "copper_mace"
 name = "Copper Mace"
@@ -44,10 +76,11 @@ skill = "blacksmithing"
 level = 5
 station = "anvil"
 default_known = true
-inputs = [{ item = "copper_bar", count = 6 }]
+inputs = [{ item = "copper_bar", count = 3 }]
 output = { item = "copper_mace", count = 1 }
-xp = 40.0
+xp = 60.0
 
+# Tier 3, Blacksmithing 10.
 [[recipe]]
 key = "copper_chain_vest"
 name = "Copper Chain Vest"
@@ -55,6 +88,6 @@ skill = "blacksmithing"
 level = 10
 station = "anvil"
 default_known = true
-inputs = [{ item = "copper_bar", count = 8 }]
+inputs = [{ item = "copper_bar", count = 4 }]
 output = { item = "copper_chain_vest", count = 1 }
-xp = 65.0
+xp = 84.0

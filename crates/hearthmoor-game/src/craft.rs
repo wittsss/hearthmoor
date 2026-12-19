@@ -696,54 +696,88 @@ pub(super) fn panel_actions(
         CraftAction::Close => panel.close(),
         CraftAction::SwitchStation(next) => panel.open(next),
         CraftAction::Craft(key) => {
-            let recipe_book = book();
-            let Some(recipe) = recipe_book.recipe(&key) else {
+            let Some(recipe) = book().recipe(&key) else {
                 chronicle.say("Unknown recipe.", ERR_COLOR);
                 return;
             };
             let near = hero.single().ok().is_some_and(|tf| {
                 gather::near_station(tf.translation, station.to_gather(), stations)
             });
-            let lv = skill_level(&skills, &recipe.skill);
-            match execute_craft(
-                recipe_book,
+            if craft_recipe(
                 recipe,
-                known.knows(&recipe.key),
-                lv,
-                near.then_some(station),
-                &mut belongings.inv,
-                &zone.0.item,
+                station,
+                near,
+                link.as_deref(),
+                &zone,
+                &skills,
+                &known,
+                &mut belongings,
+                &mut chronicle,
+                &mut craft_events,
             ) {
-                Ok((ev, change)) => {
-                    if let Some(link) = &link {
-                        for msg in realm::change_events(&change, &belongings, &zone) {
-                            let _ = link.events.send(msg);
-                        }
-                    }
-                    belongings.dirty = true;
-                    belongings.rev += 1;
-                    panel.rev = panel.rev.wrapping_add(1);
-                    let out_name = item_label(recipe_book, &zone, &recipe.output.item);
-                    chronicle.cue(sounds::LOOT);
-                    chronicle.say(
-                        format!(
-                            "Crafted {}x {} (+{} {} XP).",
-                            recipe.output.count,
-                            out_name,
-                            format_xp(recipe.xp),
-                            skill_name(&recipe.skill)
-                        ),
-                        GREEN,
-                    );
-                    craft_events.write(ev);
-                }
-                Err(refusal) => {
-                    let msg = refusal.reason(&skill_name(&recipe.skill), |k| {
-                        item_label(recipe_book, &zone, k)
-                    });
-                    chronicle.say(format!("Cannot craft {}: {msg}.", recipe.name), ERR_COLOR);
+                panel.rev = panel.rev.wrapping_add(1);
+            }
+        }
+    }
+}
+
+/// Crafts `recipe` at `station` (`near`: the hero stands at one) as the panel's button does:
+/// [`execute_craft`] against the pack, the client's item updates, the chronicle line and the
+/// [`CraftEvent`] that trains the skill. `true` when it was crafted; a refusal says why in the
+/// chronicle and changes nothing.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn craft_recipe(
+    recipe: &RecipeDef,
+    station: StationKind,
+    near: bool,
+    link: Option<&OfflineLink>,
+    zone: &Zone,
+    skills: &Skills,
+    known: &KnownRecipes,
+    belongings: &mut Belongings,
+    chronicle: &mut Chronicle,
+    craft_events: &mut MessageWriter<CraftEvent>,
+) -> bool {
+    let recipe_book = book();
+    let lv = skill_level(skills, &recipe.skill);
+    match execute_craft(
+        recipe_book,
+        recipe,
+        known.knows(&recipe.key),
+        lv,
+        near.then_some(station),
+        &mut belongings.inv,
+        &zone.0.item,
+    ) {
+        Ok((ev, change)) => {
+            if let Some(link) = link {
+                for msg in realm::change_events(&change, belongings, zone) {
+                    let _ = link.events.send(msg);
                 }
             }
+            belongings.dirty = true;
+            belongings.rev += 1;
+            let out_name = item_label(recipe_book, zone, &recipe.output.item);
+            chronicle.cue(sounds::LOOT);
+            chronicle.say(
+                format!(
+                    "Crafted {}x {} (+{} {} XP).",
+                    recipe.output.count,
+                    out_name,
+                    format_xp(recipe.xp),
+                    skill_name(&recipe.skill)
+                ),
+                GREEN,
+            );
+            craft_events.write(ev);
+            true
+        }
+        Err(refusal) => {
+            let msg = refusal.reason(&skill_name(&recipe.skill), |k| {
+                item_label(recipe_book, zone, k)
+            });
+            chronicle.say(format!("Cannot craft {}: {msg}.", recipe.name), ERR_COLOR);
+            false
         }
     }
 }
@@ -1036,6 +1070,7 @@ mod tests {
             test_item(2840, "Copper Bar", 20),
             test_item(7166, "Copper Dagger", 1),
             test_item(2844, "Copper Mace", 1),
+            test_item(2651, "Flimsy Chain Bracers", 1),
             test_item(3471, "Copper Chain Vest", 1),
             test_item(10421, "Rough Copper Vest", 1),
             test_item(99999, "Junk", 1),
@@ -1052,7 +1087,8 @@ mod tests {
         assert_eq!(b.item_entry("copper_mace"), Some(2844));
         assert_eq!(b.item_entry("copper_chain_vest"), Some(3471));
         assert_eq!(b.item_entry("rough_copper_vest"), Some(10421));
-        assert_eq!(b.recipe.len(), 4);
+        assert_eq!(b.item_entry("flimsy_chain_bracers"), Some(2651));
+        assert_eq!(b.recipe.len(), 6);
     }
 
     #[test]
@@ -1074,6 +1110,8 @@ mod tests {
         assert!(known.knows("smelt_copper"));
         assert!(known.knows("copper_mace"));
         assert!(known.knows("copper_chain_vest"));
+        assert!(known.knows("flimsy_chain_bracers"));
+        assert!(known.knows("rough_copper_vest"));
         assert!(!known.knows("copper_dagger"));
 
         assert!(known.learn("copper_dagger"));
@@ -1085,6 +1123,8 @@ mod tests {
                 "copper_chain_vest",
                 "copper_dagger",
                 "copper_mace",
+                "flimsy_chain_bracers",
+                "rough_copper_vest",
                 "smelt_copper"
             ]
         );
@@ -1201,7 +1241,7 @@ mod tests {
 
         // Missing reagents.
         let mut short = Inventory::default();
-        short.add(&defs, 2840, 4).unwrap();
+        short.add(&defs, 2840, 1).unwrap();
         let short_before = snapshot(&short);
         assert_eq!(
             execute_craft(
@@ -1214,12 +1254,12 @@ mod tests {
                 &defs
             ),
             Err(CraftRefusal::MissingReagents {
-                missing: vec![("copper_bar".into(), 4, 6)],
+                missing: vec![("copper_bar".into(), 1, 2)],
             })
         );
         assert_eq!(snapshot(&short), short_before);
 
-        // Full pack (10 bars leaves 4 after crafting, so no slot opens for the dagger).
+        // Full pack (10 bars leaves 8 after crafting, so no slot opens for the dagger).
         let mut full = Inventory::default();
         full.add(&defs, 2840, 10).unwrap();
         for _ in 0..15 {
@@ -1350,7 +1390,7 @@ mod tests {
         assert_eq!(inv.count_of(2840), 6);
         assert_eq!(skills.xp(Skill::Mining), 180);
 
-        // 3. Learn copper_dagger and smith it at the Anvil (+25 Blacksmithing XP).
+        // 3. Learn copper_dagger and smith it at the Anvil (2 bars, +36 Blacksmithing XP).
         let mut known = KnownRecipes::seeded(b);
         assert!(known.learn("copper_dagger"));
         let dagger = b.recipe("copper_dagger").unwrap();
@@ -1365,9 +1405,9 @@ mod tests {
         )
         .expect("smith succeeds at anvil");
         skills.add(Skill::from_key(&ev.skill_key).unwrap(), ev.xp);
-        assert_eq!(inv.count_of(2840), 0);
+        assert_eq!(inv.count_of(2840), 4);
         assert_eq!(inv.count_of(7166), 1);
-        assert_eq!(skills.xp(Skill::Blacksmithing), 25);
+        assert_eq!(skills.xp(Skill::Blacksmithing), 36);
 
         // 4. Equip the crafted Copper Dagger and verify save v5 snapshot preserves everything.
         let dagger_slot = inv
@@ -1394,6 +1434,74 @@ mod tests {
         assert_eq!(snap.version, super::super::save::CURRENT);
         assert!(snap.recipes.contains(&"copper_dagger".to_string()));
         assert_eq!(snap.xp.get("mining"), Some(&180.0));
-        assert_eq!(snap.xp.get("blacksmithing"), Some(&25.0));
+        assert_eq!(snap.xp.get("blacksmithing"), Some(&36.0));
+    }
+
+    /// The bars the best known recipe eats from Blacksmithing 1 to `target` (by XP per bar among
+    /// the recipes the level allows), and the XP left over at the end.
+    fn bars_to_blacksmithing(target: u32, with_dagger: bool) -> (u32, u64) {
+        let b = book();
+        let mut known = KnownRecipes::seeded(b);
+        if with_dagger {
+            known.learn("copper_dagger");
+        }
+        let mut skills = Skills::from_save(&super::super::save::SaveFile::default());
+        let mut bars = 0;
+        while skills.level(Skill::Blacksmithing) < target {
+            let level = skills.level(Skill::Blacksmithing);
+            let best = b
+                .recipe
+                .iter()
+                .filter(|r| r.skill == "blacksmithing" && known.knows(&r.key) && r.level <= level)
+                .max_by(|x, y| {
+                    let per_bar = |r: &RecipeDef| r.xp / r.inputs[0].count as f32;
+                    per_bar(x).total_cmp(&per_bar(y))
+                })
+                .expect("a recipe is always open");
+            bars += best.inputs[0].count;
+            skills.add(Skill::Blacksmithing, best.xp);
+        }
+        (bars, skills.xp(Skill::Blacksmithing))
+    }
+
+    #[test]
+    fn blacksmithing_5_is_about_two_dozen_bars_and_10_about_three_score() {
+        // RuneScape's table: level 5 at 388 XP, level 10 at 1,154. The old book (6-bar daggers at
+        // 25 XP, 6-bar maces at 40) took 96 bars to level 5 and 216 to level 10.
+        for with_dagger in [false, true] {
+            let (to5, xp5) = bars_to_blacksmithing(5, with_dagger);
+            assert!((18..=26).contains(&to5), "{to5} bars to Blacksmithing 5");
+            assert!(xp5 >= 388);
+            let (to10, xp10) = bars_to_blacksmithing(10, with_dagger);
+            assert!((55..=70).contains(&to10), "{to10} bars to Blacksmithing 10");
+            assert!(xp10 >= 1154);
+        }
+    }
+
+    #[test]
+    fn bars_per_item_climb_by_tier_and_xp_per_bar_rises_with_them() {
+        let b = book();
+        let bars = |key: &str| b.recipe(key).unwrap().inputs[0].count;
+        let per_bar = |key: &str| {
+            let r = b.recipe(key).unwrap();
+            r.xp / r.inputs[0].count as f32
+        };
+        assert_eq!(bars("flimsy_chain_bracers"), 1);
+        assert_eq!(bars("rough_copper_vest"), 2);
+        assert_eq!(bars("copper_dagger"), 2);
+        assert_eq!(bars("copper_mace"), 3);
+        assert_eq!(bars("copper_chain_vest"), 4);
+        let ladder = [
+            "flimsy_chain_bracers",
+            "rough_copper_vest",
+            "copper_mace",
+            "copper_chain_vest",
+        ];
+        assert!(ladder.windows(2).all(|w| per_bar(w[0]) < per_bar(w[1])));
+        // Something to smith from the first minute, with the starting recipes alone.
+        assert!(b
+            .recipe
+            .iter()
+            .any(|r| r.skill == "blacksmithing" && r.level == 1 && r.default_known));
     }
 }

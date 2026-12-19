@@ -33,6 +33,8 @@ const DATA: &str = include_str!("content/nodes.toml");
 /// Guid serial namespaces for gathering nodes and crafting stations, apart from creatures/NPCs.
 const NODE_SERIAL_BASE: u64 = 0x1000_0000;
 const STATION_SERIAL_BASE: u64 = 0x2000_0000;
+/// First `spawn_id` of a `[[node_spawn]]` row; the zone file's `go_spawn` ids stay well below.
+const NODE_SPAWN_ID_BASE: u32 = 0x0010_0000;
 
 /// Horizontal displacement beyond which a moving hero cancels an active gathering swing, yards.
 const MOVE_CANCEL_DIST: f32 = 0.25;
@@ -166,6 +168,16 @@ pub struct StationSpawnDef {
     pub facing: f32,
 }
 
+/// A gathering node placement in WoW coordinates, for veins the zone file does not carry.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct NodeSpawnDef {
+    pub node: String,
+    pub pos: [f32; 3],
+    #[serde(default)]
+    pub facing: f32,
+}
+
 /// All gathering node and crafting station definitions from `content/nodes.toml`.
 #[derive(Deserialize, Debug, Clone, Default)]
 #[serde(deny_unknown_fields)]
@@ -174,6 +186,8 @@ pub struct NodeBook {
     pub client: ClientAdapter,
     #[serde(default)]
     pub node: Vec<NodeDef>,
+    #[serde(default)]
+    pub node_spawn: Vec<NodeSpawnDef>,
     #[serde(default)]
     pub station: Vec<StationDef>,
     #[serde(default)]
@@ -242,6 +256,14 @@ impl NodeBook {
                     "node {:?}: client_cast_spell must be non-zero",
                     n.key
                 ));
+            }
+        }
+        for sp in &self.node_spawn {
+            if !node_keys.contains(sp.node.as_str()) {
+                return Err(format!("node_spawn references unknown node {:?}", sp.node));
+            }
+            if sp.pos.iter().any(|c| !c.is_finite()) {
+                return Err(format!("node_spawn {:?}: non-finite position", sp.node));
             }
         }
         let mut station_keys = std::collections::HashSet::new();
@@ -645,6 +667,24 @@ fn spawn_world_objects_inner(
             );
             node_count += 1;
         }
+    }
+    // Data-driven placements beside the zone file's own: spawn ids past any the zone file uses.
+    for (i, sp) in b.node_spawn.iter().enumerate() {
+        let Some(node_def) = b.node(&sp.node) else {
+            continue;
+        };
+        spawn_node(
+            commands,
+            world,
+            zone,
+            gather,
+            node_def,
+            NODE_SPAWN_ID_BASE + i as u32,
+            sp.pos,
+            sp.facing,
+            [0.0; 4],
+        );
+        node_count += 1;
     }
     let mut station_positions: Vec<Vec3> = Vec::new();
     let mut station_serial = 1u64;
@@ -1161,6 +1201,32 @@ respawn_s = 300
     }
 
     #[test]
+    fn node_spawns_name_a_known_node_and_sit_inside_northshire() {
+        let parsed = NodeBook::parse(DATA).expect("content/nodes.toml must validate");
+        assert!(
+            parsed.node_spawn.len() >= 6,
+            "veins along the quest path: {}",
+            parsed.node_spawn.len()
+        );
+        for sp in &parsed.node_spawn {
+            assert!(parsed.node(&sp.node).is_some(), "{sp:?}");
+            // Northshire Valley's WoW x/y box (the zone file's creatures stand inside it).
+            assert!((-9160.0..-8560.0).contains(&sp.pos[0]), "{sp:?}");
+            assert!((-470.0..40.0).contains(&sp.pos[1]), "{sp:?}");
+        }
+        let mut bad = parsed.clone();
+        bad.node_spawn.push(NodeSpawnDef {
+            node: "mithril_vein".into(),
+            pos: [0.0; 3],
+            facing: 0.0,
+        });
+        assert!(bad
+            .validate()
+            .unwrap_err()
+            .contains("unknown node \"mithril_vein\""));
+    }
+
+    #[test]
     fn pick_is_required_to_mine() {
         let mut app = setup_test_app(test_zone_with_ore_and_vein(), false, 42);
         let node_pos = Vec3::new(10.0, 0.0, 10.0);
@@ -1506,7 +1572,7 @@ respawn_s = 300
     }
 
     #[test]
-    fn spawning_handles_empty_zone_gracefully_and_still_places_outdoor_stations() {
+    fn spawning_handles_empty_zone_gracefully_and_still_places_outdoor_stations_and_veins() {
         let empty = Zone(ZoneFile {
             name: "Empty".into(),
             map: 0,
@@ -1526,12 +1592,13 @@ respawn_s = 300
                 spawn_world_objects_inner(&mut commands, None, &zone, &mut gather);
             },
         );
+        // No `go_spawn` rows to place, so the veins are the data-driven `[[node_spawn]]` ones.
         assert_eq!(
             app.world_mut()
                 .query::<&GatherNode>()
                 .iter(app.world())
                 .count(),
-            0
+            book().node_spawn.len()
         );
         let stations: Vec<StationKind> = app
             .world_mut()

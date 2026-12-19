@@ -129,6 +129,33 @@ session. A save from before items gets the starting kit and the items of the que
 McBride and Llane stand indoors in the database. The content moves them outdoors
 (`npc_place`), because the camera cannot see under the abbey roof.
 
+### Mining and Blacksmithing
+
+Copper Veins (`content/nodes.toml`) are mined with a Mining Pick (Brother Danil sells it for 81
+copper): a 3-second swing, 1-2 Copper Ore, 17.5 Mining XP per ore, the vein back after 60 seconds.
+The zone file carries two veins, far to the north-west; `[[node_spawn]]` rows in `nodes.toml` add a
+dozen on open ground along the quest path (the wolf treeline, the road east, the Echo Ridge camps,
+the vineyard), so a hero who mines what it passes needs no camping. The Forge and Anvil stand beside
+Janos Hammerknuckle. Smelting trains Mining (12.5 XP a bar); smithing trains Blacksmithing at the
+Anvil. The recipes are `content/recipes.toml`; whether a piece may be worn is the item's own
+Attack or Defence requirement (`inventory::meets_requirement`), not the recipe's.
+
+| Recipe | Blacksmithing | Copper Bars | XP | XP per bar | Learned | Worn at |
+|---|---|---|---|---|---|---|
+| Flimsy Chain Bracers | 1 | 1 | 16 | 16 | known | any |
+| Rough Copper Vest | 1 | 2 | 36 | 18 | known | Defence 2 |
+| Copper Dagger | 1 | 2 | 36 | 18 | `scrap` quest | Attack 6 |
+| Copper Mace | 5 | 3 | 60 | 20 | known | Attack 4 |
+| Copper Chain Vest | 10 | 4 | 84 | 21 | known | Defence 5 |
+
+Against RuneScape's curve (level 5 at 388 XP, level 10 at 1,154) a hero smithing the best recipe
+each time needs about 22 bars for Blacksmithing 5 and about 61 for Blacksmithing 10. The earlier
+book (6-bar daggers at 25 XP, 6-bar maces at 40, an 8-bar chain vest at 65) needed 96 and 216. A
+`HEARTHMOOR_AUTOQUEST` and `HEARTHMOOR_AUTOCRAFT` run of the Northshire chain (seeds 42 and 7, 16x)
+buys the pick about three and a half game minutes in, reaches Mining 5 just past the middle and
+Blacksmithing 5 about two game minutes before the last quest is handed in (23 game minutes in all),
+with 22-23 ore mined from 13-14 veins and no deaths.
+
 ### Death and repairs
 
 Death costs durability, not money. Each death takes 10% of maximum durability from every worn item
@@ -152,6 +179,14 @@ mended.
   asks, rests when hurt and hands quests in. It wears each reward, and pictures the bags and the
   character window before and after.
 - `HEARTHMOOR_EXIT_WHEN_DONE=1` quits when the chain is done.
+- `HEARTHMOOR_AUTOCRAFT=1` plays the trades, with `HEARTHMOOR_AUTOQUEST=1` or alone. It buys a
+  Mining Pick from a vendor once the purse allows (alone, it first fights and loots the copper, and
+  sells junk toward it), mines the veins within 40 yards of its quest (any within 400 yards alone)
+  through the real gathering swing, smelts at the Forge and smiths the best known recipe at the
+  Anvil through the crafting panel's own `craft::craft_recipe`, wears what it may through the stock
+  bag, and sells the spare pieces. With the quest bot it goes out only between that bot's steps, and
+  gives an errand up when something chases the hero. The log has `bot: craft: ...` lines per errand
+  and `bot: milestone Mining 5 at ...` (also Mining 10, Blacksmithing 5 and 10).
 - `HEARTHMOOR_TOUR=1` visits each quest giver, logs whether they stand indoors and takes a picture.
 - `HEARTHMOOR_SPEED=3` runs game time at 3× (clamped to `0.1`–`16`). Above 4×, `Time<Virtual>`'s
   `max_delta` shrinks (`(1.0 / speed).min(0.25)`) because Bevy clamps raw frame time before scaling,
@@ -174,7 +209,8 @@ mended.
   last 200 log lines.
 - `BENILLA_HOME=<dir>` keeps a test run's save apart from yours.
 - `HEARTHMOOR_BALANCE=<dir>` (with `HEARTHMOOR_AUTOQUEST`) makes the run a balance probe; see
-  below. `1` means `target/balance/`.
+  below. `1` means `target/balance/`. With `HEARTHMOOR_AUTOCRAFT` alone it writes the run file at
+  `HEARTHMOOR_MAX_S` (`completed` 0).
 
 Example:
 
@@ -197,7 +233,12 @@ off, by `HEARTHMOOR_MAX_S` or a closed window (`completed` 0, whatever was reach
   everything in its own span; `overlaps` lists the other quests' numbers.
 - `<stamp>-run.csv`: one row. Game and real time, deaths, kills, `xp_per_game_hour`,
   `deaths_per_game_hour`, the final skill levels, `copper_end`, `copper_gained` and
-  `repair_copper` (all copper spent: the bot buys nothing, so the repair bills).
+  `repair_copper` (all copper spent: the repair bills, and with `HEARTHMOOR_AUTOCRAFT` the pick's
+  81). With `HEARTHMOOR_AUTOCRAFT` the row ends with `ore_mined`, `veins_mined`, `bars_smelted`,
+  `items_crafted`, `items_equipped` (kinds of crafted piece worn), `pick_bought_s` and
+  `mining_5_s`, `mining_10_s`, `blacksmithing_5_s`, `blacksmithing_10_s`: game seconds from the run
+  clock's start to each, empty when not reached. The columns are always in the header, and empty
+  without the craft bot, so `scripts/balance-report.py` reads either.
 
 The log says `balance: run <stamp> clock started`, a `balance: quest ...` line per hand-in and
 `balance: wrote ...` at the end; a run is valid when it has all of them and `bot: every quest is
