@@ -106,12 +106,43 @@ The orchestrator classifies each request into **one** class from top to bottom (
 - **Reviews and re-checks:** always launch a **new** `delegate_task` carrying the brief and findings—never reuse `t3_thread_send`.
 - **No polling:** follow the `next` hint returned by `delegate_task`, and `task_cancel` any child no longer needed.
 
-## 6. Project rules every brief carries
+## 6. Machine budget (the owner's workstation)
+
+8 cores / 16 threads, 31 GB RAM, the repo on an NVMe SSD, T3 worktrees on another. **RAM is the
+limit, not CPU**: rustc on this workspace takes a lot of memory per job, and when RAM runs out
+Windows pages to disk and every thread slows at once. Measured 2026-12-19: 10 worktrees building
+together left 0 GB free with the CPU at 94%. The orchestrator enforces these rules when it routes:
+
+1. **At most 3 children compile at once.** A child that builds, tests or runs the game takes a
+   slot. Research, review, planning and text children take none and are not limited. When all
+   three slots are busy, queue the next code task instead of starting it.
+2. **Check before launching a builder.** Run
+   `(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory/1MB` (free GB). Under 6 GB, don't
+   start another builder; wait for a running child to finish.
+3. **Build only what you changed.** Use `-p hearthmoor-game` / `-p hearthmoor` (plus `-p
+   benilla-app` when it changes), as in the gates in §7. Run the workspace gates
+   (`scripts/gates.sh`, `--workspace`) only on a land, and only one at a time on the machine.
+4. **Gates run once per round,** with the output `tee`d to a file that you grep. Don't run
+   `cargo test` in a retry loop or rerun a gate whose inputs haven't changed.
+5. **Reuse worktrees.** A new worktree starts with an empty `target/`, so its first build is
+   cold (tens of GB and many minutes). Send follow-ups on the same branch to the thread or
+   worktree that already built it. Text-only and research tasks never get a worktree.
+6. **Remove a worktree once its branch has merged** (`git worktree remove <path>`). That deletes
+   its `target/`, often 20-50 GB. Don't keep idle worktrees "just in case".
+7. **Game windows:** bot runs count against the compile slots in rule 1, and the machine runs
+   at most 3 game processes at once. `scripts/balance-run.ps1 -Parallel` stays at 3 or below,
+   and no other child runs `-Parallel` above 1.
+8. **Long runs go in the background** (bot runs, full gates), and the child waits on the
+   completion notice instead of polling.
+
+## 7. Project rules every brief carries
 
 - Hearthmoor is personal only; the client (`WoW/`), `hearthmoor-data/` and saves stay out of git,
   and this repository is public.
 - No child connects to the VMaNGOS database or runs `scripts/hearthmoor-export.ps1`; the owner does.
 - Bot runs use `WOW_UNATTENDED=1 WOW_NOSOUND=1` and `BENILLA_HOME` in a scratch folder.
+- The machine budget in §6: build only the crates you changed, run gates once per round, keep
+  `-Parallel` at 3 or below, and run long jobs in the background.
 - Hearthmoor gates before a commit: `cargo fmt -p hearthmoor-game`, `cargo clippy -p hearthmoor-game
   --all-targets -- -D warnings` (with `-p benilla-app` when it changes), `cargo test -p
   hearthmoor-game`, `cargo build -p hearthmoor`. Commit with explicit paths.
