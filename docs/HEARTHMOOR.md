@@ -25,6 +25,11 @@ The game reaches the client only through `benilla_app::host` and starts it with
 The save game is `benilla-config/hearthmoor/save.toml`: skill XP (Attack, Strength, Defence), quest progress, the purse, the
 items the hero carries and wears, and the durability each has lost (save version 3).
 
+Player settings live in `benilla-config/hearthmoor/settings.toml` (`settings.rs`): video resolution
+and windowed/fullscreen mode, Master / Music / Effects volumes, and the four ability slot keybinds
+(all applied live without restart, with atomic saves and safe fallback to defaults if missing or
+corrupt).
+
 ## Playing
 
 | Input | Does |
@@ -35,9 +40,10 @@ items the hero carries and wears, and the durability each has lost (save version
 | Left click a sparkling corpse | Walk over and loot it (the stock loot window); Shift-click takes it all |
 | "Let me browse your goods", or talk to a vendor | The stock merchant window: click to buy, right-click a bag item to sell |
 | The merchant window's repair button (an armorer) | Mends the gear that has lost durability, at the price the window shows |
-| 1, 2, 3, 4 | Heroic Strike, Thunder Clap, Rend, Revenge (when unlocked; abilities fire only when pressed) |
+| 1, 2, 3, 4 (rebindable) | Heroic Strike, Thunder Clap, Rend, Revenge (when unlocked; abilities fire only when pressed) |
 | Accurate, Aggressive, Defensive buttons | The combat style: which skill the damage you deal trains |
-| Esc | Stand down / close the talk window |
+| Settings button (bottom-left) | Open/close the Settings menu (video, audio, ability keybinds, Apply & Save, Reset Defaults) |
+| Esc | Cancel keybind capture / close Settings / stand down or close the talk window |
 | Wheel, Q/E, middle-drag | Zoom, turn the camera |
 | B | The bags (the stock WoW backpack) |
 | C | The character window (the stock paper doll) |

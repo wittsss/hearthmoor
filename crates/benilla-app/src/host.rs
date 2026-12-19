@@ -74,3 +74,31 @@ pub fn arm_loot(commands: &mut bevy::prelude::Commands, guid: u64) {
         world.resource_mut::<crate::ui_loot::LootLatch>().0 = Some(guid);
     });
 }
+
+/// Applies master, music and effects volumes to the client's sound config when present.
+/// Inert unless called; out-of-range or non-finite values are clamped to `[0.0, 1.0]`.
+pub fn set_sound_volumes(
+    commands: &mut bevy::prelude::Commands,
+    master: f32,
+    music: f32,
+    effects: f32,
+) {
+    let clamp = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let master = clamp(master);
+    let music = clamp(music);
+    let effects = clamp(effects);
+    commands.queue(move |world: &mut bevy::prelude::World| {
+        if let Some(mut cfg) = world.get_resource_mut::<crate::sound::SoundConfig>() {
+            cfg.master = master;
+            cfg.music = music;
+            cfg.sfx = effects;
+            cfg.ambience = (effects * 0.6).clamp(0.0, 1.0);
+        }
+    });
+}
