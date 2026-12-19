@@ -453,6 +453,7 @@ fn open_windows(
 fn wear_rewards(
     real: Res<Time<Real>>,
     zone: Res<Zone>,
+    skills: Res<Skills>,
     b: Res<super::realm::Belongings>,
     mut calls: ResMut<super::stockui::StockCalls>,
     mut shots: ResMut<Shots>,
@@ -495,7 +496,9 @@ fn wear_rewards(
         .items()
         .filter(|(slot, s)| {
             *slot >= super::inventory::PACK_FIRST
-                && zone.item(s.entry).is_some_and(|d| d.inventory_type != 0)
+                && zone.item(s.entry).is_some_and(|d| {
+                    d.inventory_type != 0 && super::inventory::meets_requirement(d, &skills).is_ok()
+                })
                 && known.insert(s.entry)
         })
         .map(|(slot, _)| slot)

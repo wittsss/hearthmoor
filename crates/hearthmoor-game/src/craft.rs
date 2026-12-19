@@ -1375,7 +1375,7 @@ mod tests {
             .find(|(slot, s)| *slot >= PACK_FIRST && s.entry == 7166)
             .map(|(slot, _)| slot)
             .unwrap();
-        inv.auto_equip(&defs, dagger_slot, skills.combat_level())
+        inv.auto_equip(&defs, dagger_slot, &skills)
             .expect("crafted dagger equips");
         assert!(inv.equipped().any(|(_, s)| s.entry == 7166));
 

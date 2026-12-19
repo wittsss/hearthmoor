@@ -6,6 +6,7 @@
 //! [`super::realm`] answers the client's requests with these and streams the result back.
 
 use super::data::ItemDef;
+use super::skills::{Skill, Skills};
 
 /// Slots in the player array that Hearthmoor uses: equipment, bag slots, backpack.
 pub(super) const SLOTS: usize = 39;
@@ -52,18 +53,62 @@ pub(super) struct Stack {
     pub(super) lost: u32,
 }
 
-/// A refusal: the `InventoryResult` and, for a level refusal, the level asked.
+/// The skill and level required to equip an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Requirement {
+    pub(super) skill: Skill,
+    pub(super) level: u32,
+}
+
+/// Skill requirement derived from an item's class and `required_level`.
+///
+/// Weapons (excluding miscellaneous tools like the Mining Pick) require [`Skill::Attack`];
+/// armor and shields (excluding cosmetic shirts and tabards) require [`Skill::Defence`].
+/// Level 0 and level 1 items have no skill gate so starting gear and entry rewards never lock out
+/// a fresh hero.
+pub(super) fn requirement(d: &ItemDef) -> Option<Requirement> {
+    if d.required_level <= 1 {
+        return None;
+    }
+    match d.class {
+        // Weapon (class 2), excluding miscellaneous tools (subclass 14, e.g. Mining Pick).
+        2 if d.subclass != 14 => Some(Requirement {
+            skill: Skill::Attack,
+            level: d.required_level,
+        }),
+        // Armor and shields (class 4), excluding cosmetic shirts (4) and tabards (19).
+        4 if !matches!(d.inventory_type, 4 | 19) => Some(Requirement {
+            skill: Skill::Defence,
+            level: d.required_level,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether the hero's skills meet `d`'s equipment requirement.
+pub(super) fn meets_requirement(d: &ItemDef, skills: &Skills) -> Result<(), Requirement> {
+    if let Some(req) = requirement(d) {
+        if skills.level(req.skill) < req.level {
+            return Err(req);
+        }
+    }
+    Ok(())
+}
+
+/// A refusal: the `InventoryResult` and, for a skill/level refusal, what it asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Refused {
     pub(super) code: u8,
     pub(super) required_level: Option<u32>,
+    pub(super) required: Option<Requirement>,
 }
 
 impl Refused {
-    fn code(code: u8) -> Self {
+    pub(super) fn code(code: u8) -> Self {
         Self {
             code,
             required_level: None,
+            required: None,
         }
     }
 }
@@ -234,8 +279,8 @@ impl Inventory {
         Ok(change)
     }
 
-    /// Whether `entry` may go in equipment slot `slot` for a hero of `level`.
-    fn fits(defs: &[ItemDef], entry: u32, slot: u8, level: u32) -> Result<(), Refused> {
+    /// Whether `entry` may go in equipment slot `slot` for a hero with `skills`.
+    fn fits(defs: &[ItemDef], entry: u32, slot: u8, skills: &Skills) -> Result<(), Refused> {
         let d = def(defs, entry).ok_or(Refused::code(err::NOT_FOUND))?;
         let slots = slots_for(d.inventory_type);
         if slots.is_empty() {
@@ -244,10 +289,11 @@ impl Inventory {
         if !slots.contains(&slot) {
             return Err(Refused::code(err::WRONG_SLOT));
         }
-        if d.required_level > level {
+        if let Err(req) = meets_requirement(d, skills) {
             return Err(Refused {
                 code: err::LEVEL,
-                required_level: Some(d.required_level),
+                required_level: Some(req.level),
+                required: Some(req),
             });
         }
         Ok(())
@@ -264,7 +310,7 @@ impl Inventory {
         defs: &[ItemDef],
         src: u8,
         dst: u8,
-        level: u32,
+        skills: &Skills,
     ) -> Result<Change, Refused> {
         let valid = |s: u8| is_equip(s) || is_pack(s);
         if !valid(src) || !valid(dst) {
@@ -276,10 +322,10 @@ impl Inventory {
         }
         let there = self.get(dst);
         if is_equip(dst) {
-            Self::fits(defs, moving.entry, dst, level)?;
+            Self::fits(defs, moving.entry, dst, skills)?;
         }
         if let (true, Some(t)) = (is_equip(src), there) {
-            Self::fits(defs, t.entry, src, level)?;
+            Self::fits(defs, t.entry, src, skills)?;
         }
         // Two hands or a hand each: a shield waits for a two-hander to come off, and a two-hander
         // takes the off hand into the pack (vmangos `CanEquipItem`, `EquipItem`).
@@ -358,7 +404,7 @@ impl Inventory {
         &mut self,
         defs: &[ItemDef],
         src: u8,
-        level: u32,
+        skills: &Skills,
     ) -> Result<Change, Refused> {
         let moving = self.get(src).ok_or(Refused::code(err::SLOT_EMPTY))?;
         let slots = slots_for(Self::inventory_type(defs, moving.entry));
@@ -373,7 +419,7 @@ impl Inventory {
             .copied()
             .find(|s| self.get(*s).is_none())
             .unwrap_or(first);
-        self.swap(defs, src, dst, level)
+        self.swap(defs, src, dst, skills)
     }
 
     /// `CMSG_AUTOSTORE_BAG_ITEM` into the backpack: the first free pack slot.
@@ -601,15 +647,35 @@ mod tests {
     const SWORD2: u32 = 7;
 
     fn defs() -> Vec<ItemDef> {
+        let mut sword = item(SWORD, 21, 1);
+        sword.class = 2;
+        let mut greatsword = item(GREATSWORD, 17, 1);
+        greatsword.class = 2;
+        let mut sword2 = item(SWORD2, 13, 1);
+        sword2.class = 2;
         vec![
-            item(SWORD, 21, 1),
+            sword,
             item(SHIELD, 14, 1),
             item(BRACERS, 9, 1),
-            item(GREATSWORD, 17, 1),
+            greatsword,
             item(RING, 11, 1),
             item(JERKY, 0, 20),
-            item(SWORD2, 13, 1),
+            sword2,
         ]
+    }
+
+    fn fresh_skills() -> Skills {
+        Skills::from_save(&super::super::save::SaveFile::default())
+    }
+
+    fn skills_at(skill: Skill, level: u32) -> Skills {
+        let mut s = fresh_skills();
+        let xp = super::super::skills::xp_for_level(level);
+        if xp > 0 {
+            s.add(skill, xp as f32);
+        }
+        assert_eq!(s.level(skill), level);
+        s
     }
 
     #[test]
@@ -646,14 +712,15 @@ mod tests {
     #[test]
     fn auto_equip_wears_it_and_swaps_out_what_was_there() {
         let d = defs();
+        let skills = fresh_skills();
         let mut inv = Inventory::default();
         inv.place(MAIN_HAND, SWORD, 1).unwrap();
         inv.add(&d, SWORD2, 1).unwrap();
-        inv.auto_equip(&d, PACK_FIRST, 1).unwrap();
+        inv.auto_equip(&d, PACK_FIRST, &skills).unwrap();
         assert_eq!(inv.get(MAIN_HAND).unwrap().entry, SWORD2);
         assert_eq!(inv.get(PACK_FIRST).unwrap().entry, SWORD);
         inv.add(&d, BRACERS, 1).unwrap();
-        inv.auto_equip(&d, PACK_FIRST + 1, 1).unwrap();
+        inv.auto_equip(&d, PACK_FIRST + 1, &skills).unwrap();
         assert_eq!(inv.get(8).unwrap().entry, BRACERS);
         assert!(inv.get(PACK_FIRST + 1).is_none());
     }
@@ -661,66 +728,162 @@ mod tests {
     #[test]
     fn items_only_go_where_they_fit() {
         let d = defs();
+        let skills = fresh_skills();
         let mut inv = Inventory::default();
         inv.add(&d, BRACERS, 1).unwrap();
         assert_eq!(
-            inv.swap(&d, PACK_FIRST, 0, 1).unwrap_err().code,
+            inv.swap(&d, PACK_FIRST, 0, &skills).unwrap_err().code,
             err::WRONG_SLOT
         );
         inv.add(&d, JERKY, 1).unwrap();
         assert_eq!(
-            inv.auto_equip(&d, PACK_FIRST + 1, 1).unwrap_err().code,
+            inv.auto_equip(&d, PACK_FIRST + 1, &skills)
+                .unwrap_err()
+                .code,
             err::NOT_EQUIPPABLE
         );
         // Taking off a piece onto a slot holding something that cannot be worn there is refused.
-        inv.swap(&d, PACK_FIRST, 8, 1).unwrap();
+        inv.swap(&d, PACK_FIRST, 8, &skills).unwrap();
         assert_eq!(
-            inv.swap(&d, 8, PACK_FIRST + 1, 1).unwrap_err().code,
+            inv.swap(&d, 8, PACK_FIRST + 1, &skills).unwrap_err().code,
             err::NOT_EQUIPPABLE
         );
         assert_eq!(
-            inv.swap(&d, PACK_FIRST + 5, 8, 1).unwrap_err().code,
+            inv.swap(&d, PACK_FIRST + 5, 8, &skills).unwrap_err().code,
             err::SLOT_EMPTY
         );
     }
 
     #[test]
-    fn a_level_too_low_is_refused_with_the_level() {
+    fn armor_requires_defence_and_weapons_require_attack() {
         let mut d = defs();
+        // Armor (Bracers) requires Defence 5; Weapon (Sword2) requires Attack 6.
         d[2].required_level = 5;
+        d[6].required_level = 6;
         let mut inv = Inventory::default();
         inv.add(&d, BRACERS, 1).unwrap();
-        let e = inv.auto_equip(&d, PACK_FIRST, 4).unwrap_err();
-        assert_eq!((e.code, e.required_level), (err::LEVEL, Some(5)));
-        assert!(inv.auto_equip(&d, PACK_FIRST, 5).is_ok());
+        inv.add(&d, SWORD2, 1).unwrap();
+
+        // High Attack alone does not unlock Defence-gated armor.
+        let high_atk = skills_at(Skill::Attack, 10);
+        let e = inv.auto_equip(&d, PACK_FIRST, &high_atk).unwrap_err();
+        assert_eq!(
+            (e.code, e.required_level, e.required),
+            (
+                err::LEVEL,
+                Some(5),
+                Some(Requirement {
+                    skill: Skill::Defence,
+                    level: 5,
+                }),
+            )
+        );
+        // Reaching Defence 5 unlocks the bracers even when Attack is 1.
+        let def4 = skills_at(Skill::Defence, 4);
+        assert_eq!(
+            inv.auto_equip(&d, PACK_FIRST, &def4).unwrap_err().code,
+            err::LEVEL
+        );
+        let def5 = skills_at(Skill::Defence, 5);
+        assert!(inv.auto_equip(&d, PACK_FIRST, &def5).is_ok());
+
+        // High Defence alone does not unlock Attack-gated weapon.
+        let high_def = skills_at(Skill::Defence, 10);
+        let e = inv.auto_equip(&d, PACK_FIRST + 1, &high_def).unwrap_err();
+        assert_eq!(
+            (e.code, e.required_level, e.required),
+            (
+                err::LEVEL,
+                Some(6),
+                Some(Requirement {
+                    skill: Skill::Attack,
+                    level: 6,
+                }),
+            )
+        );
+        // Attack 6 unlocks the weapon even when combat_level is still below 6.
+        let atk6 = skills_at(Skill::Attack, 6);
+        assert!(atk6.combat_level() < 6);
+        assert!(inv.auto_equip(&d, PACK_FIRST + 1, &atk6).is_ok());
+    }
+
+    #[test]
+    fn tools_shirts_and_level_one_items_have_no_skill_gate() {
+        let mut lvl1_sword = item(10, 21, 1);
+        lvl1_sword.class = 2;
+        lvl1_sword.required_level = 1;
+        assert_eq!(requirement(&lvl1_sword), None);
+
+        let mut pick = item(2901, 21, 1);
+        pick.class = 2;
+        pick.subclass = 14; // Miscellaneous tool
+        pick.required_level = 10;
+        assert_eq!(requirement(&pick), None);
+
+        let mut shirt = item(38, 4, 1);
+        shirt.class = 4;
+        shirt.required_level = 10;
+        assert_eq!(requirement(&shirt), None);
+
+        let mut tabard = item(39, 19, 1);
+        tabard.class = 4;
+        tabard.required_level = 10;
+        assert_eq!(requirement(&tabard), None);
+
+        // Tooltip surfaces the skill requirement and avoids conflicting character-level text.
+        let mut dagger = item(7166, 13, 1);
+        dagger.class = 2;
+        dagger.required_level = 6;
+        let info = dagger.info();
+        assert_eq!(info.required_level, 0);
+        assert_eq!(info.description, "Requires Attack 6");
+    }
+
+    #[test]
+    fn swap_refusal_leaves_both_slots_unchanged() {
+        let mut d = defs();
+        d[6].required_level = 6; // SWORD2 needs Attack 6
+        let mut inv = Inventory::default();
+        inv.place(MAIN_HAND, SWORD, 1).unwrap();
+        inv.add(&d, SWORD2, 1).unwrap();
+        let low = skills_at(Skill::Attack, 3);
+        // Swapping equipped sword onto high-requirement pack weapon must refuse cleanly.
+        assert_eq!(
+            inv.swap(&d, MAIN_HAND, PACK_FIRST, &low).unwrap_err().code,
+            err::LEVEL
+        );
+        assert_eq!(inv.get(MAIN_HAND).unwrap().entry, SWORD);
+        assert_eq!(inv.get(PACK_FIRST).unwrap().entry, SWORD2);
     }
 
     #[test]
     fn rings_take_the_free_finger() {
         let d = defs();
+        let skills = fresh_skills();
         let mut inv = Inventory::default();
         inv.add(&d, RING, 1).unwrap();
         inv.add(&d, RING, 1).unwrap();
-        inv.auto_equip(&d, PACK_FIRST, 1).unwrap();
-        inv.auto_equip(&d, PACK_FIRST + 1, 1).unwrap();
+        inv.auto_equip(&d, PACK_FIRST, &skills).unwrap();
+        inv.auto_equip(&d, PACK_FIRST + 1, &skills).unwrap();
         assert!(inv.get(10).is_some() && inv.get(11).is_some());
     }
 
     #[test]
     fn two_hands_and_a_shield_do_not_mix() {
         let d = defs();
+        let skills = fresh_skills();
         let mut inv = Inventory::default();
         inv.place(MAIN_HAND, SWORD, 1).unwrap();
         inv.place(OFF_HAND, SHIELD, 1).unwrap();
         inv.add(&d, GREATSWORD, 1).unwrap();
         // The greatsword in, the sword back to its slot, the shield to the pack.
-        inv.auto_equip(&d, PACK_FIRST, 1).unwrap();
+        inv.auto_equip(&d, PACK_FIRST, &skills).unwrap();
         assert_eq!(inv.get(MAIN_HAND).unwrap().entry, GREATSWORD);
         assert!(inv.get(OFF_HAND).is_none());
         let shield = inv.items().find(|(_, s)| s.entry == SHIELD).unwrap().0;
         assert!(is_pack(shield));
         assert_eq!(
-            inv.auto_equip(&d, shield, 1).unwrap_err().code,
+            inv.auto_equip(&d, shield, &skills).unwrap_err().code,
             err::TWO_HANDED_EQUIPPED
         );
     }
@@ -728,12 +891,13 @@ mod tests {
     #[test]
     fn stacks_merge_split_and_destroy() {
         let d = defs();
+        let skills = fresh_skills();
         let mut inv = Inventory::default();
         inv.add(&d, JERKY, 10).unwrap();
         let c = inv.split(PACK_FIRST, PACK_FIRST + 3, 4).unwrap();
         assert_eq!(c.created[0].1.count, 4);
         assert_eq!(inv.get(PACK_FIRST).unwrap().count, 6);
-        let c = inv.swap(&d, PACK_FIRST + 3, PACK_FIRST, 1).unwrap();
+        let c = inv.swap(&d, PACK_FIRST + 3, PACK_FIRST, &skills).unwrap();
         assert_eq!(inv.get(PACK_FIRST).unwrap().count, 10);
         assert_eq!(c.destroyed.len(), 1);
         inv.destroy(PACK_FIRST, 3).unwrap();

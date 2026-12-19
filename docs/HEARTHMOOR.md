@@ -116,9 +116,12 @@ dressed from what is worn, as the client dresses any player.
 
 The hero starts in a human warrior's kit (Recruit's Shirt, Pants and Boots, Worn Shortsword, Worn
 Wooden Shield). Each quest after the first gives one piece into the backpack; a quest whose items
-will not fit waits until there is room. What is worn counts in the fight: the main-hand weapon's
-average damage adds to each swing, and armor softens blows as 1.12 does,
-`armor / (armor + 400 + 85 x attacker level)`, on top of Defence's 1% per level (capped at 60%).
+will not fit waits until there is room. Equipment requirements follow the item's `required_level`
+above 1: weapons (excluding miscellaneous tools like the Mining Pick) require that level of Attack,
+and armor and shields (excluding cosmetic shirts and tabards) require that level of Defence. What is
+worn counts in the fight: the main-hand weapon's average damage adds to each swing, and armor
+softens blows as 1.12 does, `armor / (armor + 400 + 85 x attacker level)`, on top of Defence's 1%
+per level (capped at 60%).
 
 `hearthmoor-game/src/stockui.rs` hides the parts of the stock interface that Hearthmoor's own panels replace
 (action bars, unit frames, minimap, chat) and clears the stock bindings on Tab and 1 to 4 for the

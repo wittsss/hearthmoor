@@ -425,22 +425,17 @@ fn apply(
     cmd: &ClientCommand,
     inv: &mut Inventory,
     zone: &Zone,
-    level: u32,
+    skills: &Skills,
 ) -> Option<(Result<Change, Refused>, u64, u64)> {
     let defs = &zone.0.item;
     let own = |bag: u8| bag == BAG_PLAYER;
     let guid_at = |inv: &Inventory, slot: u8| inv.get(slot).map_or(0, |s| s.guid);
-    let foreign = || {
-        Err(Refused {
-            code: inventory::err::NOT_FOUND,
-            required_level: None,
-        })
-    };
+    let foreign = || Err(Refused::code(inventory::err::NOT_FOUND));
     Some(match *cmd {
         ClientCommand::AutoEquipItem { bag_index, slot } => {
             let g = guid_at(inv, slot);
             let r = if own(bag_index) {
-                inv.auto_equip(defs, slot, level)
+                inv.auto_equip(defs, slot, skills)
             } else {
                 foreign()
             };
@@ -448,7 +443,7 @@ fn apply(
         }
         ClientCommand::SwapInvItem { src_slot, dst_slot } => {
             let (g1, g2) = (guid_at(inv, src_slot), guid_at(inv, dst_slot));
-            (inv.swap(defs, src_slot, dst_slot, level), g1, g2)
+            (inv.swap(defs, src_slot, dst_slot, skills), g1, g2)
         }
         ClientCommand::SwapItem {
             dst_bag,
@@ -458,7 +453,7 @@ fn apply(
         } => {
             let (g1, g2) = (guid_at(inv, src_slot), guid_at(inv, dst_slot));
             let r = if own(src_bag) && own(dst_bag) {
-                inv.swap(defs, src_slot, dst_slot, level)
+                inv.swap(defs, src_slot, dst_slot, skills)
             } else {
                 foreign()
             };
@@ -567,7 +562,6 @@ pub(super) fn serve(
             b.inv.items().count()
         );
     }
-    let level = skills.combat_level();
     let mut changed = false;
     for cmd in link.commands.try_iter() {
         match &cmd {
@@ -609,7 +603,7 @@ pub(super) fn serve(
             }
             _ => {}
         }
-        let Some((verdict, g1, g2)) = apply(&cmd, &mut b.inv, &zone, level) else {
+        let Some((verdict, g1, g2)) = apply(&cmd, &mut b.inv, &zone, &skills) else {
             continue;
         };
         match verdict {
@@ -621,6 +615,25 @@ pub(super) fn serve(
             }
             Err(r) => {
                 debug!("hearthmoor: realm refused {cmd:?}: {}", r.code);
+                if let Some(req) = r.required {
+                    let item_name = [g1, g2]
+                        .into_iter()
+                        .filter(|&g| g != 0)
+                        .filter_map(|g| b.inv.slot_of(g).and_then(|s| b.inv.get(s)))
+                        .filter_map(|st| zone.item(st.entry))
+                        .find(|d| inventory::meets_requirement(d, &skills).is_err())
+                        .map(|d| d.name.as_str())
+                        .unwrap_or("that item");
+                    chronicle.say(
+                        format!(
+                            "Cannot wear {item_name}: needs {} {} (you have {}).",
+                            req.skill.name(),
+                            req.level,
+                            skills.level(req.skill),
+                        ),
+                        0xE06A5A,
+                    );
+                }
                 send(SessionEvent::InventoryFailure {
                     reason: r.code,
                     required_level: r.required_level,
@@ -759,6 +772,7 @@ mod tests {
     #[test]
     fn requests_for_other_bags_are_refused() {
         let zone = Zone::load_or_empty();
+        let skills = Skills::from_save(&super::super::save::SaveFile::default());
         let mut inv = starting_kit();
         let (r, g, _) = apply(
             &ClientCommand::SwapItem {
@@ -769,12 +783,12 @@ mod tests {
             },
             &mut inv,
             &zone,
-            1,
+            &skills,
         )
         .unwrap();
         assert_eq!(r.unwrap_err().code, inventory::err::NOT_FOUND);
         assert_eq!(g, inv.get(15).unwrap().guid);
-        assert!(apply(&ClientCommand::AttackStop, &mut inv, &zone, 1).is_none());
+        assert!(apply(&ClientCommand::AttackStop, &mut inv, &zone, &skills).is_none());
     }
 
     #[test]

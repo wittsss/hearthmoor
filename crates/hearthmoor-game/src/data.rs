@@ -188,6 +188,17 @@ impl ItemDef {
         } else {
             Vec::new()
         };
+        let req = super::inventory::requirement(self);
+        let description = match (self.description.as_str(), req) {
+            ("", Some(r)) => format!("Requires {} {}", r.skill.name(), r.level),
+            (d, Some(r)) => format!("{d}\nRequires {} {}", r.skill.name(), r.level),
+            (d, None) => d.to_string(),
+        };
+        let required_level = if req.is_some() {
+            0
+        } else {
+            self.required_level
+        };
         benilla_protocol::ItemInfo {
             class: self.class,
             subclass: self.subclass,
@@ -201,7 +212,7 @@ impl ItemDef {
             allowable_class: -1,
             allowable_race: -1,
             item_level: self.item_level,
-            required_level: self.required_level,
+            required_level,
             required_skill: 0,
             required_skill_rank: 0,
             required_spell: 0,
@@ -226,7 +237,7 @@ impl ItemDef {
             spell_charges_0: 0,
             use_spell: None,
             bonding: self.bonding,
-            description: self.description.clone(),
+            description,
             page_text: 0,
             language_id: 0,
             page_material: 0,
