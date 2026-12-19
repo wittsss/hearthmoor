@@ -47,7 +47,7 @@ corrupt).
 | Wheel, Q/E, middle-drag | Zoom, turn the camera |
 | B | The bags (the stock WoW backpack) |
 | C | The character window (the stock paper doll) |
-| K | Open/close the crafting panel (lists only recipes usable where you stand: Alchemy anywhere, plus Forge/Anvil when beside them) |
+| K | Open/close the crafting panel (lists only recipes usable where you stand: Alchemy anywhere, plus Forge/Anvil when beside them; the Anvil also has a Repair tab that mends worn gear with bars) |
 | Right-click an item in the bags | Wear it (or take it off, from the character window), or use a potion or elixir (with no vendor window open) |
 | Drag an item out of the bags | Destroy it |
 | F12 | Save a bug report (`benilla-config/hearthmoor/bug-reports/`) |
@@ -231,6 +231,23 @@ price: points lost × the item level's cost for its weapon or armor type (`Durab
 quality's multiplier (`DurabilityQuality.dbc`). If the purse cannot pay the whole bill, nothing is
 mended.
 
+A Blacksmith has a second road, with no money in it. At an Anvil the crafting panel (`K`, or click
+the Anvil) has a **Repair** tab listing each *worn* item that has lost durability, with the bars it
+takes, the Blacksmithing level it asks, and a button per item plus one to repair all. The rules
+are data in `content/repair.toml`:
+
+- **Bars.** The vanilla repair price above (what the armorer would charge) divided by
+  `copper_per_bar` (20), rounded up, at least 1 bar. The bar is a Copper Bar.
+- **Gate.** Blacksmithing level `ceil(item level / 2)`, at least 1, plus an extra by kind:
+  weapons +1, shields +1, mail +1, plate +2; cloth, leather and anything else +0. Repair all
+  mends what the hero's level allows and names the rest; one refused item changes nothing.
+- **XP.** 8 Blacksmithing XP for every bar spent (smithing pays 16-21 a bar, so it stays the way
+  to level).
+- All or nothing: with too few bars for the whole request nothing is mended and no bar is spent.
+  The purse is untouched. The item comes back to full durability, as at the armorer.
+
+The armorer is unchanged.
+
 ## Test switches
 
 `hearthmoor-game/src/devrun.rs` drives unattended runs:
@@ -247,7 +264,9 @@ mended.
   from Brother Danil when it has herbs for a brew, brews potions and elixirs anywhere (healing
   potions first, keeping 2 in the pack, then elixirs), drinks a healing potion below 40% health in
   quest fights and an elixir before a named or elite fight, wears what it may through the stock bag,
-  and sells the spare pieces. With the quest bot it goes out only between that bot's steps, and
+  and sells the spare pieces. After a death it walks to the Anvil and mends the worn gear with
+  bars when it has them and the Blacksmithing level (`bot: craft: anvil repair: ...` says the
+  pieces, bars and XP; this errand comes before brewing and before buying the pick). With the quest bot it goes out only between that bot's steps, and
   gives an errand up when something chases the hero. The log has `bot: craft: ...` lines per errand
   and `bot: milestone Mining 5 at ...` (also Mining 10, Blacksmithing 5 and 10, Herbalism 5 and 10,
   Alchemy 5 and 10).
