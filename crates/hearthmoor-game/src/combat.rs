@@ -538,7 +538,8 @@ pub(super) fn hero_attacks(
     }
     let (dmg, crit) = roll(
         &mut rng,
-        swing_damage(skills.level(Skill::Strength), worn.weapon()),
+        swing_damage(skills.level(Skill::Strength), worn.weapon())
+            * state.effects.damage_dealt_mult(),
     );
     fx.melee_swing(hero_e, hero_guid.0, e, c_guid.0, dmg, crit);
     let landed = dmg.min(c.hp);
@@ -674,7 +675,8 @@ pub(super) fn cast_abilities(
             }
             match def.hit_damage(swing, level) {
                 Some(base) => {
-                    let (dmg, crit) = roll(&mut rng, base * mult);
+                    let (dmg, crit) =
+                        roll(&mut rng, base * mult * state.effects.damage_dealt_mult());
                     fx.damage(e, dmg, crit);
                     flash(&mut commands, e, time.elapsed_secs());
                     dealt += dmg.min(c.hp);
@@ -788,7 +790,10 @@ pub(super) fn creature_attacks(
             fx.avoid(hero_e, "Block");
         } else {
             let (raw, crit) = roll(&mut rng, c.damage);
-            let dmg = (raw * (1.0 - mitigation(defence, armor, c.level))).max(1.0);
+            let dmg = (raw
+                * (1.0 - mitigation(defence, armor, c.level))
+                * state.effects.damage_taken_mult())
+            .max(1.0);
             state.hp -= dmg;
             fx.melee_swing(e, c_guid.0, hero_e, hero_guid.0, dmg, crit);
             // Over the link the number waits for the impact ([`land_swings`]).

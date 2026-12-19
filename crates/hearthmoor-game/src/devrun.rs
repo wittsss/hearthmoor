@@ -1,6 +1,7 @@
 //! Switches for a run nobody plays, to check the game from its log and its pictures:
 //!
-//! - `HEARTHMOOR_AUTOFIGHT=1` engages the nearest creature whenever the hero stands idle.
+//! - `HEARTHMOOR_AUTOFIGHT=1` engages the nearest creature whenever the hero stands idle, and
+//!   drinks a carried healing potion below 40% health.
 //! - `HEARTHMOOR_AUTOQUEST=1` plays the quests: talks, accepts, fights what each objective asks,
 //!   rests when hurt, hands in. `HEARTHMOOR_EXIT_WHEN_DONE=1` quits once every quest is done.
 //! - `HEARTHMOOR_AUTOCRAFT=1` plays the trades, alone or with `HEARTHMOOR_AUTOQUEST=1`: buys a Mining
@@ -25,6 +26,8 @@
 //! - `HEARTHMOOR_DIE_AT=<s>[,<s>...]` drops the hero's health to nothing once at each of those
 //!   real seconds in (`40,70,100` kills three times; a single number kills once).
 //! - `HEARTHMOOR_OPEN=1` opens the stock bags and character window ten seconds in.
+//! - `HEARTHMOOR_GIVE=<key>:<count>[,...]` adds items to the hero's backpack once the world is up
+//!   (for example `minor_healing_potion:2,elixir_of_lions_strength:1`).
 //! - `HEARTHMOOR_KIT=warrior|rogue` (default `warrior`) sets the hero's kit once the world is up,
 //!   through the Skills panel's own swap (`HeroState::switch_kit`). The quest bot plays the kit's
 //!   abilities from their data and swaps out of combat to another kit only while an open `use`
@@ -137,6 +140,30 @@ pub(super) fn plugin(app: &mut App) {
     }
     if env_on("HEARTHMOOR_OPEN") {
         app.add_systems(Update, open_windows);
+    }
+    if let Ok(spec) = std::env::var("HEARTHMOOR_GIVE") {
+        let items = parse_give(&spec);
+        if !items.is_empty() {
+            app.add_systems(
+                Update,
+                move |loading: Res<benilla_app::host::LoadingScreen>,
+                      link: Option<Res<OfflineLink>>,
+                      zone: Res<Zone>,
+                      mut b: ResMut<Belongings>,
+                      hero: Query<(), With<Hero>>,
+                      mut done: Local<bool>| {
+                    give_items(
+                        &items,
+                        &loading,
+                        link.as_deref(),
+                        &zone,
+                        &mut b,
+                        &hero,
+                        &mut done,
+                    );
+                },
+            );
+        }
     }
     if env_on("HEARTHMOOR_TOUR") {
         app.add_systems(Update, tour.after(after_input));
@@ -274,15 +301,113 @@ fn deadline(time: Res<Time<Real>>, mut exit: MessageWriter<AppExit>) {
     }
 }
 
-/// With no fight and nowhere to go, engage the nearest live creature.
+/// Parses `HEARTHMOOR_GIVE=<key>:<count>[,...]`.
+fn parse_give(spec: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (key, count) = match part.split_once(':') {
+            Some((k, c)) => match c.trim().parse::<u32>() {
+                Ok(n) if n > 0 => (k.trim(), n),
+                _ => {
+                    warn!("hearthmoor: HEARTHMOOR_GIVE skipping invalid entry {part:?}");
+                    continue;
+                }
+            },
+            None => (part, 1),
+        };
+        if !key.is_empty() {
+            out.push((key.to_string(), count));
+        }
+    }
+    out
+}
+
+fn resolve_give_entry(key: &str) -> Option<u32> {
+    super::consume::book()
+        .client_item_id(key)
+        .or_else(|| craft::book().item_entry(key))
+        .or_else(|| key.parse::<u32>().ok())
+}
+
+/// Gives `HEARTHMOOR_GIVE` items to the hero once the world is up.
+fn give_items(
+    items: &[(String, u32)],
+    loading: &benilla_app::host::LoadingScreen,
+    link: Option<&OfflineLink>,
+    zone: &Zone,
+    b: &mut Belongings,
+    hero: &Query<(), With<Hero>>,
+    done: &mut bool,
+) {
+    if *done || loading.covering() || hero.is_empty() {
+        return;
+    }
+    *done = true;
+    let mut changed = false;
+    for (key, count) in items {
+        let Some(entry) = resolve_give_entry(key) else {
+            warn!("hearthmoor: HEARTHMOOR_GIVE unknown item key {key:?}");
+            continue;
+        };
+        match b.inv.add(&zone.0.item, entry, *count) {
+            Ok(change) => {
+                if let Some(link) = link {
+                    for ev in super::realm::change_events(&change, b, zone) {
+                        let _ = link.events.send(ev);
+                    }
+                }
+                changed = true;
+                info!("hearthmoor: HEARTHMOOR_GIVE gave {count}x {key} (entry {entry})");
+            }
+            Err(r) => {
+                warn!(
+                    "hearthmoor: HEARTHMOOR_GIVE could not add {count}x {key} (entry {entry}): code {}",
+                    r.code
+                );
+            }
+        }
+    }
+    if changed {
+        b.dirty = true;
+        b.rev += 1;
+    }
+}
+
+/// With no fight and nowhere to go, engage the nearest live creature; drink a healing potion
+/// below 40% health when one is carried and off cooldown.
+#[allow(clippy::too_many_arguments)]
 fn autofight(
     state: Res<HeroState>,
     order: Res<MoveOrder>,
     mut target: ResMut<Target>,
+    b: Res<Belongings>,
+    cooldowns: Res<super::consume::ConsumeCooldowns>,
+    mut use_reqs: ResMut<super::consume::ConsumeRequests>,
     hero: Query<&Transform, With<Hero>>,
     creatures: Query<(Entity, &Transform, &Creature), Without<Hero>>,
 ) {
-    if state.dead() || target.attacking || order.0.is_some() {
+    if state.dead() {
+        return;
+    }
+    if state.max_hp > 0.0 && state.hp / state.max_hp < 0.40 && use_reqs.0.is_empty() {
+        if let Some(slot) = super::consume::find_ready_heal_slot(&b.inv, &cooldowns) {
+            info!(
+                "bot: autofight drinking potion in slot {slot} at {:.0}/{:.0} hp",
+                state.hp, state.max_hp
+            );
+            use_reqs.0.push(ClientCommand::UseItem {
+                bag_index: super::inventory::BAG_PLAYER,
+                slot,
+                spell_index: 0,
+                target: benilla_protocol::messages::UseItemTarget::SelfImplicit,
+            });
+        }
+    }
+    if target.attacking || order.0.is_some() {
         return;
     }
     let Ok(me) = hero.single() else { return };
@@ -3857,5 +3982,19 @@ stackable = 1
         assert_eq!(parse_kit(Some(" Rogue ")), "rogue");
         assert_eq!(parse_kit(Some("warrior")), "warrior");
         assert_eq!(parse_kit(Some("mage")), abilities::HERO_KIT);
+    }
+
+    #[test]
+    fn give_switch_parses_pairs_and_resolves_consumable_keys() {
+        assert_eq!(
+            parse_give("minor_healing_potion:2, elixir_of_lions_strength:1, bad:0"),
+            vec![
+                ("minor_healing_potion".into(), 2),
+                ("elixir_of_lions_strength".into(), 1),
+            ]
+        );
+        assert_eq!(resolve_give_entry("minor_healing_potion"), Some(118));
+        assert_eq!(resolve_give_entry("elixir_of_lions_strength"), Some(2454));
+        assert_eq!(resolve_give_entry("elixir_of_minor_defense"), Some(5997));
     }
 }

@@ -453,6 +453,17 @@ impl Inventory {
         Ok(change)
     }
 
+    /// Consumes one item from a backpack slot (`PACK_FIRST..SLOTS`), returning its entry and the
+    /// object changes to stream back to the client.
+    pub(super) fn consume_one(&mut self, slot: u8) -> Result<(u32, Change), Refused> {
+        if !is_pack(slot) {
+            return Err(Refused::code(err::WRONG_SLOT));
+        }
+        let st = self.get(slot).ok_or(Refused::code(err::SLOT_EMPTY))?;
+        let change = self.destroy(slot, 1)?;
+        Ok((st.entry, change))
+    }
+
     /// `CMSG_SPLIT_ITEM` within the player array: part of a stack onto an empty slot.
     pub(super) fn split(&mut self, src: u8, dst: u8, count: u32) -> Result<Change, Refused> {
         let st = self.get(src).ok_or(Refused::code(err::SLOT_EMPTY))?;

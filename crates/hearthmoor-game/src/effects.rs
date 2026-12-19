@@ -1,5 +1,6 @@
-//! Effects: timed conditions on a unit that abilities set up and pay off. Dazed, Bleeding and
-//! Sundered sit on creatures ([`Afflictions`]); Opening sits on the hero (`HeroState::effects`).
+//! Effects: timed conditions on a unit that abilities and consumables set up and pay off.
+//! Dazed, Bleeding and Sundered sit on creatures ([`Afflictions`]); Opening and elixir buffs
+//! (Might, Fortified) sit on the hero (`HeroState::effects`).
 
 use std::collections::HashMap;
 
@@ -18,6 +19,8 @@ pub(super) const SUNDER_MAX: u8 = 5;
 pub(super) const SUNDER_ARMOR_PER_STACK: f32 = 0.1;
 /// Opening: the window after a dodge or a block.
 pub(super) const OPENING_S: f32 = 4.0;
+/// Fallback duration for elixir buffs when applied without an explicit duration.
+const BUFF_DEFAULT_S: f32 = 300.0;
 
 const EPS: f32 = 1e-3;
 
@@ -32,6 +35,10 @@ pub(super) enum Effect {
     Sundered,
     /// A dodge or a block just happened: the window an answering ability needs.
     Opening,
+    /// Battle elixir: increases melee and ability damage dealt.
+    Might,
+    /// Guardian elixir: reduces damage taken.
+    Fortified,
 }
 
 impl Effect {
@@ -41,6 +48,8 @@ impl Effect {
             Effect::Bleeding => "Bleeding",
             Effect::Sundered => "Sundered",
             Effect::Opening => "Opening",
+            Effect::Might => "Might",
+            Effect::Fortified => "Fortified",
         }
     }
 
@@ -50,6 +59,7 @@ impl Effect {
             Effect::Bleeding => BLEED_S,
             Effect::Sundered => SUNDER_S,
             Effect::Opening => OPENING_S,
+            Effect::Might | Effect::Fortified => BUFF_DEFAULT_S,
         }
     }
 
@@ -67,9 +77,13 @@ struct Active {
     left: f32,
     stacks: u8,
     /// Bleeding: the damage a full [`BLEED_S`] deals.
+    /// Might / Fortified: the fractional damage modifier (e.g. `0.10` for ±10%).
     power: f32,
     /// Bleeding: seconds to the next tick.
     tick_t: f32,
+    /// Optional exclusivity group (e.g. `"battle_elixir"`, `"guardian_elixir"`): applying a new
+    /// buff in the same group replaces any earlier buff in that group.
+    group: Option<String>,
 }
 
 /// What is on one unit.
@@ -119,7 +133,34 @@ impl Effects {
             stacks: 1,
             power,
             tick_t: BLEED_TICK_S,
+            group: None,
         });
+    }
+
+    /// Sets a timed buff in `group` (`"battle_elixir"`, `"guardian_elixir"`, ...). Any existing
+    /// buff in the same `group` (or of the same [`Effect`]) is replaced.
+    pub(super) fn apply_buff(&mut self, e: Effect, group: &str, duration_secs: f32, amount: f32) {
+        self.active
+            .retain(|a| a.effect != e && a.group.as_deref() != Some(group));
+        if duration_secs <= EPS {
+            return;
+        }
+        self.active.push(Active {
+            effect: e,
+            left: duration_secs,
+            stacks: 1,
+            power: amount,
+            tick_t: 0.0,
+            group: Some(group.to_string()),
+        });
+    }
+
+    /// Active grouped buffs (such as elixirs) with their remaining seconds, in application order.
+    pub(super) fn buffs(&self) -> impl Iterator<Item = (Effect, f32)> + '_ {
+        self.active
+            .iter()
+            .filter(|a| a.group.is_some())
+            .map(|a| (a.effect, a.left))
     }
 
     /// Adds `secs` to `e` when it is on the unit; whether it was.
@@ -175,6 +216,17 @@ impl Effects {
     #[allow(dead_code)] // Sundered is defined ahead of the ability that sets it
     pub(super) fn armor(&self) -> f32 {
         1.0 - SUNDER_ARMOR_PER_STACK * f32::from(self.stacks(Effect::Sundered))
+    }
+
+    /// Multiplier on melee and ability damage dealt (`1.0` without Might; `1.10` with +10% Might).
+    pub(super) fn damage_dealt_mult(&self) -> f32 {
+        self.find(Effect::Might).map_or(1.0, |a| 1.0 + a.power)
+    }
+
+    /// Multiplier on damage taken (`1.0` without Fortified; `0.90` with -10% Fortified).
+    pub(super) fn damage_taken_mult(&self) -> f32 {
+        self.find(Effect::Fortified)
+            .map_or(1.0, |a| (1.0 - a.power).max(0.0))
     }
 }
 
@@ -331,5 +383,40 @@ mod tests {
         assert_eq!(a.speed(free), 1.0);
         a.tick(DAZE_S + 1.0);
         assert_eq!(a.speed(dazed), 1.0);
+    }
+
+    #[test]
+    fn buffs_replace_within_group_and_modify_damage_by_exact_amount() {
+        let mut fx = Effects::default();
+        assert_eq!(fx.damage_dealt_mult(), 1.0);
+        assert_eq!(fx.damage_taken_mult(), 1.0);
+
+        fx.apply_buff(Effect::Might, "battle_elixir", 300.0, 0.10);
+        fx.apply_buff(Effect::Fortified, "guardian_elixir", 300.0, 0.10);
+        assert!((fx.damage_dealt_mult() - 1.10).abs() < 1e-6);
+        assert!((fx.damage_taken_mult() - 0.90).abs() < 1e-6);
+        assert_eq!(fx.buffs().count(), 2);
+
+        // A new buff in the same group replaces the old one, leaving other groups intact.
+        fx.tick(100.0);
+        assert!((fx.left(Effect::Might) - 200.0).abs() < 1e-4);
+        fx.apply_buff(Effect::Might, "battle_elixir", 300.0, 0.15);
+        assert!((fx.left(Effect::Might) - 300.0).abs() < 1e-4);
+        assert!((fx.damage_dealt_mult() - 1.15).abs() < 1e-6);
+        assert!((fx.left(Effect::Fortified) - 200.0).abs() < 1e-4);
+        assert_eq!(fx.buffs().count(), 2);
+
+        // Even a different Effect variant in the same group replaces the earlier group member.
+        fx.apply_buff(Effect::Fortified, "battle_elixir", 120.0, 0.20);
+        assert!(!fx.has(Effect::Might));
+        assert_eq!(fx.buffs().count(), 1);
+        assert!((fx.left(Effect::Fortified) - 120.0).abs() < 1e-4);
+        assert!((fx.damage_taken_mult() - 0.80).abs() < 1e-6);
+
+        // Buffs expire when their duration elapses.
+        fx.tick(121.0);
+        assert!(fx.is_empty());
+        assert_eq!(fx.damage_dealt_mult(), 1.0);
+        assert_eq!(fx.damage_taken_mult(), 1.0);
     }
 }

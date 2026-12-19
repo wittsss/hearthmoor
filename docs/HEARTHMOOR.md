@@ -47,7 +47,7 @@ corrupt).
 | Wheel, Q/E, middle-drag | Zoom, turn the camera |
 | B | The bags (the stock WoW backpack) |
 | C | The character window (the stock paper doll) |
-| Right-click an item in the bags | Wear it (or take it off, from the character window) |
+| Right-click an item in the bags | Wear it (or take it off, from the character window), or use a potion or elixir (with no vendor window open) |
 | Drag an item out of the bags | Destroy it |
 | F12 | Save a bug report (`benilla-config/hearthmoor/bug-reports/`) |
 | F1 *(dev builds only)* | Open the developer note chat: captures the frame first, then saves a `.png` + `.json` pair under `.devnotes/` (`devchat.rs`) |
@@ -136,6 +136,25 @@ session. A save from before items gets the starting kit and the items of the que
 McBride and Llane stand indoors in the database. The content moves them outdoors
 (`npc_place`), because the camera cannot see under the abbey roof.
 
+### Using items
+
+Right-clicking a consumable in the stock backpack (when no vendor window is open) uses one from
+the stack (`consume.rs`, answering `ClientCommand::UseItem`). As with abilities, nothing drinks on
+its own; every use is triggered by the player. Consumables are data-driven in
+`content/consumables.toml`, with 1.12.1 item and spell ids kept in its `[client]` adapter tables:
+
+| Item | Group | Effect | Cooldown |
+| --- | --- | --- | --- |
+| Minor Healing Potion (`minor_healing_potion`) | `potion` | Restores 70–90 health instantly (clamped at max health) | 60 s |
+| Elixir of Lion's Strength (`elixir_of_lions_strength`) | `battle_elixir` | **Might**: +10% melee and ability damage for 300 s | — |
+| Elixir of Minor Defense (`elixir_of_minor_defense`) | `guardian_elixir` | **Fortified**: -10% damage taken for 300 s | — |
+
+Using a potion while its group is on cooldown refuses the use with a chronicle line without
+consuming the stack. Buffs live on the hero in `effects.rs`; drinking a new elixir replaces any
+earlier buff in the same group while leaving other groups intact. Using an item shows floating text
+over the hero, adds a chronicle line, and lists active buffs with their remaining time under the
+health bar.
+
 ### Mining and Blacksmithing
 
 Copper Veins (`content/nodes.toml`) are mined with a Mining Pick (Brother Danil sells it for 81
@@ -205,7 +224,10 @@ mended.
 - `HEARTHMOOR_MAX_S=<s>` quits after that many seconds.
 - `HEARTHMOOR_DIE_AT=40,70,100` drops the hero dead at each of those real seconds in; with
   `HEARTHMOOR_AUTOQUEST` the log shows `bot: gear [...] purse ...` after each death and repair.
-- `HEARTHMOOR_AUTOFIGHT=1` fights whatever is nearest.
+- `HEARTHMOOR_AUTOFIGHT=1` fights whatever is nearest, and drinks a carried healing potion below
+  40% health.
+- `HEARTHMOOR_GIVE=<key>:<count>[,...]` gives items into the backpack once the world is up (for
+  example `HEARTHMOOR_GIVE=minor_healing_potion:2,elixir_of_lions_strength:1`).
 - `HEARTHMOOR_OPEN=1` opens the bags and the character window ten seconds in.
 - `HEARTHMOOR_KIT=warrior|rogue` (default `warrior`) sets the hero's kit once the world is up, through
   the Skills panel's own swap (`HeroState::switch_kit`); the log says `hearthmoor: hero kit <id>`.
