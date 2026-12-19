@@ -13,6 +13,7 @@ mod abilities;
 mod bugreport;
 mod camera;
 mod combat;
+mod consume;
 mod craft;
 mod creatures;
 mod data;
@@ -98,6 +99,8 @@ impl Plugin for HearthmoorPlugin {
             .init_resource::<loot::Looting>()
             .init_resource::<vendor::VendorRequests>()
             .init_resource::<vendor::Shop>()
+            .init_resource::<consume::ConsumeRequests>()
+            .init_resource::<consume::ConsumeCooldowns>()
             .init_resource::<combat::HeroState>()
             .insert_resource(save.style())
             .init_resource::<effects::Afflictions>()
@@ -125,7 +128,14 @@ impl Plugin for HearthmoorPlugin {
         app.add_plugins(devchat::plugin);
         app.add_systems(
             Startup,
-            (ui::setup, dialog::setup, craft::setup, guide::setup).chain(),
+            (
+                ui::setup,
+                consume::setup_hud,
+                dialog::setup,
+                craft::setup,
+                guide::setup,
+            )
+                .chain(),
         )
         .add_systems(Update, daylight)
         .add_systems(
@@ -174,7 +184,7 @@ impl Plugin for HearthmoorPlugin {
                 combat::creature_attacks,
                 loot::roll_deaths,
                 loot::serve_loot,
-                vendor::serve_shop,
+                (vendor::serve_shop, consume::serve_consumables).chain(),
                 combat::reap,
                 combat::hero_vitals,
                 durability::wear_on_death,
@@ -199,6 +209,7 @@ impl Plugin for HearthmoorPlugin {
                 dialog::dialog_actions,
                 ui::refresh_skills,
                 ui::refresh_bar,
+                consume::refresh_hud,
                 ui::refresh_target,
                 ui::refresh_chronicle,
                 dialog::draw_dialog,

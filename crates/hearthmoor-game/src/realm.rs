@@ -517,9 +517,10 @@ pub(super) fn serve(
     mut quests: ResMut<Quests>,
     mut paid: Local<Option<(u32, std::collections::BTreeSet<String>)>>,
     mut chronicle: ResMut<Chronicle>,
-    (mut loot, mut shop): (
+    (mut loot, mut shop, mut consume): (
         ResMut<super::loot::LootRequests>,
         ResMut<super::vendor::VendorRequests>,
+        ResMut<super::consume::ConsumeRequests>,
     ),
 ) {
     let Some(link) = link else {
@@ -568,7 +569,11 @@ pub(super) fn serve(
             ClientCommand::ItemQuery { entry, .. } => {
                 send(SessionEvent::ItemTemplate {
                     entry: *entry,
-                    info: zone.item(*entry).map(|d| Box::new(d.info())),
+                    info: zone.item(*entry).map(|d| {
+                        let mut info = d.info();
+                        super::consume::enrich_item_info(*entry, &mut info);
+                        Box::new(info)
+                    }),
                 });
                 continue;
             }
@@ -599,6 +604,10 @@ pub(super) fn serve(
             | ClientCommand::SellItem { .. }
             | ClientCommand::RepairItem { .. } => {
                 shop.0.push(cmd.clone());
+                continue;
+            }
+            ClientCommand::UseItem { .. } => {
+                consume.0.push(cmd.clone());
                 continue;
             }
             _ => {}
