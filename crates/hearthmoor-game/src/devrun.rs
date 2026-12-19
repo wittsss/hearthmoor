@@ -10,7 +10,9 @@
 //!   ore at the Forge and smiths the best recipe it knows at the Anvil (the panel's own
 //!   `craft::craft_recipe`), buys Empty Vials from Brother Danil when it has herbs for a brew,
 //!   brews potions and elixirs anywhere (healing potions first, keeping 2 in the pack, then
-//!   elixirs), wears what it may through the stock bag, and sells the spares. In quest fights it
+//!   elixirs), mends worn gear at the Anvil with bars when it has them and the Blacksmithing
+//!   level (`craft::repair_at_anvil`; after a death), wears what it may through the stock bag,
+//!   and sells the spares. In quest fights it
 //!   drinks a healing potion below 40% health and uses an elixir before a named or elite fight.
 //!   With the quest bot it takes a detour only in the gaps between the quest bot's own steps.
 //!   Milestones (`Mining 5`, `Blacksmithing 10`, `Herbalism 5`, `Alchemy 5`, ...) are logged with
@@ -1665,6 +1667,8 @@ enum CraftStep {
     Sell,
     /// Smith the best recipe at the Anvil.
     Smith,
+    /// Mend the worn gear at the Anvil with bars (after a death), when the bars and the skill allow.
+    Repair,
     /// Smelt ore at the Forge.
     Smelt,
     /// Gather the nearest usable node (vein or herb).
@@ -1703,6 +1707,8 @@ struct CraftView {
     bars: u32,
     /// A recipe the bars and the level allow.
     smithable: bool,
+    /// Worn gear needs mending and the bars and the Blacksmithing level allow it at the Anvil.
+    repairable: bool,
     free_slots: usize,
     /// The zone has a Forge and an Anvil.
     stations: bool,
@@ -1718,6 +1724,9 @@ struct CraftView {
 /// then selling spares, then buying Empty Vials when herbs await brewing, then the stations once
 /// the load is worth the walk (or the hero stands by them), then the nearest vein or herb.
 fn choose_step(v: &CraftView) -> CraftStep {
+    if v.stations && v.repairable {
+        return CraftStep::Repair;
+    }
     if !v.has_pick {
         if v.pick_vendor && v.money >= v.pick_price {
             return CraftStep::BuyPick;
@@ -2193,6 +2202,7 @@ struct CraftCx<'w, 's> {
     cooldowns: Res<'w, super::consume::ConsumeCooldowns>,
     use_reqs: ResMut<'w, super::consume::ConsumeRequests>,
     craft_events: MessageWriter<'w, CraftEvent>,
+    tables: Option<Res<'w, RepairTables>>,
     gather_events: MessageReader<'w, 's, GatherEvent>,
     hero: Query<'w, 's, (Entity, &'static Transform), With<Hero>>,
     nodes: Query<'w, 's, (Entity, &'static Transform, &'static GatherNode), Without<Hero>>,
@@ -2420,6 +2430,13 @@ fn craft_view(cx: &CraftCx, craft: &CraftBot, has_pick: bool, pick: u32, me: Vec
         ore,
         bars,
         smithable: best_smith(book, &cx.known, smith_level, bars).is_some(),
+        repairable: super::durability::anvil_ready(
+            super::durability::rules(),
+            cx.tables.as_deref(),
+            &cx.zone,
+            inv,
+            smith_level,
+        ),
         free_slots: (PACK_FIRST..SLOTS as u8)
             .filter(|s| inv.get(*s).is_none())
             .count(),
@@ -2553,7 +2570,7 @@ fn begin_errand(
             };
             errand.target = Some(nearest_node(cx, craft, me, reach, now, None)?.0);
         }
-        CraftStep::Smelt | CraftStep::Smith => {
+        CraftStep::Smelt | CraftStep::Smith | CraftStep::Repair => {
             let kind = if step == CraftStep::Smelt {
                 gather::StationKind::Forge
             } else {
@@ -2609,7 +2626,10 @@ fn end_errand(cx: &mut CraftCx, craft: &mut CraftBot, bot: &mut Bot, gave_up: Op
     if cx.talk.0.is_some() && errand.step != CraftStep::Gather {
         cx.talk.0 = None;
     }
-    if matches!(errand.step, CraftStep::Smelt | CraftStep::Smith) {
+    if matches!(
+        errand.step,
+        CraftStep::Smelt | CraftStep::Smith | CraftStep::Repair
+    ) {
         cx.panel.close();
     }
     if let Some(why) = gave_up {
@@ -2691,7 +2711,7 @@ fn run_errand(
             }
             Progress::Active
         }
-        CraftStep::Smelt | CraftStep::Smith => {
+        CraftStep::Smelt | CraftStep::Smith | CraftStep::Repair => {
             let (kind, gkind) = if e.step == CraftStep::Smelt {
                 (craft::StationKind::Forge, gather::StationKind::Forge)
             } else {
@@ -2715,6 +2735,36 @@ fn run_errand(
                     cx.gather.click_station(station);
                 }
                 return Progress::Active;
+            }
+            // At the Anvil: mend the worn gear through the panel's own path, once.
+            if e.step == CraftStep::Repair {
+                let before = cx.skills.xp_exact(Skill::Blacksmithing);
+                let done = craft::repair_at_anvil(
+                    cx.link.as_deref(),
+                    cx.tables.as_deref(),
+                    &cx.zone,
+                    &cx.skills,
+                    &mut cx.belongings,
+                    &mut cx.chronicle,
+                    &mut cx.craft_events,
+                    None,
+                );
+                return match done {
+                    Some(d) => {
+                        let left = craft::book()
+                            .item_entry(&super::durability::rules().bar)
+                            .map_or(0, |e| craft::pack_count(&cx.belongings.inv, e));
+                        info!(
+                            "bot: craft: anvil repair: {} pieces for {} bars ({left} left), Blacksmithing XP {before:.1} -> {:.1} (+{:.1} awarded)",
+                            d.mended.len(),
+                            d.bars,
+                            before + f64::from(d.xp),
+                            d.xp
+                        );
+                        Progress::Done
+                    }
+                    None => Progress::Abort("the repair was refused"),
+                };
             }
             // At the station: one craft a frame through the panel's own path.
             let book = craft::book();
@@ -4350,6 +4400,25 @@ stackable = 5
             stations: true,
             ..default()
         }
+    }
+
+    #[test]
+    fn worn_gear_the_bars_and_skill_can_mend_sends_the_craft_bot_to_the_anvil() {
+        let mut v = CraftView {
+            repairable: true,
+            brewable: true,
+            ..base_view()
+        };
+        // Mending comes before brewing, and before the pick is bought: it needs no pick.
+        assert_eq!(choose_step(&v), CraftStep::Repair);
+        v.has_pick = false;
+        assert_eq!(choose_step(&v), CraftStep::Repair);
+        v.has_pick = true;
+        v.stations = false;
+        assert_eq!(choose_step(&v), CraftStep::Brew);
+        v.stations = true;
+        v.repairable = false;
+        assert_eq!(choose_step(&v), CraftStep::Brew);
     }
 
     #[test]

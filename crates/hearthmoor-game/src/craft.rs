@@ -9,11 +9,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
-use benilla_app::host::OfflineLink;
+use benilla_app::host::{OfflineLink, RepairTables};
 use bevy::prelude::*;
 use serde::Deserialize;
 
 use super::data::{ItemDef, Zone};
+use super::durability::{self, AnvilRefusal};
 use super::gather::{self, CraftingStation, GatherEvent, StationClicked};
 use super::hero::Hero;
 use super::inventory::{Change, Inventory, PACK_FIRST};
@@ -441,7 +442,7 @@ pub(super) fn has_pack_room(
 }
 
 /// Removes `count` of `entry` from backpack slots, returning the resulting [`Change`].
-fn consume_from_pack(inv: &mut Inventory, entry: u32, mut count: u32) -> Change {
+pub(super) fn consume_from_pack(inv: &mut Inventory, entry: u32, mut count: u32) -> Change {
     let mut merged = Change::default();
     let slots: Vec<(u8, u32)> = inv
         .items()
@@ -593,14 +594,27 @@ fn active_tab(
 pub(super) struct CraftPanel {
     pub(super) open: bool,
     pub(super) station: Option<StationKind>,
+    /// Showing the Anvil's Repair tab (worn gear mended with bars) instead of its recipes.
+    pub(super) repair: bool,
     pub(super) rev: u32,
 }
 
 impl CraftPanel {
     pub(super) fn open(&mut self, station: Option<StationKind>) {
-        if !self.open || self.station != station {
+        if !self.open || self.station != station || self.repair {
             self.open = true;
             self.station = station;
+            self.repair = false;
+            self.rev = self.rev.wrapping_add(1);
+        }
+    }
+
+    /// Opens the Anvil's Repair tab.
+    pub(super) fn open_repair(&mut self) {
+        if !self.open || !self.repair || self.station != Some(StationKind::Anvil) {
+            self.open = true;
+            self.station = Some(StationKind::Anvil);
+            self.repair = true;
             self.rev = self.rev.wrapping_add(1);
         }
     }
@@ -609,6 +623,7 @@ impl CraftPanel {
         if self.open {
             self.open = false;
             self.station = None;
+            self.repair = false;
             self.rev = self.rev.wrapping_add(1);
         }
     }
@@ -628,7 +643,11 @@ pub(super) struct CraftPanelRoot;
 #[derive(Component, Clone, Debug)]
 pub(super) enum CraftAction {
     SwitchStation(Option<StationKind>),
+    /// The Anvil's Repair tab.
+    SwitchRepair,
     Craft(String),
+    /// Mend the worn item in this slot, or (`None`) everything the smith may.
+    Repair(Option<u8>),
     Close,
 }
 
@@ -754,6 +773,7 @@ pub(super) fn panel_actions(
     mut belongings: ResMut<Belongings>,
     mut chronicle: ResMut<Chronicle>,
     mut craft_events: MessageWriter<CraftEvent>,
+    tables: Option<Res<RepairTables>>,
 ) {
     if !panel.open {
         return;
@@ -767,6 +787,30 @@ pub(super) fn panel_actions(
     match action {
         CraftAction::Close => panel.close(),
         CraftAction::SwitchStation(next) => panel.open(next),
+        CraftAction::SwitchRepair => panel.open_repair(),
+        CraftAction::Repair(slot) => {
+            let at_anvil = hero.single().ok().is_some_and(|tf| {
+                gather::near_station(tf.translation, gather::StationKind::Anvil, stations.iter())
+            });
+            if !at_anvil {
+                chronicle.say("Cannot repair: you are not at an anvil.", ERR_COLOR);
+                return;
+            }
+            if repair_at_anvil(
+                link.as_deref(),
+                tables.as_deref(),
+                &zone,
+                &skills,
+                &mut belongings,
+                &mut chronicle,
+                &mut craft_events,
+                slot,
+            )
+            .is_some()
+            {
+                panel.rev = panel.rev.wrapping_add(1);
+            }
+        }
         CraftAction::Craft(key) => {
             let Some(recipe) = book().recipe(&key) else {
                 chronicle.say("Unknown recipe.", ERR_COLOR);
@@ -854,13 +898,247 @@ pub(super) fn craft_recipe(
     }
 }
 
+/// Mends worn gear at an anvil with bars, as the Repair tab's buttons do:
+/// [`durability::anvil_repair`] against the pack, the client's item updates, the chronicle line and
+/// the [`CraftEvent`] that trains Blacksmithing. The caller has checked the hero stands at an
+/// anvil. `Some` when something was mended; a refusal says why in the chronicle and changes
+/// nothing.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn repair_at_anvil(
+    link: Option<&OfflineLink>,
+    tables: Option<&RepairTables>,
+    zone: &Zone,
+    skills: &Skills,
+    belongings: &mut Belongings,
+    chronicle: &mut Chronicle,
+    craft_events: &mut MessageWriter<CraftEvent>,
+    slot: Option<u8>,
+) -> Option<durability::AnvilRepair> {
+    let rules = durability::rules();
+    let recipe_book = book();
+    let level = skills.level(Skill::Blacksmithing);
+    match durability::anvil_repair(rules, tables, zone, belongings, level, slot) {
+        Ok(done) => {
+            if let Some(link) = link {
+                for msg in realm::change_events(&done.change, belongings, zone) {
+                    let _ = link.events.send(msg);
+                }
+                for st in &done.mended {
+                    let _ = link.events.send(realm::durability_event(st, zone));
+                }
+                let _ = link
+                    .events
+                    .send(benilla_protocol::SessionEvent::ObjectUpdateEnd);
+            }
+            let names: Vec<&str> = done
+                .mended
+                .iter()
+                .filter_map(|st| zone.item(st.entry))
+                .map(|d| d.name.as_str())
+                .collect();
+            chronicle.cue(sounds::LOOT);
+            chronicle.say(
+                format!(
+                    "Repaired {} at the anvil for {}x {} (+{} {} XP).",
+                    names.join(", "),
+                    done.bars,
+                    item_label(recipe_book, zone, &rules.bar),
+                    format_xp(done.xp),
+                    skill_name("blacksmithing")
+                ),
+                GREEN,
+            );
+            if !done.skipped.is_empty() {
+                let names: Vec<&str> = done
+                    .skipped
+                    .iter()
+                    .filter_map(|q| zone.item(q.entry))
+                    .map(|d| d.name.as_str())
+                    .collect();
+                chronicle.say(
+                    format!("Too fine for your skill to mend: {}.", names.join(", ")),
+                    ERR_COLOR,
+                );
+            }
+            craft_events.write(CraftEvent {
+                recipe_key: "anvil_repair".into(),
+                skill_key: "blacksmithing".into(),
+                xp: done.xp,
+                output_entry: 0,
+                output_count: 0,
+            });
+            Some(done)
+        }
+        Err(refusal) => {
+            let why = match refusal {
+                AnvilRefusal::NothingToRepair => "Nothing you wear needs repair".to_string(),
+                AnvilRefusal::SkillTooLow { required, current } => format!(
+                    "Need {} {required} (have {current})",
+                    skill_name("blacksmithing")
+                ),
+                AnvilRefusal::MissingBars { have, need } => format!(
+                    "Need {} ({have}/{need})",
+                    item_label(recipe_book, zone, &rules.bar)
+                ),
+            };
+            chronicle.say(format!("Cannot repair: {why}."), ERR_COLOR);
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct PanelStamp {
+    repair: bool,
     panel_rev: u32,
     known_rev: u32,
     inv_rev: u32,
     near_forge: bool,
     near_anvil: bool,
+}
+
+/// The Anvil's Repair tab: a card for every worn item that has lost durability, with the bars it
+/// takes and the Blacksmithing it asks, and a button to mend everything the smith may.
+fn draw_repair(
+    p: &mut ChildSpawnerCommands,
+    f: &Handle<Font>,
+    zone: &Zone,
+    skills: &Skills,
+    belongings: &Belongings,
+    tables: Option<&RepairTables>,
+) {
+    let rules = durability::rules();
+    let recipe_book = book();
+    let level = skills.level(Skill::Blacksmithing);
+    let quotes = durability::quotes(rules, tables, zone, &belongings.inv);
+    let bar_entry = recipe_book.item_entry(&rules.bar);
+    let have = bar_entry.map_or(0, |e| pack_count(&belongings.inv, e));
+    let bar_name = item_label(recipe_book, zone, &rules.bar);
+    p.spawn(text(
+        f,
+        format!(
+            "Mend what you wear with bars instead of money.  {bar_name}: {have}  •  Blacksmithing {level}"
+        ),
+        12.0,
+        DIM,
+    ));
+    if quotes.is_empty() {
+        p.spawn(text(f, "Nothing you wear needs repair.", 14.0, DIM));
+        return;
+    }
+    let doable: u32 = quotes
+        .iter()
+        .filter(|q| q.need_skill <= level)
+        .map(|q| q.bars)
+        .sum();
+    for q in &quotes {
+        let name = zone.item(q.entry).map_or("?", |d| d.name.as_str());
+        let skilled = level >= q.need_skill;
+        let enough = have >= q.bars;
+        let ready = skilled && enough;
+        p.spawn((
+            Node {
+                width: Val::Percent(100.0),
+                padding: UiRect::all(Val::Px(10.0)),
+                row_gap: Val::Px(4.0),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_direction: FlexDirection::Column,
+                ..default()
+            },
+            BackgroundColor(rgb(CARD_BG)),
+            BorderColor::all(rgb(if ready { BTN_BORDER } else { CARD_BORDER })),
+        ))
+        .with_children(|card| {
+            card.spawn(Node {
+                width: Val::Percent(100.0),
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn(text(f, name, 15.0, if ready { GOLD } else { TEXT }));
+                row.spawn(text(
+                    f,
+                    format!(
+                        "{} Lv {} ({level})",
+                        skill_name("blacksmithing"),
+                        q.need_skill
+                    ),
+                    12.0,
+                    if skilled { GREEN } else { ERR_COLOR },
+                ));
+            });
+            card.spawn(text(
+                f,
+                format!(
+                    "•  {bar_name}: {have}/{}  (armorer: {})",
+                    q.bars,
+                    super::loot::coins(q.copper)
+                ),
+                13.0,
+                if enough { GREEN } else { ERR_COLOR },
+            ));
+            let label = if !skilled {
+                format!("Need {} {}", skill_name("blacksmithing"), q.need_skill)
+            } else if !enough {
+                format!("Need {} {bar_name}", q.bars)
+            } else {
+                "Repair".to_string()
+            };
+            repair_button(
+                card,
+                f,
+                label,
+                ready.then_some(CraftAction::Repair(Some(q.slot))),
+            );
+        });
+    }
+    if quotes.len() > 1 {
+        let ready = doable > 0 && have >= doable;
+        let label = if doable == 0 {
+            "Nothing you may mend".to_string()
+        } else if have < doable {
+            format!("Need {doable} {bar_name} for all")
+        } else {
+            format!("Repair all ({doable} {bar_name})")
+        };
+        repair_button(p, f, label, ready.then_some(CraftAction::Repair(None)));
+    }
+}
+
+/// A right-aligned button on a repair card: live with an action, dimmed without one.
+fn repair_button(
+    p: &mut ChildSpawnerCommands,
+    f: &Handle<Font>,
+    label: String,
+    action: Option<CraftAction>,
+) {
+    let ready = action.is_some();
+    p.spawn(Node {
+        margin: UiRect::top(Val::Px(4.0)),
+        justify_content: JustifyContent::FlexEnd,
+        ..default()
+    })
+    .with_children(|row| {
+        let mut btn = row.spawn((
+            Button,
+            Node {
+                padding: UiRect::axes(Val::Px(14.0), Val::Px(5.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                ..default()
+            },
+            BackgroundColor(rgb(if ready {
+                BTN_ACTIVE_BG
+            } else {
+                BTN_DISABLED_BG
+            })),
+            BorderColor::all(rgb(if ready { GOLD } else { CARD_BORDER })),
+            children![text(f, label, 13.0, if ready { GOLD } else { DIM })],
+        ));
+        if let Some(action) = action {
+            btn.insert(action);
+        }
+    });
 }
 
 /// Rebuilds the crafting panel whenever its state, known recipes, inventory, station proximity,
@@ -876,6 +1154,7 @@ pub(super) fn draw_panel(
     panel_state: Res<CraftPanel>,
     hero: Query<&Transform, With<Hero>>,
     stations: Query<(&Transform, &CraftingStation)>,
+    tables: Option<Res<RepairTables>>,
     mut shown: Local<Option<PanelStamp>>,
     mut root: Query<(Entity, &mut Node), With<CraftPanelRoot>>,
 ) {
@@ -884,7 +1163,9 @@ pub(super) fn draw_panel(
         .is_some_and(|pos| gather::near_station(pos, gather::StationKind::Forge, stations.iter()));
     let near_anvil = hero_pos
         .is_some_and(|pos| gather::near_station(pos, gather::StationKind::Anvil, stations.iter()));
+    let repair_view = panel_state.repair && near_anvil;
     let stamp = PanelStamp {
+        repair: repair_view,
         panel_rev: panel_state.rev,
         known_rev: known.rev,
         inv_rev: belongings.rev,
@@ -930,7 +1211,16 @@ pub(super) fn draw_panel(
             ..default()
         })
         .with_children(|hdr| {
-            hdr.spawn(text(&f, tab_heading(active), 19.0, GOLD));
+            hdr.spawn(text(
+                &f,
+                if repair_view {
+                    "Anvil — Repair"
+                } else {
+                    tab_heading(active)
+                },
+                19.0,
+                GOLD,
+            ));
             hdr.spawn((
                 Button,
                 Node {
@@ -960,7 +1250,7 @@ pub(super) fn draw_panel(
             })
             .with_children(|tab_row| {
                 for &kind in &tabs {
-                    let is_active = kind == active;
+                    let is_active = kind == active && !repair_view;
                     tab_row.spawn((
                         Button,
                         Node {
@@ -979,9 +1269,33 @@ pub(super) fn draw_panel(
                         )],
                     ));
                 }
+                if near_anvil {
+                    tab_row.spawn((
+                        Button,
+                        Node {
+                            padding: UiRect::axes(Val::Px(12.0), Val::Px(4.0)),
+                            border: UiRect::all(Val::Px(1.0)),
+                            ..default()
+                        },
+                        BackgroundColor(rgb(if repair_view { BTN_ACTIVE_BG } else { BTN_BG })),
+                        BorderColor::all(rgb(if repair_view { GOLD } else { BTN_BORDER })),
+                        CraftAction::SwitchRepair,
+                        children![text(
+                            &f,
+                            "Repair",
+                            13.0,
+                            if repair_view { GOLD } else { TEXT }
+                        )],
+                    ));
+                }
             });
             bar.spawn(text(&f, "[K] toggle  •  [Esc] close", 12.0, DIM));
         });
+
+        if repair_view {
+            draw_repair(p, &f, &zone, &skills, &belongings, tables.as_deref());
+            return;
+        }
 
         // Recipes list usable in the active view.
         let recipes: Vec<_> = recipe_book
@@ -1649,6 +1963,98 @@ mod tests {
         assert_eq!(skills.xp_exact(Skill::Herbalism), 12.5);
         assert_eq!(skills.xp_exact(Skill::Blacksmithing), 0.0);
         assert_eq!(skills.xp_exact(Skill::Alchemy), 0.0);
+    }
+
+    #[test]
+    fn an_anvil_repair_spends_bars_and_trains_blacksmithing_through_the_panels_path() {
+        use benilla_app::host::{
+            CastEvent, CombatTextSpawn, PlaySeq, SpellGoTargets, SwingMessage,
+        };
+        use bevy::ecs::system::RunSystemOnce;
+
+        fn repair_once(
+            zone: Res<Zone>,
+            skills: Res<Skills>,
+            mut b: ResMut<Belongings>,
+            mut chronicle: ResMut<Chronicle>,
+            mut events: MessageWriter<CraftEvent>,
+        ) {
+            let done = repair_at_anvil(
+                None,
+                None,
+                &zone,
+                &skills,
+                &mut b,
+                &mut chronicle,
+                &mut events,
+                None,
+            )
+            .expect("the repair goes through");
+            // Without the price tables every piece costs one bar.
+            assert_eq!(done.bars, 1);
+        }
+
+        let mut defs = test_defs();
+        let mut sword = test_item(25, "Worn Shortsword", 1);
+        sword.class = 2;
+        sword.subclass = 7;
+        sword.inventory_type = 21;
+        sword.item_level = 1;
+        sword.max_durability = 20;
+        defs.push(sword);
+        let zone = Zone(crate::data::ZoneFile {
+            name: "Test".into(),
+            map: 0,
+            start: [0.0; 3],
+            creature: Vec::new(),
+            spawn: Vec::new(),
+            npc: Vec::new(),
+            item: defs.clone(),
+            loot: Vec::new(),
+            vendor: Vec::new(),
+            gameobject: Vec::new(),
+            go_spawn: Vec::new(),
+        });
+        let mut inv = Inventory::default();
+        inv.place(crate::inventory::MAIN_HAND, 25, 1).unwrap();
+        inv.add(&defs, 2840, 5).unwrap();
+        inv.wear(&defs, 0.10);
+        assert!(inv.get(crate::inventory::MAIN_HAND).unwrap().lost > 0);
+
+        let mut app = App::new();
+        app.insert_resource(zone);
+        app.insert_resource(Belongings::new(inv, "Smith".into(), 7));
+        // Blacksmithing 2 (a level 1 weapon asks 2): 100 of the 83 XP level 2 takes.
+        let mut skills = Skills::from_save(&super::super::save::SaveFile::default());
+        skills.add(Skill::Blacksmithing, 100.0);
+        assert_eq!(skills.level(Skill::Blacksmithing), 2);
+        app.insert_resource(skills);
+        app.init_resource::<Chronicle>();
+        app.init_resource::<Time<()>>();
+        app.init_resource::<PlaySeq>();
+        app.add_message::<CastEvent>();
+        app.add_message::<SpellGoTargets>();
+        app.add_message::<SwingMessage>();
+        app.add_message::<CombatTextSpawn>();
+        app.add_message::<GatherEvent>();
+        app.add_message::<CraftEvent>();
+
+        app.world_mut().run_system_once(repair_once).unwrap();
+        app.world_mut()
+            .run_system_once(apply_profession_xp)
+            .unwrap();
+
+        let rules = durability::rules();
+        let skills = app.world().resource::<Skills>();
+        assert_eq!(
+            skills.xp_exact(Skill::Blacksmithing),
+            100.0 + f64::from(rules.xp(1))
+        );
+        let b = app.world().resource::<Belongings>();
+        // One bar spent, the sword whole, the purse as it was.
+        assert_eq!(b.inv.count_of(2840), 4);
+        assert_eq!(b.inv.get(crate::inventory::MAIN_HAND).unwrap().lost, 0);
+        assert_eq!(b.money, 7);
     }
 
     #[test]

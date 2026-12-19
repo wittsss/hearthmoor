@@ -38,7 +38,12 @@ rules are the owner's decisions and bind every agent working on it:
   Defence, 1-99) are separate from abilities, which unlock at skill levels. Each new ability
   builds on an earlier one's effect (Thunder Clap dazes; Heroic Strike hits a dazed foe harder).
 - **Death penalty.** Death costs durability, not money: 10% from every worn item; broken gear
-  gives nothing until an armorer repairs it at vanilla's price for its level, type and quality.
+  gives nothing until it is repaired. An armorer repairs it for money at vanilla's price for its
+  level, type and quality. A Blacksmith can instead repair worn gear at an anvil by spending
+  metal bars (Copper Bars at first): the bar cost is that same vanilla price turned into bars
+  (`content/repair.toml`, at least one bar), the item's level and type gate it by Blacksmithing
+  level (plate, mail and weapons ask more than cloth and leather), and every repair trains
+  Blacksmithing.
 
 Gates before a commit: `cargo fmt -p hearthmoor-game`, `cargo clippy -p hearthmoor-game
 --all-targets -- -D warnings` (add `-p benilla-app` when it changes), `cargo test -p

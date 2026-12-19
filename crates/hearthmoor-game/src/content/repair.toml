@@ -1,0 +1,45 @@
+# Hearthmoor's anvil repair: a Blacksmith mends worn gear with metal bars instead of money.
+# The armorer's vanilla price (`durability.rs`) is unchanged; this is the other road to the same
+# repair, and it trains Blacksmithing.
+#
+# The bar cost is the vanilla repair price of the item, in copper, divided by `copper_per_bar`
+# and rounded up, at least one bar. The gate is a Blacksmithing level: the item's level divided
+# by `item_levels_per_skill`, rounded up and at least 1, plus the `extra` of its kind (the first
+# matching `[[kind]]` row; a kind with no row adds nothing, which covers cloth, leather and
+# miscellaneous gear). Heavier kinds need a better smith. Repairing trains Blacksmithing by
+# `xp_per_bar` for every bar spent, below what smithing pays per bar (16-21), so smithing stays
+# the way to level.
+
+# The semantic key of the bar a repair eats (`craft::book()`'s `[item_map]` names its entry).
+bar = "copper_bar"
+# Copper of vanilla repair price one bar pays for.
+copper_per_bar = 20
+# Blacksmithing XP for every bar spent on a repair.
+xp_per_bar = 8.0
+# Item levels that add one level to the Blacksmithing the repair asks for.
+item_levels_per_skill = 2
+
+# Extra Blacksmithing levels by item kind: `class` 2 is a weapon, 4 is armor, whose `subclass`
+# is 1 cloth, 2 leather, 3 mail, 4 plate and 6 shield. A row without `subclass` matches the class.
+[[kind]]
+name = "weapon"
+class = 2
+extra = 1
+
+[[kind]]
+name = "plate"
+class = 4
+subclass = 4
+extra = 2
+
+[[kind]]
+name = "mail"
+class = 4
+subclass = 3
+extra = 1
+
+[[kind]]
+name = "shield"
+class = 4
+subclass = 6
+extra = 1
