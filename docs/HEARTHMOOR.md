@@ -42,6 +42,7 @@ items the hero carries and wears, and the durability each has lost (save version
 | C | The character window (the stock paper doll) |
 | Right-click an item in the bags | Wear it (or take it off, from the character window) |
 | Drag an item out of the bags | Destroy it |
+| F12 | Save a bug report (`benilla-config/hearthmoor/bug-reports/`) |
 
 Skills: Melee (swings), Defence (blows taken), Heroic Strike and Thunder Clap (their uses). One XP
 per point of damage, on the curve `40 · (level − 1)^2.2`. Combat level is
@@ -126,6 +127,12 @@ mended.
 - `HEARTHMOOR_AUTOFIGHT=1` fights whatever is nearest.
 - `HEARTHMOOR_OPEN=1` opens the bags and the character window ten seconds in.
 - With `HEARTHMOOR_AUTOQUEST`, the bot also wears each reward through the stock bag's right-click.
+- `HEARTHMOOR_BUGREPORT_AT=<s>` makes one bug report that many real seconds in, as if F12 were
+  pressed: the folder `benilla-config/hearthmoor/bug-reports/<UTC yyyymmdd-hhmmss>/` with
+  `screenshot.png`, `save.toml`, `log.txt` and `info.txt` (`bugreport.rs`).
+- `HEARTHMOOR_PANIC_AT=<s>` panics on purpose at that many real seconds, to prove the crash
+  report: `benilla-config/Diagnostics/crash-<unix>.txt` holds the message, a backtrace and the
+  last 200 log lines.
 - `BENILLA_HOME=<dir>` keeps a test run's save apart from yours.
 - `HEARTHMOOR_BALANCE=<dir>` (with `HEARTHMOOR_AUTOQUEST`) makes the run a balance probe; see
   below. `1` means `target/balance/`.

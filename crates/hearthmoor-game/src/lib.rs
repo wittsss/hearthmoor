@@ -8,6 +8,7 @@
 //! to talk, 1 and 2 for the abilities once a trainer teaches them. Every skill levels 1–99 by use,
 //! RuneScape-style ([`skills`]); Northshire's quests ([`quests`]) are the tutorial.
 
+mod bugreport;
 mod camera;
 mod combat;
 mod creatures;
@@ -95,6 +96,7 @@ impl Plugin for HearthmoorPlugin {
             .add_message::<quests::Killed>()
             .add_message::<quests::AbilityLanded>()
             .add_plugins(devrun::plugin)
+            .add_plugins(bugreport::plugin)
             .add_systems(Startup, (ui::setup, dialog::setup, guide::setup).chain())
             .add_systems(Update, daylight)
             .add_systems(
