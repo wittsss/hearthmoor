@@ -1245,7 +1245,7 @@ impl RunRow {
 /// How many skills a tally and a run row count.
 const SKILL_COUNT: usize = Skill::ALL.len();
 
-const QUEST_HEADER: [&str; 16] = [
+const QUEST_HEADER: [&str; 18] = [
     "run",
     "n",
     "quest_id",
@@ -1258,13 +1258,15 @@ const QUEST_HEADER: [&str; 16] = [
     "xp_attack",
     "xp_strength",
     "xp_defence",
+    "xp_mining",
+    "xp_blacksmithing",
     "xp_total",
     "copper_gained",
     "copper_spent",
     "overlaps",
 ];
 
-const RUN_HEADER: [&str; 18] = [
+const RUN_HEADER: [&str; 20] = [
     "run",
     "completed",
     "speed",
@@ -1280,6 +1282,8 @@ const RUN_HEADER: [&str; 18] = [
     "level_attack",
     "level_strength",
     "level_defence",
+    "level_mining",
+    "level_blacksmithing",
     "copper_end",
     "copper_gained",
     "repair_copper",
@@ -1332,6 +1336,8 @@ fn quests_csv(run: &str, rows: &[QuestRow]) -> String {
             t.xp[0].to_string(),
             t.xp[1].to_string(),
             t.xp[2].to_string(),
+            t.xp[3].to_string(),
+            t.xp[4].to_string(),
             t.xp_total().to_string(),
             t.gained.to_string(),
             t.spent.to_string(),
@@ -1360,6 +1366,8 @@ fn run_csv(r: &RunRow) -> String {
         r.levels[0].to_string(),
         r.levels[1].to_string(),
         r.levels[2].to_string(),
+        r.levels[3].to_string(),
+        r.levels[4].to_string(),
         r.copper_end.to_string(),
         r.totals.gained.to_string(),
         r.totals.spent.to_string(),
@@ -1588,24 +1596,31 @@ mod tests {
     fn a_quest_row_counts_what_happened_between_its_accept_and_its_hand_in() {
         use Status::{Active, Done, Open};
         let mut t = Tracker::default();
-        t.begin(&obs(10.0, [100, 0, 0], 50, false, 0, &[view(1, "a", Open)]));
+        t.begin(&obs(
+            10.0,
+            [100, 0, 0, 0, 0],
+            50,
+            false,
+            0,
+            &[view(1, "a", Open)],
+        ));
         // Quest 1 taken, a kill, a win of 30c.
         let q = [view(1, "a", Active), view(2, "b", Open)];
         assert!(t
-            .observe(&obs(20.0, [100, 0, 0], 50, false, 0, &q))
+            .observe(&obs(20.0, [100, 0, 0, 0, 0], 50, false, 0, &q))
             .is_empty());
         assert!(t
-            .observe(&obs(30.0, [140, 5, 0], 80, false, 1, &q))
+            .observe(&obs(30.0, [140, 5, 0, 17, 0], 80, false, 1, &q))
             .is_empty());
         // A death, then a repair bill of 20c, then the hand-in with a reward of 10 XP.
         assert!(t
-            .observe(&obs(40.0, [140, 5, 0], 80, true, 0, &q))
+            .observe(&obs(40.0, [140, 5, 0, 17, 0], 80, true, 0, &q))
             .is_empty());
         assert!(t
-            .observe(&obs(50.0, [140, 5, 0], 60, false, 0, &q))
+            .observe(&obs(50.0, [140, 5, 0, 17, 0], 60, false, 0, &q))
             .is_empty());
         let q = [view(1, "a", Done), view(2, "b", Active)];
-        let closed = t.observe(&obs(60.0, [150, 5, 0], 60, false, 0, &q));
+        let closed = t.observe(&obs(60.0, [150, 5, 0, 17, 0], 60, false, 0, &q));
         assert_eq!(closed.len(), 1);
         let r = &closed[0];
         assert_eq!((r.n, r.id.as_str()), (1, "a"));
@@ -1615,20 +1630,20 @@ mod tests {
             Tally {
                 deaths: 1,
                 kills: 1,
-                xp: [50, 5, 0],
+                xp: [50, 5, 0, 17, 0],
                 gained: 30,
                 spent: 20
             }
         );
         // Quest 2 starts from a fresh baseline: nothing of quest 1 leaks into it.
         let q = [view(1, "a", Done), view(2, "b", Done)];
-        let closed = t.observe(&obs(70.0, [150, 9, 0], 61, false, 2, &q));
-        assert_eq!(closed[0].tally.xp, [0, 4, 0]);
+        let closed = t.observe(&obs(70.0, [150, 9, 0, 17, 12], 61, false, 2, &q));
+        assert_eq!(closed[0].tally.xp, [0, 4, 0, 0, 12]);
         assert_eq!((closed[0].tally.kills, closed[0].tally.gained), (2, 1));
         assert_eq!(closed[0].tally.deaths, 0);
         // A done quest is not recorded twice.
         assert!(t
-            .observe(&obs(80.0, [150, 9, 0], 61, false, 0, &q))
+            .observe(&obs(80.0, [150, 9, 0, 17, 12], 61, false, 0, &q))
             .is_empty());
         assert_eq!(t.rows.len(), 2);
     }
@@ -1646,14 +1661,14 @@ mod tests {
             &[view(1, "a", Active)],
         ));
         let q = [view(1, "a", Done)];
-        t.observe(&obs(1900.0, [900, 90, 0], 120, false, 4, &q));
-        t.finish(&obs(1900.0, [900, 90, 0], 120, false, 0, &q), true);
+        t.observe(&obs(1900.0, [900, 90, 0, 0, 0], 120, false, 4, &q));
+        t.finish(&obs(1900.0, [900, 90, 0, 0, 0], 120, false, 0, &q), true);
         // After the end nothing counts.
-        t.observe(&obs(2500.0, [9000, 90, 0], 0, true, 40, &q));
+        t.observe(&obs(2500.0, [9000, 90, 0, 50, 50], 0, true, 40, &q));
         let extra = RunExtra {
             speed: 3.0,
             load_real_s: 12.5,
-            levels: [7, 3, 2],
+            levels: [7, 3, 2, 4, 2],
             copper_end: 120,
         };
         let row = t.run_row("20261218-120000", extra).unwrap();
@@ -1669,7 +1684,7 @@ mod tests {
         assert_eq!(lines[1].split(',').count(), RUN_HEADER.len());
         assert_eq!(
             lines[1],
-            "20261218-120000,1,3,12.5,1800.0,900.0,1,0,4,990,1980.0,0.00,7,3,2,120,120,0"
+            "20261218-120000,1,3,12.5,1800.0,900.0,1,0,4,990,1980.0,0.00,7,3,2,4,2,120,120,0"
         );
         // No end, no row.
         let mut t = Tracker::default();
@@ -1695,7 +1710,7 @@ mod tests {
             tally: Tally {
                 deaths: 1,
                 kills: 6,
-                xp: [10, 20, 4],
+                xp: [10, 20, 4, 17, 12],
                 gained: 33,
                 spent: 7,
             },
@@ -1711,14 +1726,17 @@ mod tests {
         assert_eq!(lines[0].split(',').count(), QUEST_HEADER.len());
         assert_eq!(
             lines[1],
-            "r,1,q1,Plain,0.0,100.0,33.3,1,6,10,20,4,34,33,7,2"
+            "r,1,q1,Plain,0.0,100.0,33.3,1,6,10,20,4,17,12,63,33,7,2"
         );
         // A quoted title keeps its comma and doubles its quote; quests 1 and 2 overlap in time.
         assert_eq!(
             lines[2],
-            "r,2,q2,\"Say \"\"Hi\"\", Marshal\",50.0,100.0,33.3,1,6,10,20,4,34,33,7,1"
+            "r,2,q2,\"Say \"\"Hi\"\", Marshal\",50.0,100.0,33.3,1,6,10,20,4,17,12,63,33,7,1"
         );
-        assert_eq!(lines[3], "r,3,q3,Later,200.0,10.0,3.3,1,6,10,20,4,34,33,7,");
+        assert_eq!(
+            lines[3],
+            "r,3,q3,Later,200.0,10.0,3.3,1,6,10,20,4,17,12,63,33,7,"
+        );
         assert_eq!(csv_field("plain"), "plain");
         assert_eq!(csv_field("a\nb"), "\"a\nb\"");
     }
