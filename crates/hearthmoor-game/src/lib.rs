@@ -187,8 +187,10 @@ impl Plugin for HearthmoorPlugin {
                 (
                     ui::action_clicks,
                     ui::style_clicks,
+                    ui::kit_clicks,
                     ui::settings_clicks,
                     ui::refresh_style,
+                    ui::refresh_kit,
                     ui::refresh_settings,
                     dialog::dialog_actions,
                     ui::refresh_skills,

@@ -202,6 +202,29 @@ impl HeroState {
         self.dead_t.is_some()
     }
 
+    /// True while the hero has recently dealt or taken damage.
+    pub(super) fn in_combat(&self) -> bool {
+        self.calm_t < REGEN_DELAY
+    }
+
+    /// Switches to `kit`, resetting resource to its resting level, clearing hero effects, and
+    /// rebuilding the action bar with current unlocks applied.
+    pub(super) fn switch_kit(&mut self, kit: &'static Kit, skills: &Skills, quests: &Quests) {
+        self.kit = kit;
+        self.resource = kit.resting_resource();
+        self.effects.clear();
+        self.abilities = abilities::book()
+            .abilities_of(&kit.id)
+            .into_iter()
+            .map(|def| {
+                let mut a = Ability::new(def);
+                a.unlocked =
+                    def.unlocked_at(skills.level(def.unlock.skill)) && quests.unlocked(&def.key);
+                a
+            })
+            .collect();
+    }
+
     /// The hero's blow landed `damage`: the kit's resource builds.
     fn dealt(&mut self, damage: f32) {
         self.resource = self.kit.after_dealt(self.resource, damage);
@@ -837,6 +860,7 @@ pub(super) fn hero_vitals(
         if *t >= DEATH_S {
             state.dead_t = None;
             state.hp = state.max_hp;
+            state.resource = state.kit.resting_resource();
             state.calm_t = REGEN_DELAY;
             tf.translation = hero_start(&zone);
             chronicle.say("You rise again at the abbey.", 0xA8C8F0);
@@ -887,6 +911,34 @@ mod tests {
             ]
         );
         assert!(state.abilities.iter().all(|a| !a.unlocked && a.left == 0.0));
+    }
+
+    #[test]
+    fn switch_kit_rebuilds_bar_and_resets_resource_to_resting() {
+        let mut state = HeroState::default();
+        let skills = Skills::from_save(&super::super::save::SaveFile::default());
+        let quests = Quests::new(
+            super::super::quests::Book::northshire(),
+            &super::super::save::SaveFile::default(),
+        );
+        state.effects.apply(Effect::Opening, 0.0);
+        let rogue = abilities::book().next_kit(&state.kit.id).unwrap();
+        assert_eq!(rogue.id, "rogue");
+        state.switch_kit(rogue, &skills, &quests);
+        assert_eq!(state.kit.id, "rogue");
+        assert_eq!(state.resource, 100.0);
+        assert!(!state.effects.has(Effect::Opening));
+        assert_eq!(state.abilities.len(), 4);
+        assert_eq!(state.abilities[0].def.key, "sinister_strike");
+        assert!(state.abilities[0].unlocked);
+        assert!(!state.abilities[1].unlocked);
+
+        // Switching back to warrior resets resource to 0 rage.
+        let warrior = abilities::book().next_kit(&state.kit.id).unwrap();
+        state.switch_kit(warrior, &skills, &quests);
+        assert_eq!(state.kit.id, "warrior");
+        assert_eq!(state.resource, 0.0);
+        assert_eq!(state.abilities[0].def.key, "heroic_strike");
     }
 
     #[test]

@@ -128,11 +128,19 @@ pub(super) struct SlotButton(usize);
 #[derive(Component)]
 pub(super) struct SlotKeyText(usize);
 #[derive(Component)]
+pub(super) struct SlotName(usize);
+#[derive(Component)]
 pub(super) struct SlotCooldown(usize);
 #[derive(Component)]
 pub(super) struct SlotCooldownText(usize);
 #[derive(Component)]
 pub(super) struct SlotLevel(usize);
+#[derive(Component)]
+pub(super) struct KitButton;
+#[derive(Component)]
+pub(super) struct KitLabel;
+#[derive(Component)]
+pub(super) struct KeybindSlotLabel(usize);
 /// Interactive controls for the Settings HUD toggle and overlay panel.
 #[derive(Component, Clone, Copy)]
 pub(super) enum SettingsAction {
@@ -287,7 +295,25 @@ pub(super) fn setup(
         GlobalZIndex(300),
     ));
     skills_panel.with_children(|p| {
-        p.spawn(text(f, "SKILLS", 16.0, GOLD));
+        p.spawn(Node {
+            justify_content: JustifyContent::SpaceBetween,
+            align_items: AlignItems::Center,
+            ..default()
+        })
+        .with_children(|hdr| {
+            hdr.spawn(text(f, "SKILLS", 16.0, GOLD));
+            hdr.spawn((
+                Button,
+                panel(Node {
+                    padding: UiRect::axes(Val::Px(8.0), Val::Px(2.0)),
+                    ..default()
+                }),
+                KitButton,
+            ))
+            .with_children(|b| {
+                b.spawn((text(f, format!("Kit: {}", state.kit.name), 12.0, GOLD), KitLabel));
+            });
+        });
         for (i, skill) in Skill::ALL.iter().enumerate() {
             p.spawn(Node {
                 flex_direction: FlexDirection::Column,
@@ -419,7 +445,7 @@ pub(super) fn setup(
                             l.spawn((text(f, format!("[{label}]"), 13.0, DIM), SlotKeyText(i)));
                             l.spawn((text(f, "", 13.0, GOLD), SlotCooldownText(i)));
                         });
-                        s.spawn(text(f, a.def.name.clone(), 12.0, TEXT));
+                        s.spawn((text(f, a.def.name.clone(), 12.0, TEXT), SlotName(i)));
                         s.spawn((text(f, "", 11.0, GOLD), SlotLevel(i)));
                     });
             }
@@ -647,11 +673,9 @@ pub(super) fn setup(
                 ..default()
             })
             .with_children(|row| {
-                row.spawn(text(
-                    f,
-                    format!("Slot {} · {}", i + 1, a.def.name),
-                    13.0,
-                    TEXT,
+                row.spawn((
+                    text(f, format!("Slot {} · {}", i + 1, a.def.name), 13.0, TEXT),
+                    KeybindSlotLabel(i),
                 ));
                 row.spawn((
                     Button,
@@ -771,6 +795,69 @@ pub(super) fn style_clicks(
     }
 }
 
+/// A left click cycles the active combat kit (Warrior <-> Rogue) when out of combat.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn kit_clicks(
+    mouse: Res<ButtonInput<MouseButton>>,
+    buttons: Query<&Interaction, With<KitButton>>,
+    skills: Res<Skills>,
+    quests: Res<super::quests::Quests>,
+    creatures: Query<&Creature>,
+    mut state: ResMut<HeroState>,
+    mut chronicle: ResMut<Chronicle>,
+) {
+    if !mouse.just_pressed(MouseButton::Left) {
+        return;
+    }
+    if !buttons.iter().any(|i| *i == Interaction::Pressed) {
+        return;
+    }
+    let in_combat = state.in_combat()
+        || creatures
+            .iter()
+            .any(|c| c.alive() && c.mode == super::creatures::Mode::Chase);
+    if let Err(why) = super::abilities::can_swap_kit(in_combat, state.dead()) {
+        chronicle.say(why.to_string(), 0xE06A5A);
+        return;
+    }
+    let Some(next) = super::abilities::book().next_kit(&state.kit.id) else {
+        return;
+    };
+    state.switch_kit(next, &skills, &quests);
+    chronicle.say(
+        format!("Switched kit to {} ({}).", next.name, next.resource.name()),
+        0xA8C8F0,
+    );
+}
+
+/// Keeps the kit button and ability names in step whenever the active kit changes.
+#[allow(clippy::type_complexity)]
+pub(super) fn refresh_kit(
+    state: Res<HeroState>,
+    mut last_kit: Local<String>,
+    mut kit_label: Query<&mut Text, With<KitLabel>>,
+    mut slot_names: Query<(&mut Text, &SlotName), Without<KitLabel>>,
+    mut bind_labels: Query<(&mut Text, &KeybindSlotLabel), (Without<KitLabel>, Without<SlotName>)>,
+) {
+    if *last_kit == state.kit.id {
+        return;
+    }
+    *last_kit = state.kit.id.clone();
+    for mut t in &mut kit_label {
+        set_text(&mut t, format!("Kit: {}", state.kit.name));
+    }
+    for (mut t, s) in &mut slot_names {
+        if let Some(a) = state.abilities.get(s.0) {
+            set_text(&mut t, a.def.name.clone());
+        }
+    }
+    for (mut t, b) in &mut bind_labels {
+        if let Some(a) = state.abilities.get(b.0) {
+            set_text(&mut t, format!("Slot {} · {}", b.0 + 1, a.def.name));
+        }
+    }
+}
+
 /// Lights the chosen style's button.
 pub(super) fn refresh_style(
     style: Res<CombatStyle>,
@@ -853,7 +940,12 @@ pub(super) fn refresh_bar(
     mut cd_texts: Query<(&mut Text, &SlotCooldownText), Without<HpText>>,
     mut levels: Query<(&mut Text, &SlotLevel), (Without<HpText>, Without<SlotCooldownText>)>,
     mut shown: Local<[Option<LockState>; 4]>,
+    mut shown_kit: Local<String>,
 ) {
+    if *shown_kit != state.kit.id {
+        *shown_kit = state.kit.id.clone();
+        *shown = [None; 4];
+    }
     let share = if state.max_hp > 0.0 {
         (state.hp / state.max_hp).clamp(0.0, 1.0)
     } else {
@@ -867,9 +959,12 @@ pub(super) fn refresh_bar(
             "Dead".into()
         } else {
             format!(
-                "Health {} / {}",
+                "Health {} / {}  ·  {} {} / {}",
                 state.hp.ceil() as u32,
-                state.max_hp as u32
+                state.max_hp as u32,
+                state.kit.resource.name(),
+                state.resource.floor() as u32,
+                state.kit.max as u32,
             )
         };
         set_text(&mut t, now);
