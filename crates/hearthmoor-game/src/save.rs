@@ -39,6 +39,9 @@ const MIGRATIONS: &[Migration] = &[
     // 3 -> 4: Attack, Strength and Defence on RuneScape's curve replace Melee, Defence, Heroic
     // Strike and Thunder Clap; the combat style is new and reads as Accurate.
     v3_combat_skills,
+    // 4 -> 5: learned crafting recipes and Mining/Blacksmithing skills; finishing "Scrap for the
+    // Forge" grants the copper_dagger recipe.
+    v4_recipes,
 ];
 
 /// Version 3's skill curve, Hearthmoor's own: `40 · (level − 1)^2.2` XP to reach a level, capped at
@@ -97,6 +100,111 @@ fn v3_combat_skills(save: &mut toml::Table) {
     }
 }
 
+/// 4 -> 5: seeds `"copper_dagger"` into `recipes` when `quests.scrap.done == true`; otherwise
+/// leaves `recipes` absent so it reads as empty.
+fn v4_recipes(save: &mut toml::Table) {
+    let scrap_done = save
+        .get("quests")
+        .and_then(toml::Value::as_table)
+        .and_then(|q| q.get("scrap"))
+        .and_then(toml::Value::as_table)
+        .and_then(|s| s.get("done"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    if !scrap_done {
+        return;
+    }
+    let entry = save
+        .entry("recipes")
+        .or_insert_with(|| toml::Value::Array(Vec::new()));
+    if let toml::Value::Array(recipes) = entry {
+        if !recipes.iter().any(|v| v.as_str() == Some("copper_dagger")) {
+            recipes.push(toml::Value::String("copper_dagger".into()));
+        }
+    }
+}
+
+/// Serializes exact whole XP values as TOML integers and fractional XP as TOML floats, while
+/// accepting either on load and rejecting negative or non-finite values.
+mod xp_map {
+    use std::collections::BTreeMap;
+
+    use serde::de::{self, Deserialize, Deserializer, Visitor};
+    use serde::ser::{self, SerializeMap, Serializer};
+
+    /// `2^63`, exact in `f64`; any whole number in `0.0..I64_EXCLUSIVE_UPPER` fits in `i64`.
+    const I64_EXCLUSIVE_UPPER: f64 = 9_223_372_036_854_775_808.0;
+
+    struct XpValue(f64);
+
+    impl<'de> serde::Deserialize<'de> for XpValue {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct XpVisitor;
+
+            impl Visitor<'_> for XpVisitor {
+                type Value = XpValue;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a non-negative finite number")
+                }
+
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    if v < 0 {
+                        return Err(E::custom("xp cannot be negative"));
+                    }
+                    Ok(XpValue(v as f64))
+                }
+
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(XpValue(v as f64))
+                }
+
+                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(E::custom("xp must be finite and non-negative"));
+                    }
+                    Ok(XpValue(if v == 0.0 { 0.0 } else { v }))
+                }
+            }
+
+            deserializer.deserialize_any(XpVisitor)
+        }
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        map: &BTreeMap<String, f64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_map(Some(map.len()))?;
+        for (k, &v) in map {
+            if !v.is_finite() || v < 0.0 {
+                return Err(ser::Error::custom(format!(
+                    "xp for {k} must be finite and non-negative"
+                )));
+            }
+            if v.fract() == 0.0 && v < I64_EXCLUSIVE_UPPER {
+                s.serialize_entry(k, &(v as i64))?;
+            } else {
+                s.serialize_entry(k, &v)?;
+            }
+        }
+        s.end()
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, f64>, D::Error> {
+        let raw = BTreeMap::<String, XpValue>::deserialize(deserializer)?;
+        Ok(raw.into_iter().map(|(k, v)| (k, v.0)).collect())
+    }
+}
+
+/// Sorts and deduplicates recipe keys so saved files stay canonical.
+pub(super) fn normalize_recipes(recipes: &mut Vec<String>) {
+    recipes.sort();
+    recipes.dedup();
+}
+
 /// The version this build writes.
 pub(super) const CURRENT: u32 = MIGRATIONS.len() as u32;
 
@@ -111,9 +219,9 @@ pub(super) struct SaveFile {
     /// Copper in the purse.
     #[serde(default)]
     pub(super) money: u32,
-    /// XP by skill key.
-    #[serde(default)]
-    pub(super) xp: BTreeMap<String, u64>,
+    /// XP by skill key (supports exact fractional XP such as 17.5).
+    #[serde(default, with = "xp_map")]
+    pub(super) xp: BTreeMap<String, f64>,
     /// The combat style by name, lower case; Accurate when absent or unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) style: Option<String>,
@@ -124,6 +232,9 @@ pub(super) struct SaveFile {
     /// which starts from the kit and the rewards of the quests it had done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) items: Option<Vec<ItemSave>>,
+    /// Learned crafting recipes, by semantic key (sorted and deduplicated).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) recipes: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq, Clone, Copy)]
@@ -174,11 +285,22 @@ fn save_path() -> Option<std::path::PathBuf> {
     benilla_app::config_dir().map(|h| h.join("hearthmoor").join("save.toml"))
 }
 
-/// Whether the save on disk may be written. False when it came from a newer build, which this one
-/// must not overwrite.
-#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+/// Whether the save on disk may be written, plus the recipes loaded from disk so autosave
+/// preserves them until a crafting resource owns them.
+#[derive(Resource, Debug, Clone, PartialEq)]
 pub(super) struct SaveLock {
     pub(super) writable: bool,
+    pub(super) preserved_recipes: Vec<String>,
+}
+
+impl SaveLock {
+    fn new(writable: bool, mut recipes: Vec<String>) -> Self {
+        normalize_recipes(&mut recipes);
+        Self {
+            writable,
+            preserved_recipes: recipes,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -211,15 +333,18 @@ fn parse(text: &str) -> Parsed {
         step(&mut table);
     }
     table.insert("version".into(), toml::Value::Integer(CURRENT.into()));
-    match toml::Value::Table(table).try_into() {
-        Ok(save) => Parsed::Ok { save, from },
+    match toml::Value::Table(table).try_into::<SaveFile>() {
+        Ok(mut save) => {
+            normalize_recipes(&mut save.recipes);
+            Parsed::Ok { save, from }
+        }
         Err(e) => Parsed::Unreadable(e.to_string()),
     }
 }
 
 /// The save on disk, or a fresh game, and whether it may be written back.
 pub(super) fn read() -> (SaveFile, SaveLock) {
-    let fresh = (SaveFile::default(), SaveLock { writable: true });
+    let fresh = (SaveFile::default(), SaveLock::new(true, Vec::new()));
     let Some(path) = save_path() else {
         return fresh;
     };
@@ -228,6 +353,7 @@ pub(super) fn read() -> (SaveFile, SaveLock) {
     };
     match parse(&text) {
         Parsed::Ok { save, from } => {
+            let recipes = save.recipes.clone();
             if from < CURRENT {
                 // The old file, as it was, before the first write replaces it.
                 let bak = path.with_extension(format!("toml.v{from}.bak"));
@@ -236,7 +362,7 @@ pub(super) fn read() -> (SaveFile, SaveLock) {
                         "hearthmoor: couldn't back up the save to {}: {e}",
                         bak.display()
                     );
-                    return (save, SaveLock { writable: false });
+                    return (save, SaveLock::new(false, recipes));
                 }
                 write(&save);
                 info!(
@@ -247,7 +373,7 @@ pub(super) fn read() -> (SaveFile, SaveLock) {
             } else {
                 info!("hearthmoor: loaded {}", path.display());
             }
-            (save, SaveLock { writable: true })
+            (save, SaveLock::new(true, recipes))
         }
         Parsed::Newer(v) => {
             warn!(
@@ -255,7 +381,7 @@ pub(super) fn read() -> (SaveFile, SaveLock) {
                  Playing without saving, so it is left as it is.",
                 path.display()
             );
-            (SaveFile::default(), SaveLock { writable: false })
+            (SaveFile::default(), SaveLock::new(false, Vec::new()))
         }
         Parsed::Unreadable(e) => {
             // Kept aside rather than overwritten, so a bad edit never costs the game.
@@ -286,10 +412,19 @@ fn write(save: &SaveFile) {
     }
 }
 
-fn snapshot(skills: &Skills, style: CombatStyle, quests: &Quests, b: &Belongings) -> SaveFile {
+fn snapshot(
+    skills: &Skills,
+    style: CombatStyle,
+    quests: &Quests,
+    b: &Belongings,
+    recipes: &[String],
+) -> SaveFile {
+    let mut recipes = recipes.to_vec();
+    normalize_recipes(&mut recipes);
     let mut save = SaveFile {
         version: CURRENT,
         style: Some(style_key(style)),
+        recipes,
         ..default()
     };
     skills.write_save(&mut save);
@@ -375,7 +510,13 @@ pub(super) fn autosave(
         return;
     }
     if lock.writable {
-        write(&snapshot(&skills, *style, &quests, &b));
+        write(&snapshot(
+            &skills,
+            *style,
+            &quests,
+            &b,
+            &lock.preserved_recipes,
+        ));
     }
     *saved_style = Some(*style);
     skills.dirty = false;
@@ -392,6 +533,10 @@ mod tests {
     /// A version 3 save, the last before Attack and Strength: Melee 7 halfway to 8, Defence 3,
     /// Heroic Strike 5, Thunder Clap 2, and the Thunder Clap quest handed in.
     const V3_SAVE: &str = include_str!("../fixtures/save-v3.toml");
+
+    /// A version 4 save, the last before crafting recipes and Mining/Blacksmithing: Attack 7,
+    /// Strength 7, Defence 3, Aggressive style, and "Scrap for the Forge" handed in.
+    const V4_SAVE: &str = include_str!("../fixtures/save-v4.toml");
 
     /// A save written before versions, as the game wrote it on 2026-12-18.
     const V0_SAVE: &str = r#"
@@ -426,9 +571,10 @@ count = 1
         };
         assert_eq!(from, 0);
         // Melee 1, 12 of the 40 to level 2: Attack and Strength 1, 12/40 of the 83.
-        assert_eq!((save.xp["attack"], save.xp["strength"]), (24, 24));
+        assert_eq!((save.xp["attack"], save.xp["strength"]), (24.0, 24.0));
         assert!(!save.xp.contains_key("melee"));
         assert!(save.quests.is_empty());
+        assert!(save.recipes.is_empty());
         assert_eq!(save.style(), CombatStyle::Accurate);
     }
 
@@ -439,14 +585,16 @@ count = 1
         let Parsed::Ok { save, from } = parse(V3_SAVE) else {
             panic!("didn't read");
         };
-        assert_eq!((from, save.version), (3, 4));
+        assert_eq!((from, save.version), (3, CURRENT));
         // Melee 2,477: 416 of the 832 from 7 to 8. New 7 is 650 and 8 is 801: 650 + 416·151/832.
         // Defence 184, exactly level 3, is the new level 3's 174.
-        let want: BTreeMap<String, u64> = [("attack", 725), ("defence", 174), ("strength", 725)]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
+        let want: BTreeMap<String, f64> =
+            [("attack", 725.0), ("defence", 174.0), ("strength", 725.0)]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
         assert_eq!(save.xp, want, "no old keys left");
+        assert!(save.recipes.is_empty());
         let skills = Skills::from_save(&save);
         for (skill, level) in [
             (Skill::Attack, 7),
@@ -509,14 +657,50 @@ count = 1
         assert_eq!(save.name.as_deref(), Some("Aldric"));
         // Melee 2,300 is level 7, 239 of 832 into it; Defence 410 is level 3, 226 of 264.
         assert_eq!(save.xp.len(), 3);
-        assert_eq!(save.xp["attack"], 650 + 239 * 151 / 832);
+        assert_eq!(save.xp["attack"], (650 + 239 * 151 / 832) as f64);
         assert_eq!(save.xp["strength"], save.xp["attack"]);
-        assert_eq!(save.xp["defence"], 174 + 226 * 102 / 264);
+        assert_eq!(save.xp["defence"], (174 + 226 * 102 / 264) as f64);
         assert!(save.quests["wolves"].done);
         assert_eq!(save.quests["discipline"].progress, vec![2]);
+        assert!(save.recipes.is_empty());
         let items = save.items.unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].count, 1);
+    }
+
+    #[test]
+    fn a_version_4_save_seeds_copper_dagger_when_scrap_is_done() {
+        let Parsed::Ok { save, from } = parse(V4_SAVE) else {
+            panic!("didn't read");
+        };
+        assert_eq!((from, save.version), (4, CURRENT));
+        assert_eq!(save.recipes, vec!["copper_dagger".to_string()]);
+        assert_eq!(save.style(), CombatStyle::Aggressive);
+        assert_eq!(save.xp["attack"], 725.0);
+        assert_eq!(save.xp["strength"], 725.0);
+        assert_eq!(save.xp["defence"], 174.0);
+        let skills = Skills::from_save(&save);
+        assert_eq!(skills.level(Skill::Attack), 7);
+        assert_eq!(skills.level(Skill::Mining), 1);
+        assert_eq!(skills.level(Skill::Blacksmithing), 1);
+    }
+
+    #[test]
+    fn a_version_4_save_without_scrap_done_leaves_recipes_empty() {
+        let v4_no_scrap = r#"
+version = 4
+name = "Aldric"
+[xp]
+attack = 120
+[quests.scrap]
+done = false
+progress = [3]
+"#;
+        let Parsed::Ok { save, from } = parse(v4_no_scrap) else {
+            panic!("didn't read");
+        };
+        assert_eq!((from, save.version), (4, CURRENT));
+        assert!(save.recipes.is_empty());
     }
 
     #[test]
@@ -526,17 +710,17 @@ count = 1
             else {
                 panic!("version {v} didn't read");
             };
-            // 184 is the old curve's level 3, which is 174 on the new one; a version 4 save
+            // 184 is the old curve's level 3, which is 174 on the new one; a version 4+ save
             // already holds new XP, so it is kept as it is.
-            let want = if v < 4 { 174 } else { 184 };
+            let want = if v < 4 { 174.0 } else { 184.0 };
             assert_eq!((from, save.version, save.xp["defence"]), (v, CURRENT, want));
         }
     }
 
     #[test]
     fn a_save_from_a_newer_build_is_refused() {
-        assert_eq!(CURRENT, 4);
-        assert_eq!(parse("version = 5\n"), Parsed::Newer(5));
+        assert_eq!(CURRENT, 5);
+        assert_eq!(parse("version = 6\n"), Parsed::Newer(6));
         assert_eq!(
             parse(&format!("version = {}\n", CURRENT + 1)),
             Parsed::Newer(CURRENT + 1)
@@ -564,13 +748,31 @@ count = 1
         assert!(matches!(parse("xp = ["), Parsed::Unreadable(_)));
         assert!(matches!(parse("version = -1"), Parsed::Unreadable(_)));
         assert!(matches!(parse("version = \"two\""), Parsed::Unreadable(_)));
+        assert!(matches!(
+            parse("version = 5\n[xp]\nmining = -1\n"),
+            Parsed::Unreadable(_)
+        ));
+        assert!(matches!(
+            parse("version = 5\n[xp]\nmining = -0.5\n"),
+            Parsed::Unreadable(_)
+        ));
+        assert!(matches!(
+            parse("version = 5\n[xp]\nmining = nan\n"),
+            Parsed::Unreadable(_)
+        ));
+        assert!(matches!(
+            parse("version = 5\n[xp]\nmining = inf\n"),
+            Parsed::Unreadable(_)
+        ));
     }
 
     #[test]
     fn a_save_round_trips() {
         let mut save = SaveFile::default();
-        save.xp.insert("attack".into(), 725);
-        save.xp.insert("defence".into(), 77);
+        save.xp.insert("attack".into(), 725.0);
+        save.xp.insert("defence".into(), 77.0);
+        save.xp.insert("mining".into(), 17.5);
+        save.xp.insert("blacksmithing".into(), 25.0);
         save.style = Some(style_key(CombatStyle::Aggressive));
         save.quests.insert(
             "wolves".into(),
@@ -580,6 +782,16 @@ count = 1
             },
         );
         save.name = Some("Aldric".into());
+        save.recipes = vec![
+            "smelt_copper".into(),
+            "copper_dagger".into(),
+            "smelt_copper".into(),
+        ];
+        normalize_recipes(&mut save.recipes);
+        assert_eq!(
+            save.recipes,
+            vec!["copper_dagger".to_string(), "smelt_copper".to_string()]
+        );
         save.items = Some(vec![
             ItemSave {
                 slot: 15,
@@ -598,12 +810,44 @@ count = 1
         let text = toml::to_string(&save).unwrap();
         assert!(text.starts_with(&format!("version = {CURRENT}")));
         assert!(text.contains("style = \"aggressive\""), "{text}");
+        assert!(text.contains("attack = 725\n"), "{text}");
+        assert!(text.contains("mining = 17.5\n"), "{text}");
+        assert!(text.contains("blacksmithing = 25\n"), "{text}");
         let Parsed::Ok { save: back, from } = parse(&text) else {
             panic!("didn't read");
         };
         assert_eq!(from, CURRENT);
         assert_eq!(back.style(), CombatStyle::Aggressive);
         assert_eq!(back, save);
+
+        let skills = Skills::from_save(&back);
+        assert_eq!(skills.xp(Skill::Attack), 725);
+        assert_eq!(skills.xp(Skill::Mining), 17);
+        assert_eq!(skills.xp_exact(Skill::Mining), 17.5);
+        assert_eq!(skills.xp(Skill::Blacksmithing), 25);
+        assert_eq!(skills.xp_exact(Skill::Blacksmithing), 25.0);
+    }
+
+    #[test]
+    fn snapshot_preserves_and_normalizes_recipes() {
+        let book = super::super::quests::Book::northshire();
+        let zone = super::super::data::Zone::load_or_empty();
+        let Parsed::Ok { save: upgraded, .. } = parse(V4_SAVE) else {
+            panic!("didn't read v4");
+        };
+        let lock = SaveLock::new(true, upgraded.recipes.clone());
+        let skills = Skills::from_save(&upgraded);
+        let quests = Quests::new(book, &upgraded);
+        let b = belongings(&upgraded, &quests.book, &zone);
+        let snap = snapshot(
+            &skills,
+            upgraded.style(),
+            &quests,
+            &b,
+            &lock.preserved_recipes,
+        );
+        assert_eq!(snap.version, CURRENT);
+        assert_eq!(snap.recipes, vec!["copper_dagger".to_string()]);
     }
 
     #[test]

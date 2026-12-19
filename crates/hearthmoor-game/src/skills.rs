@@ -1,6 +1,6 @@
-//! Combat skills that level 1–99 by use, RuneScape-style: Attack, Strength and Defence, on
-//! RuneScape's XP curve. Abilities do not level; they unlock at skill levels ([`super::abilities`]).
-//! Saved with the rest of the game by [`super::save`].
+//! Skills that level 1–99 by use, RuneScape-style: Attack, Strength, Defence, Mining and
+//! Blacksmithing, on RuneScape's XP curve. Abilities do not level; they unlock at skill levels
+//! ([`super::abilities`]). Saved with the rest of the game by [`super::save`].
 
 use std::sync::LazyLock;
 
@@ -11,10 +11,13 @@ use super::save::SaveFile;
 
 pub(super) const MAX_LEVEL: u32 = 99;
 
+/// Maximum exact integer XP representable in `f64` (`2^53`), far above level 99.
+const MAX_XP: f64 = 9_007_199_254_740_992.0;
+
 /// XP per point of damage, dealt or taken.
 pub(super) const XP_PER_DAMAGE: f32 = 4.0;
 
-/// Room for Ranged and Magic: a new variant goes in [`Skill::ALL`], with its key, name and colour;
+/// Room for further skills: a new variant goes in [`Skill::ALL`], with its key, name and colour;
 /// the XP array, the save and the skills window follow the list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,16 +28,30 @@ pub(super) enum Skill {
     Strength,
     /// Damage taken; later, armour unlocks.
     Defence,
+    /// Gathering ore from veins.
+    Mining,
+    /// Smelting bars and forging gear.
+    Blacksmithing,
 }
 
 impl Skill {
-    pub(super) const ALL: [Skill; 3] = [Skill::Attack, Skill::Strength, Skill::Defence];
+    pub(super) const ALL: [Skill; 5] = [
+        Skill::Attack,
+        Skill::Strength,
+        Skill::Defence,
+        Skill::Mining,
+        Skill::Blacksmithing,
+    ];
+
+    pub(super) const COMBAT: [Skill; 3] = [Skill::Attack, Skill::Strength, Skill::Defence];
 
     pub(super) fn name(self) -> &'static str {
         match self {
             Skill::Attack => "Attack",
             Skill::Strength => "Strength",
             Skill::Defence => "Defence",
+            Skill::Mining => "Mining",
+            Skill::Blacksmithing => "Blacksmithing",
         }
     }
 
@@ -44,6 +61,8 @@ impl Skill {
             Skill::Attack => "attack",
             Skill::Strength => "strength",
             Skill::Defence => "defence",
+            Skill::Mining => "mining",
+            Skill::Blacksmithing => "blacksmithing",
         }
     }
 
@@ -57,6 +76,8 @@ impl Skill {
             Skill::Attack => 0xE05A4C,
             Skill::Strength => 0xF2A53A,
             Skill::Defence => 0x5C9BE0,
+            Skill::Mining => 0x4EC2B0,
+            Skill::Blacksmithing => 0xC282D6,
         }
     }
 
@@ -124,13 +145,19 @@ pub(super) fn level_for_xp(xp: u64) -> u32 {
 
 #[derive(Resource)]
 pub(super) struct Skills {
-    xp: [u64; Skill::ALL.len()],
+    xp: [f64; Skill::ALL.len()],
     /// Changed since the last save.
     pub(super) dirty: bool,
 }
 
 impl Skills {
+    /// Whole XP accumulated for `s` (floored from exact fractional XP).
     pub(super) fn xp(&self, s: Skill) -> u64 {
+        self.xp[s.index()].floor() as u64
+    }
+
+    /// Exact accumulated XP for `s`, preserving fractional awards such as 17.5 per ore.
+    pub(super) fn xp_exact(&self, s: Skill) -> f64 {
         self.xp[s.index()]
     }
 
@@ -168,40 +195,45 @@ impl Skills {
         Skill::ALL.iter().map(|s| self.level(*s)).sum()
     }
 
-    /// The hero's combat level: the mean of the combat skills, which starts at 1 and tracks the
-    /// creatures' levels as the zone's do.
+    /// The hero's combat level: the mean of the combat skills (Attack, Strength, Defence), which
+    /// starts at 1 and tracks the creatures' levels as the zone's do.
     pub(super) fn combat_level(&self) -> u32 {
-        (self.total_level() / Skill::ALL.len() as u32).max(1)
+        let sum: u32 = Skill::COMBAT.iter().map(|s| self.level(*s)).sum();
+        (sum / Skill::COMBAT.len() as u32).max(1)
     }
 
     /// Adds XP; the new level when it crossed one.
     pub(super) fn add(&mut self, s: Skill, amount: f32) -> Option<(Skill, u32)> {
-        let amount = amount.round().max(0.0) as u64;
-        if amount == 0 {
+        if !amount.is_finite() || amount <= 0.0 {
             return None;
         }
         let before = self.level(s);
         let i = s.index();
-        self.xp[i] = self.xp[i].saturating_add(amount);
+        self.xp[i] = (self.xp[i] + f64::from(amount)).clamp(0.0, MAX_XP);
         self.dirty = true;
         let after = self.level(s);
         (after > before).then_some((s, after))
     }
 
-    /// Damage the hero dealt trains the style's skill.
+    /// Damage the hero dealt trains the style's skill (rounded per hit to match 2a combat XP).
     pub(super) fn train_dealt(&mut self, style: CombatStyle, damage: f32) -> Option<(Skill, u32)> {
-        self.add(style.skill(), damage * XP_PER_DAMAGE)
+        self.add(style.skill(), (damage * XP_PER_DAMAGE).round())
     }
 
-    /// Damage the hero took trains Defence.
+    /// Damage the hero took trains Defence (rounded per hit to match 2a combat XP).
     pub(super) fn train_taken(&mut self, damage: f32) -> Option<(Skill, u32)> {
-        self.add(Skill::Defence, damage * XP_PER_DAMAGE)
+        self.add(Skill::Defence, (damage * XP_PER_DAMAGE).round())
     }
 
     pub(super) fn from_save(save: &SaveFile) -> Self {
-        let mut xp = [0; Skill::ALL.len()];
+        let mut xp = [0.0; Skill::ALL.len()];
         for s in Skill::ALL {
-            xp[s.index()] = save.xp.get(s.key()).copied().unwrap_or(0);
+            let v = save.xp.get(s.key()).copied().unwrap_or(0.0);
+            xp[s.index()] = if v.is_finite() && v > 0.0 {
+                v.min(MAX_XP)
+            } else {
+                0.0
+            };
         }
         Self { xp, dirty: false }
     }
@@ -209,7 +241,7 @@ impl Skills {
     pub(super) fn write_save(&self, save: &mut SaveFile) {
         save.xp = Skill::ALL
             .iter()
-            .map(|s| (s.key().to_string(), self.xp(*s)))
+            .map(|s| (s.key().to_string(), self.xp_exact(*s)))
             .collect();
     }
 }
@@ -220,7 +252,7 @@ mod tests {
 
     fn blank() -> Skills {
         Skills {
-            xp: [0; Skill::ALL.len()],
+            xp: [0.0; Skill::ALL.len()],
             dirty: false,
         }
     }
@@ -312,12 +344,83 @@ mod tests {
     }
 
     #[test]
+    fn combat_training_rounds_per_hit_without_fractional_drift() {
+        let mut s = blank();
+        s.train_dealt(CombatStyle::Accurate, 3.7); // 14.8 -> 15
+        s.train_taken(2.3); // 9.2 -> 9
+        s.train_taken(0.1); // 0.4 -> 0 (no tiny fractional dust)
+        assert_eq!(s.xp_exact(Skill::Attack), 15.0);
+        assert_eq!(s.xp_exact(Skill::Defence), 9.0);
+    }
+
+    #[test]
     fn combat_level_starts_at_one() {
         let mut s = blank();
         assert_eq!(s.combat_level(), 1);
-        for skill in Skill::ALL {
+        for skill in Skill::COMBAT {
             s.add(skill, xp_for_level(6) as f32);
         }
         assert_eq!(s.combat_level(), 6);
+    }
+
+    #[test]
+    fn gathering_and_crafting_skills_do_not_inflate_combat_level() {
+        let mut s = blank();
+        s.add(Skill::Mining, xp_for_level(MAX_LEVEL) as f32);
+        s.add(Skill::Blacksmithing, xp_for_level(MAX_LEVEL) as f32);
+        assert_eq!(s.level(Skill::Mining), MAX_LEVEL);
+        assert_eq!(s.level(Skill::Blacksmithing), MAX_LEVEL);
+        assert_eq!(s.combat_level(), 1);
+        assert_eq!(s.total_level(), 3 + 2 * MAX_LEVEL);
+    }
+
+    #[test]
+    fn fractional_xp_accumulates_exactly_and_ignores_invalid_amounts() {
+        let mut s = blank();
+        assert_eq!(s.add(Skill::Mining, 0.0), None);
+        assert_eq!(s.add(Skill::Mining, -5.0), None);
+        assert_eq!(s.add(Skill::Mining, f32::NAN), None);
+        assert_eq!(s.add(Skill::Mining, f32::INFINITY), None);
+        assert!(!s.dirty);
+
+        assert_eq!(s.add(Skill::Mining, 17.5), None);
+        assert_eq!(s.xp(Skill::Mining), 17);
+        assert_eq!(s.xp_exact(Skill::Mining), 17.5);
+        assert!(s.dirty);
+
+        assert_eq!(s.add(Skill::Mining, 17.5), None);
+        assert_eq!(s.xp(Skill::Mining), 35);
+        assert_eq!(s.xp_exact(Skill::Mining), 35.0);
+
+        // Five ores (87.5 XP) crosses level 2 (83 XP).
+        assert_eq!(s.add(Skill::Mining, 17.5), None);
+        assert_eq!(s.add(Skill::Mining, 17.5), None);
+        assert_eq!(s.add(Skill::Mining, 17.5), Some((Skill::Mining, 2)));
+        assert_eq!(s.xp(Skill::Mining), 87);
+        assert_eq!(s.xp_exact(Skill::Mining), 87.5);
+    }
+
+    #[test]
+    fn fractional_xp_survives_save_round_trip() {
+        let mut a = Skills::from_save(&SaveFile::default());
+        a.add(Skill::Mining, 17.5);
+        a.add(Skill::Blacksmithing, 12.5);
+        let mut save = SaveFile::default();
+        a.write_save(&mut save);
+        let b = Skills::from_save(&save);
+        assert_eq!(b.xp_exact(Skill::Mining), 17.5);
+        assert_eq!(b.xp(Skill::Mining), 17);
+        assert_eq!(b.xp_exact(Skill::Blacksmithing), 12.5);
+        assert_eq!(b.xp(Skill::Blacksmithing), 12);
+    }
+
+    #[test]
+    fn skill_colors_are_distinct() {
+        let colors: Vec<u32> = Skill::ALL.iter().map(|s| s.color()).collect();
+        for i in 0..colors.len() {
+            for j in i + 1..colors.len() {
+                assert_ne!(colors[i], colors[j]);
+            }
+        }
     }
 }

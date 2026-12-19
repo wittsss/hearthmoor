@@ -438,7 +438,69 @@ impl Inventory {
     /// Whether anything in the array is `entry`.
     #[cfg(test)]
     pub(super) fn holds(&self, entry: u32) -> bool {
+        self.has_item(entry)
+    }
+
+    /// Total count of `entry` across backpack slots (`PACK_FIRST..SLOTS`).
+    #[allow(dead_code)] // waiting for gathering/crafting (2b-gather, 2b-craft)
+    pub(super) fn count_of(&self, entry: u32) -> u32 {
+        (PACK_FIRST..SLOTS as u8)
+            .filter_map(|s| self.get(s))
+            .filter(|st| st.entry == entry)
+            .fold(0u32, |acc, st| acc.saturating_add(st.count))
+    }
+
+    /// Whether `entry` is present anywhere in worn or backpack slots (`0..SLOTS`).
+    #[allow(dead_code)] // waiting for gathering/crafting (2b-gather, 2b-craft)
+    pub(super) fn has_item(&self, entry: u32) -> bool {
         self.items().any(|(_, s)| s.entry == entry)
+    }
+
+    /// Atomically removes `count` of `entry` across backpack slots (`PACK_FIRST..SLOTS`),
+    /// returning the object changes to stream back to the client. Returns `None` without mutating
+    /// if the backpack holds fewer than `count`.
+    #[allow(dead_code)] // waiting for crafting (2b-craft)
+    pub(super) fn remove_entry_change(&mut self, entry: u32, count: u32) -> Option<Change> {
+        if count == 0 {
+            return Some(Change::default());
+        }
+        if self.count_of(entry) < count {
+            return None;
+        }
+        let mut left = count;
+        let mut change = Change::default();
+        for s in PACK_FIRST..SLOTS as u8 {
+            if left == 0 {
+                break;
+            }
+            let Some(st) = self.slots[usize::from(s)] else {
+                continue;
+            };
+            if st.entry != entry {
+                continue;
+            }
+            if st.count <= left {
+                left -= st.count;
+                self.slots[usize::from(s)] = None;
+                change.destroyed.push(st.guid);
+            } else {
+                let rest = Stack {
+                    count: st.count - left,
+                    ..st
+                };
+                self.slots[usize::from(s)] = Some(rest);
+                change.recounted.push(rest);
+                left = 0;
+            }
+        }
+        Some(change)
+    }
+
+    /// Atomically removes `count` of `entry` across backpack slots (`PACK_FIRST..SLOTS`).
+    /// Returns `false` without mutating if the backpack holds fewer than `count`.
+    #[allow(dead_code)] // waiting for crafting (2b-craft)
+    pub(super) fn remove_entry(&mut self, entry: u32, count: u32) -> bool {
+        self.remove_entry_change(entry, count).is_some()
     }
 
     /// Armor of everything worn and not broken.
@@ -706,5 +768,80 @@ mod tests {
         assert!(benilla_protocol::guid::is_item(a));
         assert_eq!(inv.slot_of(b), Some(PACK_FIRST));
         assert!(inv.holds(BRACERS));
+    }
+
+    #[test]
+    fn count_of_sums_pack_stacks_and_ignores_equipped_slots() {
+        let mut inv = Inventory::default();
+        assert_eq!(inv.count_of(JERKY), 0);
+        // Worn item does not count toward pack count_of.
+        inv.place(MAIN_HAND, SWORD, 1).unwrap();
+        assert_eq!(inv.count_of(SWORD), 0);
+        // Single stack in pack.
+        inv.place(PACK_FIRST, JERKY, 7).unwrap();
+        assert_eq!(inv.count_of(JERKY), 7);
+        // Multiple stacks across pack slots.
+        inv.place(PACK_FIRST + 2, JERKY, 15).unwrap();
+        inv.place(PACK_FIRST + 5, BRACERS, 1).unwrap();
+        assert_eq!(inv.count_of(JERKY), 22);
+        // Equipped + pack of the same entry: only pack is counted.
+        inv.place(PACK_FIRST + 1, SWORD, 1).unwrap();
+        assert_eq!(inv.count_of(SWORD), 1);
+    }
+
+    #[test]
+    fn has_item_checks_both_worn_and_pack_slots() {
+        let mut inv = Inventory::default();
+        assert!(!inv.has_item(SWORD));
+        assert!(!inv.has_item(JERKY));
+        inv.place(MAIN_HAND, SWORD, 1).unwrap();
+        assert!(inv.has_item(SWORD));
+        inv.place(PACK_FIRST, JERKY, 3).unwrap();
+        assert!(inv.has_item(JERKY));
+    }
+
+    #[test]
+    fn remove_entry_and_change_are_atomic_across_pack_stacks() {
+        let mut inv = Inventory::default();
+        let g1 = inv.place(PACK_FIRST, JERKY, 5).unwrap().guid;
+        let g2 = inv.place(PACK_FIRST + 2, JERKY, 8).unwrap().guid;
+        inv.place(MAIN_HAND, SWORD, 1).unwrap();
+
+        // Removing 0 is a no-op returning an empty Change.
+        let zero = inv.remove_entry_change(JERKY, 0).unwrap();
+        assert_eq!(zero, Change::default());
+        assert_eq!(inv.count_of(JERKY), 13);
+
+        // Short count fails without mutating anything.
+        let before: Vec<(u8, Stack)> = inv.items().collect();
+        assert!(inv.remove_entry_change(JERKY, 14).is_none());
+        assert!(!inv.remove_entry(JERKY, 14));
+        assert!(!inv.remove_entry(SWORD, 1), "worn items are never removed");
+        assert_eq!(inv.items().collect::<Vec<_>>(), before);
+
+        // Partial removal from the first stack.
+        let partial = inv.remove_entry_change(JERKY, 2).unwrap();
+        assert!(partial.destroyed.is_empty());
+        assert_eq!(partial.recounted.len(), 1);
+        assert_eq!(
+            (partial.recounted[0].guid, partial.recounted[0].count),
+            (g1, 3)
+        );
+        assert_eq!(inv.get(PACK_FIRST).unwrap().count, 3);
+        assert_eq!(inv.get(PACK_FIRST + 2).unwrap().count, 8);
+
+        // Removal spanning multiple stacks: destroys first stack, recounts second.
+        let span = inv.remove_entry_change(JERKY, 6).unwrap();
+        assert_eq!(span.destroyed, vec![g1]);
+        assert_eq!(span.recounted.len(), 1);
+        assert_eq!((span.recounted[0].guid, span.recounted[0].count), (g2, 5));
+        assert!(inv.get(PACK_FIRST).is_none());
+        assert_eq!(inv.get(PACK_FIRST + 2).unwrap().count, 5);
+
+        // Exact removal of the remaining stack destroys it cleanly.
+        assert!(inv.remove_entry(JERKY, 5));
+        assert_eq!(inv.count_of(JERKY), 0);
+        assert!(inv.get(PACK_FIRST + 2).is_none());
+        assert!(inv.has_item(SWORD), "worn sword untouched");
     }
 }

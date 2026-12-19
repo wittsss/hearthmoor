@@ -101,13 +101,42 @@ def quest_section(rows, run_count):
     return flags
 
 
+def _levels_format(runs):
+    if any("level_mining" in r for r in runs):
+        return (
+            "levels A/S/D/Mi/Bs",
+            (
+                "level_attack",
+                "level_strength",
+                "level_defence",
+                "level_mining",
+                "level_blacksmithing",
+            ),
+        )
+    if any("level_attack" in r for r in runs):
+        return (
+            "levels A/S/D",
+            ("level_attack", "level_strength", "level_defence"),
+        )
+    return (
+        "levels M/D/HS/TC",
+        ("level_melee", "level_defence", "level_heroic_strike", "level_thunder_clap"),
+    )
+
+
+def _format_levels(r, keys):
+    if all(k in r for k in keys):
+        return "/".join(r[k] for k in keys)
+    if "level_attack" in r:
+        return "/".join(r.get(k, "-") for k in keys)
+    return "/".join(
+        r.get(k, "-")
+        for k in ("level_melee", "level_defence", "level_heroic_strike", "level_thunder_clap")
+    )
+
+
 def run_section(runs):
-    if "level_attack" in runs[0]:
-        level_keys = ("level_attack", "level_strength", "level_defence")
-        level_header = "levels A/S/D"
-    else:
-        level_keys = ("level_melee", "level_defence", "level_heroic_strike", "level_thunder_clap")
-        level_header = "levels M/D/HS/TC"
+    levels_header, level_keys = _levels_format(runs)
     out = []
     for r in runs:
         out.append(
@@ -121,14 +150,14 @@ def run_section(runs):
                 r["deaths"],
                 r["xp_per_game_hour"],
                 r["deaths_per_game_hour"],
-                "/".join(r[k] for k in level_keys),
+                _format_levels(r, level_keys),
                 r["copper_end"],
                 r["repair_copper"],
             ]
         )  # fmt: skip
     header = [
         "run", "done", "speed", "game", "real", "quests", "deaths",
-        "xp/game h", "deaths/game h", level_header, "copper end", "repair c",
+        "xp/game h", "deaths/game h", levels_header, "copper end", "repair c",
     ]  # fmt: skip
     print("Per run")
     table(header, out)

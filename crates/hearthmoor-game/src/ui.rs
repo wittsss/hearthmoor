@@ -228,26 +228,27 @@ pub(super) fn setup(
         ],
     ));
 
-    // Skills panel, left.
+    // Skills panel, left: compact vertical spacing so all 5 skills stay clear of the bottom bar
+    // even at smaller window heights.
     let mut skills_panel = commands.spawn((
         panel(Node {
             position_type: PositionType::Absolute,
             left: Val::Px(14.0),
-            top: Val::Px(74.0),
+            top: Val::Px(70.0),
             width: Val::Px(250.0),
-            padding: UiRect::all(Val::Px(12.0)),
-            row_gap: Val::Px(10.0),
+            padding: UiRect::axes(Val::Px(12.0), Val::Px(10.0)),
+            row_gap: Val::Px(7.0),
             flex_direction: FlexDirection::Column,
             ..default()
         }),
         GlobalZIndex(300),
     ));
     skills_panel.with_children(|p| {
-        p.spawn(text(f, "SKILLS", 18.0, GOLD));
+        p.spawn(text(f, "SKILLS", 16.0, GOLD));
         for (i, skill) in Skill::ALL.iter().enumerate() {
             p.spawn(Node {
                 flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(3.0),
+                row_gap: Val::Px(2.0),
                 ..default()
             })
             .with_children(|row| {
@@ -256,10 +257,10 @@ pub(super) fn setup(
                     ..default()
                 })
                 .with_children(|line| {
-                    line.spawn(text(f, skill.name(), 15.0, TEXT));
-                    line.spawn((text(f, "Lv 1", 15.0, GOLD), SkillLevel(i)));
+                    line.spawn(text(f, skill.name(), 14.0, TEXT));
+                    line.spawn((text(f, "Lv 1", 14.0, GOLD), SkillLevel(i)));
                 });
-                row.spawn(bar(7.0, skill.color(), SkillFill(i)));
+                row.spawn(bar(6.0, skill.color(), SkillFill(i)));
                 row.spawn((text(f, "", 11.0, DIM), SkillXp(i)));
             });
         }
