@@ -1,9 +1,10 @@
 //! Data-driven crafting: the recipe book (`content/recipes.toml`, built into the binary),
 //! the hero's known recipes, pure validation and execution against the backpack, and a
-//! portable Bevy UI panel for Forge (smelting) and Anvil (smithing) stations.
+//! portable Bevy UI panel for Forge (smelting), Anvil (smithing), and station-less (Alchemy)
+//! recipes.
 //!
-//! Recipes use semantic keys (`copper_ore`, `smelt_copper`, `forge`, `anvil`); the client item
-//! entries live only in `[item_map]` inside `recipes.toml`.
+//! Recipes use semantic keys (`copper_ore`, `smelt_copper`, `forge`, `anvil`, `peacebloom`);
+//! the client item entries live only in `[item_map]` inside `recipes.toml`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
@@ -18,6 +19,7 @@ use super::hero::Hero;
 use super::inventory::{Change, Inventory, PACK_FIRST};
 use super::quests::Quests;
 use super::realm::{self, Belongings};
+use super::settings::SettingsMenu;
 use super::skills::{Skill, Skills};
 use super::sounds;
 use super::ui::{panel, rgb, text, Chronicle, DIM, GOLD, TEXT};
@@ -90,10 +92,12 @@ pub(super) struct Ingredient {
 pub(super) struct RecipeDef {
     pub(super) key: String,
     pub(super) name: String,
-    /// Semantic skill key (e.g. `"mining"`, `"blacksmithing"`).
+    /// Semantic skill key (e.g. `"mining"`, `"blacksmithing"`, `"alchemy"`).
     pub(super) skill: String,
     pub(super) level: u32,
-    pub(super) station: StationKind,
+    /// Required crafting station, or `None` when the recipe crafts anywhere.
+    #[serde(default)]
+    pub(super) station: Option<StationKind>,
     #[serde(default)]
     pub(super) default_known: bool,
     pub(super) inputs: Vec<Ingredient>,
@@ -120,7 +124,7 @@ impl RecipeBook {
         self.item_map.get(item_key).copied()
     }
 
-    pub(super) fn recipes_at(&self, station: StationKind) -> Vec<&RecipeDef> {
+    pub(super) fn recipes_at(&self, station: Option<StationKind>) -> Vec<&RecipeDef> {
         let mut out: Vec<_> = self
             .recipe
             .iter()
@@ -316,10 +320,11 @@ pub(super) struct CraftEvent {
     pub(super) output_count: u32,
 }
 
-/// Requests opening the crafting UI for a specific station kind (e.g. clicking a forge or anvil).
+/// Requests opening the crafting UI for a specific station kind, or `None` for station-less
+/// recipes (e.g. Alchemy).
 #[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct OpenCraftPanel {
-    pub(super) station: StationKind,
+    pub(super) station: Option<StationKind>,
 }
 
 /// Why a recipe cannot be crafted right now.
@@ -375,11 +380,13 @@ pub(super) fn can_craft(
     if !known {
         return Err(CraftRefusal::UnknownRecipe);
     }
-    if at_station != Some(recipe.station) {
-        return Err(CraftRefusal::WrongStation {
-            required: recipe.station,
-            current: at_station,
-        });
+    if let Some(required) = recipe.station {
+        if at_station != Some(required) {
+            return Err(CraftRefusal::WrongStation {
+                required,
+                current: at_station,
+            });
+        }
     }
     if skill_level < recipe.level {
         return Err(CraftRefusal::SkillTooLow {
@@ -408,11 +415,29 @@ pub(super) fn can_craft(
 }
 
 /// Counts how many of `entry` are in the backpack (equipment slots are never consumed).
-fn pack_count(inv: &Inventory, entry: u32) -> u32 {
+pub(super) fn pack_count(inv: &Inventory, entry: u32) -> u32 {
     inv.items()
         .filter(|(slot, st)| *slot >= PACK_FIRST && st.entry == entry)
         .map(|(_, st)| st.count)
         .sum()
+}
+
+/// Whether `inv` has room for `recipe`'s output after consuming its reagent inputs.
+pub(super) fn has_pack_room(
+    recipe_book: &RecipeBook,
+    recipe: &RecipeDef,
+    inv: &Inventory,
+    defs: &[ItemDef],
+) -> bool {
+    let mut trial = inv.clone();
+    for input in &recipe.inputs {
+        if let Some(entry) = recipe_book.item_entry(&input.item) {
+            consume_from_pack(&mut trial, entry, input.count);
+        }
+    }
+    recipe_book
+        .item_entry(&recipe.output.item)
+        .is_some_and(|e| trial.add(defs, e, recipe.output.count).is_ok())
 }
 
 /// Removes `count` of `entry` from backpack slots, returning the resulting [`Change`].
@@ -524,29 +549,72 @@ fn format_xp(xp: f32) -> String {
     }
 }
 
-/// State of the toggleable Forge/Anvil crafting UI panel.
+fn tab_name(station: Option<StationKind>) -> &'static str {
+    match station {
+        None => "Alchemy",
+        Some(s) => s.name(),
+    }
+}
+
+fn tab_heading(station: Option<StationKind>) -> &'static str {
+    match station {
+        None => "Alchemy — Brewing",
+        Some(s) => s.heading(),
+    }
+}
+
+/// The crafting tabs usable where the hero stands: any nearby station plus station-less recipes.
+pub(super) fn usable_tabs(near_station: impl Fn(StationKind) -> bool) -> Vec<Option<StationKind>> {
+    let mut tabs = Vec::with_capacity(StationKind::ALL.len() + 1);
+    for kind in StationKind::ALL {
+        if near_station(kind) {
+            tabs.push(Some(kind));
+        }
+    }
+    tabs.push(None);
+    tabs
+}
+
+/// Resolves the active tab to one usable where the hero stands, falling back to station-less
+/// recipes when the hero walks away from a station.
+fn active_tab(
+    requested: Option<StationKind>,
+    usable: &[Option<StationKind>],
+) -> Option<StationKind> {
+    if usable.contains(&requested) {
+        requested
+    } else {
+        None
+    }
+}
+
+/// State of the toggleable crafting UI panel (Forge, Anvil, or station-less Alchemy).
 #[derive(Resource, Default)]
 pub(super) struct CraftPanel {
+    pub(super) open: bool,
     pub(super) station: Option<StationKind>,
     pub(super) rev: u32,
 }
 
 impl CraftPanel {
-    pub(super) fn open(&mut self, station: StationKind) {
-        if self.station != Some(station) {
-            self.station = Some(station);
+    pub(super) fn open(&mut self, station: Option<StationKind>) {
+        if !self.open || self.station != station {
+            self.open = true;
+            self.station = station;
             self.rev = self.rev.wrapping_add(1);
         }
     }
 
     pub(super) fn close(&mut self) {
-        if self.station.take().is_some() {
+        if self.open {
+            self.open = false;
+            self.station = None;
             self.rev = self.rev.wrapping_add(1);
         }
     }
 
-    pub(super) fn toggle(&mut self, default_station: StationKind) {
-        if self.station.is_some() {
+    pub(super) fn toggle(&mut self, default_station: Option<StationKind>) {
+        if self.open {
             self.close();
         } else {
             self.open(default_station);
@@ -559,7 +627,7 @@ pub(super) struct CraftPanelRoot;
 
 #[derive(Component, Clone, Debug)]
 pub(super) enum CraftAction {
-    SwitchStation(StationKind),
+    SwitchStation(Option<StationKind>),
     Craft(String),
     Close,
 }
@@ -613,27 +681,29 @@ pub(super) fn sync_quest_recipes(
     }
 }
 
-/// Opens the panel on [`OpenCraftPanel`] or [`StationClicked`] messages, toggles on `K`, and
-/// closes on `Escape`.
+/// Opens the panel on [`OpenCraftPanel`] or [`StationClicked`] messages, toggles on `K`
+/// (opening to station-less Alchemy recipes, alongside any nearby station tabs), and closes on
+/// `Escape`.
 pub(super) fn panel_input(
     keys: Res<ButtonInput<KeyCode>>,
+    settings_menu: Option<Res<SettingsMenu>>,
     mut open_events: MessageReader<OpenCraftPanel>,
     mut station_clicks: MessageReader<StationClicked>,
     mut panel: ResMut<CraftPanel>,
-    mut last_station: Local<Option<StationKind>>,
 ) {
     for ev in station_clicks.read() {
         let station: StationKind = ev.kind.into();
-        *last_station = Some(station);
-        panel.open(station);
+        panel.open(Some(station));
     }
     for ev in open_events.read() {
-        *last_station = Some(ev.station);
         panel.open(ev.station);
     }
+    if settings_menu.is_some_and(|m| m.blocks_abilities()) {
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyK) {
-        panel.toggle(last_station.unwrap_or(StationKind::Forge));
-    } else if keys.just_pressed(KeyCode::Escape) && panel.station.is_some() {
+        panel.toggle(None);
+    } else if keys.just_pressed(KeyCode::Escape) && panel.open {
         panel.close();
     }
 }
@@ -685,9 +755,9 @@ pub(super) fn panel_actions(
     mut chronicle: ResMut<Chronicle>,
     mut craft_events: MessageWriter<CraftEvent>,
 ) {
-    let Some(station) = panel.station else {
+    if !panel.open {
         return;
-    };
+    }
     let pressed = actions
         .iter()
         .find(|(i, _)| **i == Interaction::Pressed)
@@ -702,13 +772,14 @@ pub(super) fn panel_actions(
                 chronicle.say("Unknown recipe.", ERR_COLOR);
                 return;
             };
-            let near = hero.single().ok().is_some_and(|tf| {
-                gather::near_station(tf.translation, station.to_gather(), stations)
+            let at_station = recipe.station.filter(|st| {
+                hero.single().ok().is_some_and(|tf| {
+                    gather::near_station(tf.translation, st.to_gather(), stations)
+                })
             });
             if craft_recipe(
                 recipe,
-                station,
-                near,
+                at_station,
                 link.as_deref(),
                 &zone,
                 &skills,
@@ -723,15 +794,14 @@ pub(super) fn panel_actions(
     }
 }
 
-/// Crafts `recipe` at `station` (`near`: the hero stands at one) as the panel's button does:
-/// [`execute_craft`] against the pack, the client's item updates, the chronicle line and the
-/// [`CraftEvent`] that trains the skill. `true` when it was crafted; a refusal says why in the
-/// chronicle and changes nothing.
+/// Crafts `recipe` at `at_station` (`None` when not at a station, which station-less recipes
+/// allow) as the panel's button does: [`execute_craft`] against the pack, the client's item
+/// updates, the chronicle line and the [`CraftEvent`] that trains the skill. `true` when it was
+/// crafted; a refusal says why in the chronicle and changes nothing.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn craft_recipe(
     recipe: &RecipeDef,
-    station: StationKind,
-    near: bool,
+    at_station: Option<StationKind>,
     link: Option<&OfflineLink>,
     zone: &Zone,
     skills: &Skills,
@@ -747,7 +817,7 @@ pub(super) fn craft_recipe(
         recipe,
         known.knows(&recipe.key),
         lv,
-        near.then_some(station),
+        at_station,
         &mut belongings.inv,
         &zone.0.item,
     ) {
@@ -784,8 +854,17 @@ pub(super) fn craft_recipe(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct PanelStamp {
+    panel_rev: u32,
+    known_rev: u32,
+    inv_rev: u32,
+    near_forge: bool,
+    near_anvil: bool,
+}
+
 /// Rebuilds the crafting panel whenever its state, known recipes, inventory, station proximity,
-/// or skills change.
+/// or skills change. Lists only recipes usable where the hero stands.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_panel(
     mut commands: Commands,
@@ -797,15 +876,21 @@ pub(super) fn draw_panel(
     panel_state: Res<CraftPanel>,
     hero: Query<&Transform, With<Hero>>,
     stations: Query<(&Transform, &CraftingStation)>,
-    mut shown: Local<Option<(u32, u32, u32, bool)>>,
+    mut shown: Local<Option<PanelStamp>>,
     mut root: Query<(Entity, &mut Node), With<CraftPanelRoot>>,
 ) {
-    let near = panel_state.station.is_some_and(|st| {
-        hero.single()
-            .ok()
-            .is_some_and(|tf| gather::near_station(tf.translation, st.to_gather(), stations))
-    });
-    let stamp = (panel_state.rev, known.rev, belongings.rev, near);
+    let hero_pos = hero.single().ok().map(|tf| tf.translation);
+    let near_forge = hero_pos
+        .is_some_and(|pos| gather::near_station(pos, gather::StationKind::Forge, stations.iter()));
+    let near_anvil = hero_pos
+        .is_some_and(|pos| gather::near_station(pos, gather::StationKind::Anvil, stations.iter()));
+    let stamp = PanelStamp {
+        panel_rev: panel_state.rev,
+        known_rev: known.rev,
+        inv_rev: belongings.rev,
+        near_forge,
+        near_anvil,
+    };
     if !skills.is_changed() && *shown == Some(stamp) {
         return;
     }
@@ -815,11 +900,18 @@ pub(super) fn draw_panel(
         return;
     };
     commands.entity(root).despawn_related::<Children>();
-    let Some(station) = panel_state.station else {
+    if !panel_state.open {
         node.display = Display::None;
         return;
-    };
+    }
     node.display = Display::Flex;
+
+    let near = |kind: StationKind| match kind {
+        StationKind::Forge => near_forge,
+        StationKind::Anvil => near_anvil,
+    };
+    let tabs = usable_tabs(near);
+    let active = active_tab(panel_state.station, &tabs);
 
     let f = font(&assets);
     let recipe_book = book();
@@ -838,7 +930,7 @@ pub(super) fn draw_panel(
             ..default()
         })
         .with_children(|hdr| {
-            hdr.spawn(text(&f, station.heading(), 19.0, GOLD));
+            hdr.spawn(text(&f, tab_heading(active), 19.0, GOLD));
             hdr.spawn((
                 Button,
                 Node {
@@ -853,7 +945,7 @@ pub(super) fn draw_panel(
             ));
         });
 
-        // Station tabs + hotkey hint.
+        // Usable tabs where the hero stands + hotkey hint.
         p.spawn(Node {
             width: Val::Percent(100.0),
             justify_content: JustifyContent::SpaceBetween,
@@ -866,24 +958,24 @@ pub(super) fn draw_panel(
                 column_gap: Val::Px(6.0),
                 ..default()
             })
-            .with_children(|tabs| {
-                for kind in StationKind::ALL {
-                    let active = kind == station;
-                    tabs.spawn((
+            .with_children(|tab_row| {
+                for &kind in &tabs {
+                    let is_active = kind == active;
+                    tab_row.spawn((
                         Button,
                         Node {
                             padding: UiRect::axes(Val::Px(12.0), Val::Px(4.0)),
                             border: UiRect::all(Val::Px(1.0)),
                             ..default()
                         },
-                        BackgroundColor(rgb(if active { BTN_ACTIVE_BG } else { BTN_BG })),
-                        BorderColor::all(rgb(if active { GOLD } else { BTN_BORDER })),
+                        BackgroundColor(rgb(if is_active { BTN_ACTIVE_BG } else { BTN_BG })),
+                        BorderColor::all(rgb(if is_active { GOLD } else { BTN_BORDER })),
                         CraftAction::SwitchStation(kind),
                         children![text(
                             &f,
-                            kind.name(),
+                            tab_name(kind),
                             13.0,
-                            if active { GOLD } else { TEXT }
+                            if is_active { GOLD } else { TEXT }
                         )],
                     ));
                 }
@@ -891,39 +983,22 @@ pub(super) fn draw_panel(
             bar.spawn(text(&f, "[K] toggle  •  [Esc] close", 12.0, DIM));
         });
 
-        // Recipes list for the selected station.
+        // Recipes list usable in the active view.
         let recipes: Vec<_> = recipe_book
-            .recipes_at(station)
+            .recipes_at(active)
             .into_iter()
             .filter(|r| known.knows(&r.key))
             .collect();
         if recipes.is_empty() {
-            p.spawn(text(&f, "No known recipes for this station.", 14.0, DIM));
+            p.spawn(text(&f, "No known recipes usable here.", 14.0, DIM));
             return;
         }
 
         for r in recipes {
             let sk_name = skill_name(&r.skill);
             let sk_level = skill_level(&skills, &r.skill);
-            let has_room = {
-                let mut trial = belongings.inv.clone();
-                for input in &r.inputs {
-                    if let Some(entry) = recipe_book.item_entry(&input.item) {
-                        consume_from_pack(&mut trial, entry, input.count);
-                    }
-                }
-                recipe_book
-                    .item_entry(&r.output.item)
-                    .is_some_and(|e| trial.add(&zone.0.item, e, r.output.count).is_ok())
-            };
-            let check = can_craft(
-                r,
-                true,
-                sk_level,
-                near.then_some(station),
-                count_in_inv,
-                has_room,
-            );
+            let has_room = has_pack_room(recipe_book, r, &belongings.inv, &zone.0.item);
+            let check = can_craft(r, true, sk_level, active, count_in_inv, has_room);
             let ready = check.is_ok();
             let out_label = item_label(recipe_book, &zone, &r.output.item);
 
@@ -1075,6 +1150,13 @@ mod tests {
             test_item(2651, "Flimsy Chain Bracers", 1),
             test_item(3471, "Copper Chain Vest", 1),
             test_item(10421, "Rough Copper Vest", 1),
+            test_item(2447, "Peacebloom", 20),
+            test_item(765, "Silverleaf", 20),
+            test_item(2449, "Earthroot", 20),
+            test_item(3371, "Empty Vial", 20),
+            test_item(118, "Minor Healing Potion", 5),
+            test_item(2454, "Elixir of Lion's Strength", 5),
+            test_item(5997, "Elixir of Minor Defense", 5),
             test_item(99999, "Junk", 1),
         ]
     }
@@ -1090,7 +1172,14 @@ mod tests {
         assert_eq!(b.item_entry("copper_chain_vest"), Some(3471));
         assert_eq!(b.item_entry("rough_copper_vest"), Some(10421));
         assert_eq!(b.item_entry("flimsy_chain_bracers"), Some(2651));
-        assert_eq!(b.recipe.len(), 6);
+        assert_eq!(b.item_entry("peacebloom"), Some(2447));
+        assert_eq!(b.item_entry("silverleaf"), Some(765));
+        assert_eq!(b.item_entry("earthroot"), Some(2449));
+        assert_eq!(b.item_entry("empty_vial"), Some(3371));
+        assert_eq!(b.item_entry("minor_healing_potion"), Some(118));
+        assert_eq!(b.item_entry("elixir_of_lions_strength"), Some(2454));
+        assert_eq!(b.item_entry("elixir_of_minor_defense"), Some(5997));
+        assert_eq!(b.recipe.len(), 9);
     }
 
     #[test]
@@ -1114,6 +1203,9 @@ mod tests {
         assert!(known.knows("copper_chain_vest"));
         assert!(known.knows("flimsy_chain_bracers"));
         assert!(known.knows("rough_copper_vest"));
+        assert!(known.knows("minor_healing_potion"));
+        assert!(known.knows("elixir_of_lions_strength"));
+        assert!(known.knows("elixir_of_minor_defense"));
         assert!(!known.knows("copper_dagger"));
 
         assert!(known.learn("copper_dagger"));
@@ -1125,7 +1217,10 @@ mod tests {
                 "copper_chain_vest",
                 "copper_dagger",
                 "copper_mace",
+                "elixir_of_lions_strength",
+                "elixir_of_minor_defense",
                 "flimsy_chain_bracers",
+                "minor_healing_potion",
                 "rough_copper_vest",
                 "smelt_copper"
             ]
@@ -1156,7 +1251,7 @@ mod tests {
                 recipe,
                 true,
                 recipe.level,
-                Some(recipe.station),
+                recipe.station,
                 &mut inv,
                 &defs,
             )
@@ -1554,5 +1649,234 @@ mod tests {
         assert_eq!(skills.xp_exact(Skill::Herbalism), 12.5);
         assert_eq!(skills.xp_exact(Skill::Blacksmithing), 0.0);
         assert_eq!(skills.xp_exact(Skill::Alchemy), 0.0);
+    }
+
+    #[test]
+    fn alchemy_recipes_load_with_vanilla_reagents_and_no_station() {
+        let b = book();
+        type ExpectedRecipe<'a> = (&'a str, &'a [(&'a str, u32)], &'a str);
+        let expected: [ExpectedRecipe<'_>; 3] = [
+            (
+                "minor_healing_potion",
+                &[("peacebloom", 1), ("silverleaf", 1), ("empty_vial", 1)],
+                "minor_healing_potion",
+            ),
+            (
+                "elixir_of_lions_strength",
+                &[("earthroot", 1), ("silverleaf", 1), ("empty_vial", 1)],
+                "elixir_of_lions_strength",
+            ),
+            (
+                "elixir_of_minor_defense",
+                &[("silverleaf", 2), ("empty_vial", 1)],
+                "elixir_of_minor_defense",
+            ),
+        ];
+        for (key, reagents, output) in expected {
+            let r = b.recipe(key).unwrap_or_else(|| panic!("missing {key}"));
+            assert_eq!(r.skill, "alchemy");
+            assert_eq!(r.level, 1);
+            assert_eq!(r.station, None, "{key} needs no station");
+            assert!(r.default_known, "{key} known from the start");
+            let got: Vec<(&str, u32)> = r
+                .inputs
+                .iter()
+                .map(|i| (i.item.as_str(), i.count))
+                .collect();
+            assert_eq!(got, reagents, "{key} reagents");
+            assert_eq!(r.output.item, output);
+            assert_eq!(r.output.count, 1);
+            assert!(r.xp > 0.0);
+        }
+        // Earthroot brew scales higher in XP than the starter Peacebloom/Silverleaf potion.
+        let heal = b.recipe("minor_healing_potion").unwrap();
+        let lion = b.recipe("elixir_of_lions_strength").unwrap();
+        assert!(lion.xp > heal.xp);
+        assert_eq!(b.recipes_at(None).len(), 3);
+    }
+
+    #[test]
+    fn stationless_recipe_crafts_anywhere_and_stationed_still_needs_its_station() {
+        let b = book();
+        let defs = test_defs();
+        let potion = b.recipe("minor_healing_potion").unwrap();
+        let smelt = b.recipe("smelt_copper").unwrap();
+        let vest = b.recipe("rough_copper_vest").unwrap();
+
+        // Station-less Alchemy crafts with no station, or while standing near a Forge or Anvil.
+        for here in [None, Some(StationKind::Forge), Some(StationKind::Anvil)] {
+            let mut inv = Inventory::default();
+            inv.add(&defs, 2447, 1).unwrap(); // Peacebloom
+            inv.add(&defs, 765, 1).unwrap(); // Silverleaf
+            inv.add(&defs, 3371, 1).unwrap(); // Empty Vial
+            let (ev, _) = execute_craft(b, potion, true, 1, here, &mut inv, &defs)
+                .unwrap_or_else(|e| panic!("potion failed at {here:?}: {e:?}"));
+            assert_eq!(ev.recipe_key, "minor_healing_potion");
+            assert_eq!(ev.skill_key, "alchemy");
+            assert_eq!(pack_count(&inv, 118), 1);
+        }
+
+        // Stationed recipes still refuse away from their station (and at the wrong station).
+        let mut ore_inv = Inventory::default();
+        ore_inv.add(&defs, 2770, 2).unwrap();
+        assert_eq!(
+            execute_craft(b, smelt, true, 1, None, &mut ore_inv, &defs),
+            Err(CraftRefusal::WrongStation {
+                required: StationKind::Forge,
+                current: None,
+            })
+        );
+        assert_eq!(pack_count(&ore_inv, 2770), 2);
+
+        let mut bar_inv = Inventory::default();
+        bar_inv.add(&defs, 2840, 2).unwrap();
+        assert_eq!(
+            execute_craft(b, vest, true, 1, None, &mut bar_inv, &defs),
+            Err(CraftRefusal::WrongStation {
+                required: StationKind::Anvil,
+                current: None,
+            })
+        );
+        assert_eq!(
+            execute_craft(
+                b,
+                vest,
+                true,
+                1,
+                Some(StationKind::Forge),
+                &mut bar_inv,
+                &defs
+            ),
+            Err(CraftRefusal::WrongStation {
+                required: StationKind::Anvil,
+                current: Some(StationKind::Forge),
+            })
+        );
+        assert_eq!(pack_count(&bar_inv, 2840), 2);
+
+        // Panel tabs show only what is usable where the hero stands.
+        let away = usable_tabs(|_| false);
+        assert_eq!(away, vec![None]);
+        assert_eq!(active_tab(Some(StationKind::Forge), &away), None);
+        let at_forge = usable_tabs(|st| st == StationKind::Forge);
+        assert_eq!(at_forge, vec![Some(StationKind::Forge), None]);
+        assert_eq!(
+            active_tab(Some(StationKind::Forge), &at_forge),
+            Some(StationKind::Forge)
+        );
+        assert_eq!(active_tab(Some(StationKind::Anvil), &at_forge), None);
+    }
+
+    #[test]
+    fn brewing_consumes_reagents_and_yields_usable_potion_and_elixirs() {
+        use crate::combat::HeroState;
+        use crate::consume::{self, ConsumeCooldowns, UseOutcome};
+        use crate::effects::Effect;
+        use crate::inventory::BAG_PLAYER;
+        use crate::rng::Rng;
+
+        let b = book();
+        let defs = test_defs();
+        let zone = Zone(crate::data::ZoneFile {
+            name: "Test".into(),
+            map: 0,
+            start: [0.0; 3],
+            creature: Vec::new(),
+            spawn: Vec::new(),
+            npc: Vec::new(),
+            item: defs.clone(),
+            loot: Vec::new(),
+            vendor: Vec::new(),
+            gameobject: Vec::new(),
+            go_spawn: Vec::new(),
+        });
+
+        let mut inv = Inventory::default();
+        inv.add(&defs, 2447, 1).unwrap(); // Peacebloom
+        inv.add(&defs, 765, 4).unwrap(); // Silverleaf (1 + 1 + 2)
+        inv.add(&defs, 2449, 1).unwrap(); // Earthroot
+        inv.add(&defs, 3371, 3).unwrap(); // Empty Vials
+
+        // Brew all three alchemy recipes with no station.
+        let mut skills = Skills::from_save(&super::super::save::SaveFile::default());
+        for key in [
+            "minor_healing_potion",
+            "elixir_of_lions_strength",
+            "elixir_of_minor_defense",
+        ] {
+            let recipe = b.recipe(key).unwrap();
+            let (ev, _) = execute_craft(
+                b,
+                recipe,
+                true,
+                skills.level(Skill::Alchemy),
+                None,
+                &mut inv,
+                &defs,
+            )
+            .unwrap_or_else(|e| panic!("brew {key} failed: {e:?}"));
+            skills.add(Skill::from_key(&ev.skill_key).unwrap(), ev.xp);
+        }
+
+        // All reagents consumed, one of each brew in the backpack, Alchemy XP awarded.
+        assert_eq!(pack_count(&inv, 2447), 0);
+        assert_eq!(pack_count(&inv, 765), 0);
+        assert_eq!(pack_count(&inv, 2449), 0);
+        assert_eq!(pack_count(&inv, 3371), 0);
+        assert_eq!(pack_count(&inv, 118), 1);
+        assert_eq!(pack_count(&inv, 2454), 1);
+        assert_eq!(pack_count(&inv, 5997), 1);
+        assert!(skills.xp(Skill::Alchemy) > 0);
+
+        // Each brewed item is genuinely usable through `consume::use_slot`.
+        let mut belongings = Belongings::new(inv, "Alchemist".into(), 0);
+        let mut hero = HeroState::default();
+        hero.max_hp = 200.0;
+        hero.hp = 60.0;
+        let mut cooldowns = ConsumeCooldowns::default();
+        let mut rng = Rng::seeded(42);
+
+        let heal_slot = consume::find_ready_heal_slot(&belongings.inv, &cooldowns)
+            .expect("brewed healing potion is ready to drink");
+        let outcome = consume::use_slot(
+            consume::book(),
+            &zone,
+            BAG_PLAYER,
+            heal_slot,
+            false,
+            &mut belongings,
+            &mut hero,
+            &mut cooldowns,
+            &mut rng,
+        )
+        .expect("brewed healing potion drinks cleanly");
+        assert!(
+            matches!(outcome, UseOutcome::Healed { healed, .. } if (70.0..=90.0).contains(&healed))
+        );
+        assert_eq!(pack_count(&belongings.inv, 118), 0);
+
+        for (entry, expected_buff) in [(2454, Effect::Might), (5997, Effect::Fortified)] {
+            let slot = belongings
+                .inv
+                .items()
+                .find(|(s, st)| *s >= PACK_FIRST && st.entry == entry)
+                .map(|(s, _)| s)
+                .expect("brewed elixir in pack");
+            let out = consume::use_slot(
+                consume::book(),
+                &zone,
+                BAG_PLAYER,
+                slot,
+                false,
+                &mut belongings,
+                &mut hero,
+                &mut cooldowns,
+                &mut rng,
+            )
+            .expect("brewed elixir drinks cleanly");
+            assert!(matches!(out, UseOutcome::Buffed { buff, .. } if buff == expected_buff));
+            assert!(hero.effects.has(expected_buff));
+            assert_eq!(pack_count(&belongings.inv, entry), 0);
+        }
     }
 }

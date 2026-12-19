@@ -4,7 +4,8 @@
 # semantic keys (`copper_bar`, `mining`, `forge`), while `[item_map]` is the one table mapping
 # those item keys to the client's `item_template` entries.
 #
-# Smelting trains Mining at a forge; smithing trains Blacksmithing at an anvil.
+# Smelting trains Mining at a forge; smithing trains Blacksmithing at an anvil; brewing trains
+# Alchemy anywhere (no station required).
 # Recipes with `default_known = false` must be learned (for example, as a quest reward).
 #
 # Balance: bars per item climb 1-2 / 2 / 3 / 4 by tier, and XP per bar climbs ~16 / 18 / 20 / 21,
@@ -21,6 +22,13 @@ rough_copper_vest = 10421
 copper_dagger = 7166
 copper_mace = 2844
 copper_chain_vest = 3471
+peacebloom = 2447
+silverleaf = 765
+earthroot = 2449
+empty_vial = 3371
+minor_healing_potion = 118
+elixir_of_lions_strength = 2454
+elixir_of_minor_defense = 5997
 
 [[recipe]]
 key = "smelt_copper"
@@ -91,3 +99,48 @@ default_known = true
 inputs = [{ item = "copper_bar", count = 4 }]
 output = { item = "copper_chain_vest", count = 1 }
 xp = 84.0
+
+# Alchemy, level 1: vanilla's starter brews need no station and are known from the start.
+# Balance: XP scales with herb scarcity (Peacebloom+Silverleaf 38, 2x Silverleaf 42,
+# Earthroot+Silverleaf 50), so ~10 brews along the Northshire quest path reach Alchemy 5 (388 XP)
+# near the end of the chain without grinding.
+[[recipe]]
+key = "minor_healing_potion"
+name = "Minor Healing Potion"
+skill = "alchemy"
+level = 1
+default_known = true
+inputs = [
+    { item = "peacebloom", count = 1 },
+    { item = "silverleaf", count = 1 },
+    { item = "empty_vial", count = 1 },
+]
+output = { item = "minor_healing_potion", count = 1 }
+xp = 38.0
+
+[[recipe]]
+key = "elixir_of_minor_defense"
+name = "Elixir of Minor Defense"
+skill = "alchemy"
+level = 1
+default_known = true
+inputs = [
+    { item = "silverleaf", count = 2 },
+    { item = "empty_vial", count = 1 },
+]
+output = { item = "elixir_of_minor_defense", count = 1 }
+xp = 42.0
+
+[[recipe]]
+key = "elixir_of_lions_strength"
+name = "Elixir of Lion's Strength"
+skill = "alchemy"
+level = 1
+default_known = true
+inputs = [
+    { item = "earthroot", count = 1 },
+    { item = "silverleaf", count = 1 },
+    { item = "empty_vial", count = 1 },
+]
+output = { item = "elixir_of_lions_strength", count = 1 }
+xp = 50.0
