@@ -1,97 +1,110 @@
 # Agent routing — Hearthmoor / benilla
 
-Every session in this repository follows this file to decide which model does a piece of work.
-The orchestrator (the thread the owner talks to) plans, routes, reviews and commits; children do
-the implementation. `AGENTS.md` and `docs/METHOD.md` still bind every child: each brief says so.
+Every session in this repository follows this file to decide which model and quota pool does a
+piece of work. The orchestrator (the thread the owner talks to) plans, routes, reviews and commits;
+children do the implementation. `AGENTS.md` and `docs/METHOD.md` still bind every child: each brief
+says so.
 
-Last provider review: **2026-12-18** (`orchestrator_capabilities`). Re-run it when a provider is
-enabled or disabled, and update §1.
+Last provider review: **2026-12-18** (`orchestrator_capabilities`). Re-run it whenever you enable
+another provider or change plans, and update §1.
 
-## 0. Settings
+## 0. Project settings
 
 ```yaml
 project: hearthmoor-wow (benilla + Hearthmoor)
-routing_mode: hybrid                 # task class first (§3); implementation picks by path (§2)
-orchestrator: claude-opus-5-5 @ effort=medium
+routing_mode: hybrid                             # task class first (§3); implementation picks by path (§2)
+orchestrator: gemini-4-neon @ thought_level=high # or claude-opus-5-5 @ effort=medium
 claude_plan: Pro
-antigravity_plan: AI Pro             # Gemini quota refreshes every 5 hours
-fable_budget_per_session: 1          # Fable delegations before asking the owner (Pro: keep it rare)
-prefer_offload_when_claude_usage_over: 50%   # Pro's window is small: offload to Helium early
+antigravity_plan: AI Pro                         # Pool B Gemini refreshes every 5h; Pool C partner Claude separate
+antigravity_claude_pool: enabled                 # Pool C surge buffer for Sonnet CI / Opus reviews when Pool A is hot
+fable_budget_per_session: 0                      # Use Gemini 4 Carbon (Pool B) first; ask owner before Fable
+offload_claude_direct_over: 50%                  # Pool A pressure valve (Pro's 5h window is small) — see §4
+offload_antigravity_gemini_over: 70%             # Pool B pressure valve — see §4
 ```
 
-## 1. Providers
+## 1. Provider & quota-pool inventory
 
-| Provider (instance id) | Status | Models | Quota |
+The two enabled subscriptions expose **three independent quota pools**. Spreading work across all
+three maximizes throughput without hitting limits:
+
+| Pool | Provider (`providerInstanceId`) | Available models (`model` id) | Quota structure |
 |---|---|---|---|
-| Claude (`claudeAgent`) | enabled | `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` | Claude subscription |
-| Antigravity (`antigravity`) | enabled | `gemini-helium`, `gemini-4-hydrogen` (fallback only) | Google AI plan, separate from Claude |
-| Codex, Grok Build, OpenCode, fx, Kiro, Muse Code, Pi | disabled | — | — |
-
-Claude and Antigravity draw on separate quotas: Helium work costs no Claude quota.
+| **Pool A** | Claude (`claudeAgent`) | `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` *(legacy snapshots excluded)* | Direct Claude Pro subscription (5-hour window + weekly cap). `claude-fable-5-2` may require separate usage credits. |
+| **Pool B** | Antigravity — Native Gemini (`antigravity`) | `gemini-4-carbon`, `gemini-4-neon`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, `gemini-helium`, `gemini-4-hydrogen` | Antigravity Gemini pool (5-hour + weekly refresh on AI Pro). All Gemini models share Pool B. |
+| **Pool C** | Antigravity — Partner Claude (`antigravity`) | `claude-opus-5-5`, `claude-sonnet-5-5` | **Separate partner quota pool** inside Antigravity (draining Pool A or Pool B does not drain Pool C; consumes faster per turn than Gemini). Treat as a surge buffer for Sonnet CI/terminal work and Opus reviews. |
+| — | Codex, Grok Build (`cursor`), OpenCode, fx, Kiro, Muse Code, Pi | — | Disabled |
 
 ## 2. Path table (for implementation work)
 
-The highest matching row wins. A task touching several rows splits into one child per row, or,
-when it cannot split, goes to the highest-tier row it touches.
+When §3 classifies a request as implementation, inspect which paths it touches and use the
+**highest-ranked** matching row. A task touching several rows splits into one child per row, or,
+when it cannot split, routes to the higher-tier row.
 
-| # | Paths | Executor | Options | Why |
-|---|---|---|---|---|
-| 1 | `crates/benilla-app/src/host.rs`, `crates/hearthmoor-game/src/save.rs` (format, migrations) | `claude-opus-5-5` | effort: high | The game's one seam to the client, and saves that must load in every later build |
-| 2 | `crates/benilla-*/**`, `crates/hearthmoor/**` (engine, 1.12.1 fidelity) | `claude-sonnet-5-5` | effort: high | Needs benilla-re evidence and the land gates; Opus reviews the diff |
-| 3 | `crates/hearthmoor-game/src/{combat,skills,hero,units,inventory,loot,vendor,durability,quests,dialog,npcs,creatures,realm,data}.rs`, `content/**` | `claude-sonnet-5-5` | effort: high | Game rules; the combat and death rules in `AGENTS.md` go in the brief |
-| 4 | `crates/hearthmoor-game/src/{ui,stockui,guide,camera,sounds}.rs` | `gemini-helium` | thought_level: high | Scoped UI and feedback iteration |
-| 5 | `crates/hearthmoor-game/src/devrun.rs`, `scripts/**`, `.github/**` | `claude-sonnet-5-5` | effort: high | Bot runs, gates and shell work |
-| 6 | Tests in any crate | `claude-sonnet-5-5` (new tests) / `gemini-helium` (bulk fixture updates) | — | |
-| 7 | `docs/HEARTHMOOR.md`, other hand-written `*.md` | `claude-haiku-5-5` | effort: low | Text only |
-| 8 | `reference/**`, `third_party/**`, `docs/MAP.md`, `docs/DEVIATIONS.md`, `Cargo.lock` | not edited by hand | — | Vendored or generated |
+| # | Paths | Primary executor (Pool) | Spillover / backup (Pool) | Options | Why |
+|---|---|---|---|---|---|
+| 1 | `crates/benilla-app/src/host.rs`, `crates/hearthmoor-game/src/save.rs` (format, migrations) | `gemini-4-neon` (B) **or** `claude-opus-5-5` (A) | Cross-check with the other; `claude-opus-5-5` (C) | Neon: `thought_level: high` / Opus: `effort: high` | The game's one seam to the client, and saves that must load in every later build |
+| 2 | `crates/benilla-*/**`, `crates/hearthmoor/**` (engine, 1.12.1 fidelity) | `gemini-4-neon` (B) *(or `gemini-pro-orchestrator-neon` for multi-file features)* | `claude-sonnet-5-5` (A → C) | Neon: `thought_level: high` / Sonnet: `effort: high` | Needs `benilla-re` evidence and the land gates; Opus/Neon cross-reviews the diff |
+| 3 | `crates/hearthmoor-game/src/{combat,abilities,effects,skills,hero,units,inventory,loot,vendor,durability,quests,dialog,npcs,creatures,realm,data}.rs`, `content/**` | `gemini-4-neon` (B) *(complex/multi-file)* / `gemini-pro-orchestrator-neon` (B) *(self-contained feature)* | `claude-sonnet-5-5` (A → C) | Neon: `thought_level: high` / Sonnet: `effort: high` | Core game rules; the combat and death rules in `AGENTS.md` go in every brief |
+| 4 | `crates/hearthmoor-game/src/{ui,stockui,guide,camera,sounds}.rs` | `gemini-helium` (B) | `claude-sonnet-5-5` (A → C) | `thought_level: high` | Scoped UI and feedback iteration at low quota burn |
+| 5 | `crates/hearthmoor-game/src/devrun.rs`, `scripts/**`, `.github/**` | `claude-sonnet-5-5` (A) | `claude-sonnet-5-5` (C) → `gemini-4-neon` (B) | Sonnet: `effort: high` / Neon: `thought_level: high` | Bot runs, gates, PowerShell/Python tooling and terminal work |
+| 6 | Tests in any crate | `claude-sonnet-5-5` (A) *(new suites/flaky CI)* / `gemini-helium` (B) *(bulk fixtures/unit tests)* | `claude-sonnet-5-5` (C) | Sonnet: `effort: medium` / Helium: `thought_level: medium` | Splits test load across Pools A and B by complexity |
+| 7 | `docs/HEARTHMOOR.md`, other hand-written `*.md` | `claude-haiku-5-5` (A) | `gemini-helium` (B) | Haiku: `effort: low` / Helium: `thought_level: medium` | Text only; saves higher tiers for coding |
+| 8 | `reference/**`, `third_party/**`, `docs/MAP.md`, `docs/DEVIATIONS.md`, `Cargo.lock` | Not edited by hand | — | — | Vendored or generated |
 
-Read-only investigation of more than about 30 files or 200k tokens (benilla-re, a long bot log, a
-whole crate) goes to `gemini-helium`, whatever row would match.
+**Large-context override:** Any read-only investigation covering >30 files or >200k tokens
+(`benilla-re`, a long bot log, a whole crate) routes to Pool B (`gemini-helium` for fast lookups
+and log scans; `gemini-4-neon` for architectural synthesis), regardless of path.
 
 ## 3. Task classes
 
-Each request gets one class, top to bottom; the first match wins.
+The orchestrator classifies each request into **one** class from top to bottom (first match wins).
 
-| # | Class | Signals | Route to |
-|---|---|---|---|
-| 1 | Frontier | New architecture, an unexplained bug after one failed attempt, "design X from scratch" | `claude-fable-5-2`, effort high (counts toward the Fable budget) |
-| 2 | Plan and decompose | A roadmap step, unclear scope, more than 2 child tasks | The orchestrator itself |
-| 3 | Critical review | A diff before commit to `main`, a change to rows 1–2 of §2, a design | `claude-opus-5-5` medium, plus a second opinion from `gemini-helium` high |
-| 4 | Feature implementation | A clear spec touching several modules | Path table (§2), default `claude-sonnet-5-5` high |
-| 5 | Terminal and verification | Gates, bot runs, build failures, scripts | `claude-sonnet-5-5` high |
-| 6 | UI iteration | HUD, windows, feedback polish | `gemini-helium` high |
-| 7 | Scoped fix | One file, a reproducible bug, a clear check | `gemini-helium` medium–high |
-| 8 | Parallel bulk work | The same change across many files | `gemini-helium` × N, `isolation: worktree` |
-| 9 | Large-context research | "Where is X", a huge log, benilla-re lookups | `gemini-helium` high |
-| 10 | Test writing | New suites, coverage gaps | `claude-sonnet-5-5` medium |
-| 11 | Light text | Docs, commit text, summaries, the plan doc | `claude-haiku-5-5` low |
-| 12 | Fallback | Helium throttled or erroring | `gemini-4-hydrogen` for Gemini-class work, else `claude-sonnet-5-5` |
+| # | Task class | Signals | Primary route (Pool) | Escalation / spillover (Pool) | Options |
+|---|---|---|---|---|---|
+| 1 | **Extreme frontier / unknown-cause failure** | Novel architecture from scratch, major migration, bug unresolved after 2 attempts, full-repo concurrency/security audit | `gemini-4-carbon` (B, 1M context, included quota) | `claude-fable-5-2` (A, only with owner approval when `fable_budget_per_session: 0`) | Fable: `effort: high` (`xhigh` if stuck) |
+| 2 | **Plan & decompose** | Roadmap step, unclear scope, anything spawning >2 child tasks | **T3 Orchestrator itself** (`gemini-4-neon` B or `claude-opus-5-5` A) | — | Don't delegate top-level planning |
+| 3 | **Critical review & security check** | Pre-merge PR review, changes to §2 rows 1–2 (`host.rs`, `save.rs`, engine), design review | **Cross-provider pair:** `claude-opus-5-5` (A → C) **+** `gemini-4-neon` (B) | `gemini-4-carbon` (B) for full-repo audits | Opus: `effort: medium` / Neon: `thought_level: high` |
+| 4 | **Self-contained multi-file feature** | Clear feature goal needing internal planning + coding + test loop across several files | `gemini-pro-orchestrator-neon` (B) | `gemini-pro-orchestrator` (B, Carbon planner) for high ambiguity; `claude-sonnet-5-5` (A → C) | *(none needed)* |
+| 5 | **Complex refactor / multi-file debugging / core rules** | Cross-module refactor, tricky reproducible bug, §2 row 3 work | `gemini-4-neon` (B) | `claude-sonnet-5-5` (A → C) or `claude-opus-5-5` (A → C) for stubborn loops | `thought_level: high` (`xhigh` for hard bugs) |
+| 6 | **Terminal / CI / gates / scripts** | Build failures, `devrun.rs`, `scripts/**`, PowerShell/Python tooling | `claude-sonnet-5-5` (A) | `claude-sonnet-5-5` (C) → `gemini-4-neon` (B) | `effort: high` |
+| 7 | **UI iteration** | HUD, windows, tooltips, feedback polish (§2 row 4) | `gemini-helium` (B) | `claude-sonnet-5-5` (A → C) | `thought_level: high` |
+| 8 | **Scoped edit / single-module fix** | One file or module, clear acceptance check | `gemini-helium` (B) | `gemini-4-neon` (B) or `claude-sonnet-5-5` (A) | `thought_level: medium`–`high` |
+| 9 | **Parallel bulk work** | Same change across N files, codemods, mass fixture updates | `gemini-helium` × N (`isolation: "worktree"` if overlapping) (B) | `claude-haiku-5-5` (A) for purely mechanical edits | `thought_level: medium` |
+| 10 | **Large-context research (200k–1M tokens)** | "Where is X", huge bot log, `benilla-re` lookups | `gemini-helium` (B, fast scan) / `gemini-4-neon` (B, deep synthesis) | `gemini-4-carbon` (B, systemic architecture analysis) | `thought_level: high` |
+| 11 | **Test writing** | New integration/unit suites, coverage gaps | `claude-sonnet-5-5` (A) *(complex)* / `gemini-helium` (B) *(repetitive/fixtures)* | `claude-sonnet-5-5` (C) | Sonnet: `effort: medium` / Helium: `thought_level: medium` |
+| 12 | **Light text / mechanical** | Docs, commit/PR text, summaries, plan updates, lint fixes | `claude-haiku-5-5` (A) | `gemini-helium` (B) | Haiku: `effort: low` / Helium: `thought_level: medium` |
+| 13 | **Model outage fallback** | Helium errors/unavailable (not a Pool B quota cap) | `gemini-4-hydrogen` (B) for Helium-class work | Pool A (`claude-sonnet-5-5` / `claude-haiku-5-5`) if Pool B quota is exhausted | `thought_level: high` |
 
-## 4. Guardrails
+## 4. Three-pool usage-limit guardrails
 
-1. Escalate cheapest first: Haiku → Helium → Sonnet → Opus → Fable, one step after a failed
-   attempt or a clear complexity signal. Never start at Fable for routine work.
-2. Claude usage over the threshold (`/usage`): send classes 4, 5 and 10 to `gemini-helium` and
-   keep Claude for orchestration and review.
-3. Antigravity at its quota: Helium work goes to Sonnet (implementation) or Haiku (text). No
-   silent fallback to Hydrogen for anything non-trivial.
-4. After the Fable budget, ask the owner before another Fable delegation.
-5. Briefs are self-contained: goal, the files it may change, the finish line, how to check it,
-   and "read AGENTS.md first". No pasted transcripts.
-6. Helium or Haiku output that touches §2 rows 1–3 or §3 classes 1–3 gets a Sonnet or Opus review
-   before it is committed. Everything else gets the gates only.
-7. The orchestrator fixes small review findings itself; no delegate for a two-line fix.
+1. **Cheapest-first escalation ladders:**
+   - **Antigravity Gemini (Pool B):** `gemini-helium` → `gemini-pro-orchestrator-neon` → `gemini-4-neon` (`high` → `xhigh`) → `gemini-4-carbon`
+   - **Claude (Pool A → Pool C):** `claude-haiku-5-5` → `claude-sonnet-5-5` → `claude-opus-5-5` → `claude-fable-5-2`
+   - Move up one rung only after a **failed attempt** or a clear complexity signal (§3 rows 1, 3, 5).
+2. **Pool A pressure valve (Direct Claude > `offload_claude_direct_over` or rate-limited):**
+   - **Step 1 (reserve Claude):** Spill `claude-sonnet-5-5` (CI/scripts/tests) and `claude-opus-5-5` (critical reviews) to **Pool C** (`providerInstanceId: "antigravity"`).
+   - **Step 2 (shift to Gemini):** Route implementation and refactoring to **Pool B** (`gemini-4-neon`, `gemini-pro-orchestrator-neon`, `gemini-helium`), and keep Pool A strictly for Haiku/emergency Opus.
+3. **Pool B pressure valve (Antigravity Gemini > `offload_antigravity_gemini_over` or rate-limited):**
+   - Remember that **Helium, Hydrogen, Neon, Carbon, and Orchestrator all share Pool B**—falling back from Helium to Hydrogen does *not* bypass a Pool B cap.
+   - Shift implementation/UI/scoped fixes to `claude-sonnet-5-5` (Pool A → Pool C), complex refactors/reviews to `claude-opus-5-5` (Pool A → Pool C), and mechanical work to `claude-haiku-5-5` (Pool A).
+4. **Protect Pool C (Antigravity partner Claude):**
+   - Partner Claude models consume Pool C faster per turn than Gemini consumes Pool B. Treat Pool C as a **surge buffer** for Sonnet CI/terminal work and Opus reviews—never spend Pool C on tasks `gemini-helium` or `claude-haiku-5-5` can handle.
+5. **Fable credit guardrail:**
+   - Default to `gemini-4-carbon` (Pool B, included quota) for frontier architecture/audits first. Ask the owner before delegating to `claude-fable-5-2`.
+6. **Keep child briefs tight and self-contained:**
+   - Children start with no parent history. Send goal, allowed files, finish line, acceptance checks, and "read `AGENTS.md` first" rather than pasting transcripts.
+7. **Verification follows risk:**
+   - Helium/Haiku diffs touching §2 rows 1–3 or §3 rows 1, 3, 5 always get a **cross-provider** review (Opus or Neon) before commit/merge. Everything else gets the gates only.
+8. **Fix small review findings in the orchestrator.** Don't spin up a new delegate for a two-line fix.
 
 ## 5. Mechanics in T3 Code
 
 - Call `orchestrator_capabilities` once per thread before the first `delegate_task`.
-- Any child with a model or effort other than the orchestrator's: `delegate_task` with
-  `target.providerInstanceId`, `target.model` and `target.options` (`effort` for Claude,
-  `thought_level` for Antigravity).
-- One writer per area (the alpha plan's Working rules). Children that may touch the same files run
-  with `isolation: "worktree"`, each on its own branch; the orchestrator merges.
-- Each review or re-check is a new `delegate_task` carrying the brief and the findings.
-- Don't poll children; follow the `next` hint and `task_cancel` a child no longer needed.
+- **Same provider, same model & options:** use the provider's native subagent tool.
+- **Different provider, different model/options, or separate checkout (`isolation: "worktree"`):** use `delegate_task` with `target.providerInstanceId`, `target.model`, and `target.options` (`effort` for Pool A Claude; `thought_level` for Pool B Gemini where supported; omit `options` for Pool C Claude, Carbon, and Orchestrator).
+- **One writer per area:** children that may touch the same files run with `"isolation": "worktree"`, each on its own branch; the orchestrator merges.
+- **Reviews and re-checks:** always launch a **new** `delegate_task` carrying the brief and findings—never reuse `t3_thread_send`.
+- **No polling:** follow the `next` hint returned by `delegate_task`, and `task_cancel` any child no longer needed.
 
 ## 6. Project rules every brief carries
 
