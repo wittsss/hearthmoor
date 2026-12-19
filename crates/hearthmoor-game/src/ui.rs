@@ -246,6 +246,70 @@ fn bar(height: f32, fill: u32, marker: impl Bundle) -> impl Bundle {
     )
 }
 
+/// Skills panel, left: compact vertical spacing so all 7 skills stay clear of the bottom bar
+/// even at smaller window heights.
+fn spawn_skills_panel(commands: &mut Commands, f: &Handle<Font>, kit_name: &str) {
+    let mut skills_panel = commands.spawn((
+        panel(Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(14.0),
+            top: Val::Px(70.0),
+            width: Val::Px(250.0),
+            padding: UiRect::axes(Val::Px(12.0), Val::Px(8.0)),
+            row_gap: Val::Px(5.0),
+            flex_direction: FlexDirection::Column,
+            ..default()
+        }),
+        GlobalZIndex(300),
+    ));
+    skills_panel.with_children(|p| {
+        p.spawn(Node {
+            justify_content: JustifyContent::SpaceBetween,
+            align_items: AlignItems::Center,
+            ..default()
+        })
+        .with_children(|hdr| {
+            hdr.spawn(text(f, "SKILLS", 16.0, GOLD));
+            hdr.spawn((
+                Button,
+                panel(Node {
+                    padding: UiRect::axes(Val::Px(8.0), Val::Px(2.0)),
+                    ..default()
+                }),
+                KitButton,
+            ))
+            .with_children(|b| {
+                b.spawn((text(f, format!("Kit: {kit_name}"), 12.0, GOLD), KitLabel));
+            });
+        });
+        for (i, skill) in Skill::ALL.iter().enumerate() {
+            p.spawn(Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(2.0),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn(Node {
+                    justify_content: JustifyContent::SpaceBetween,
+                    ..default()
+                })
+                .with_children(|line| {
+                    line.spawn(text(f, skill.name(), 14.0, TEXT));
+                    line.spawn((text(f, "Lv 1", 14.0, GOLD), SkillLevel(i)));
+                });
+                row.spawn(bar(6.0, skill.color(), SkillFill(i)));
+                row.spawn((text(f, "", 11.0, DIM), SkillXp(i)));
+            });
+        }
+        p.spawn(text(
+            f,
+            "Click: walk / fight / talk   Tab: next foe\n1-4: abilities\nWheel: zoom   Q/E or middle-drag: turn",
+            11.0,
+            DIM,
+        ));
+    });
+}
+
 pub(super) fn setup(
     mut commands: Commands,
     assets: Res<AssetServer>,
@@ -279,67 +343,7 @@ pub(super) fn setup(
         ],
     ));
 
-    // Skills panel, left: compact vertical spacing so all 5 skills stay clear of the bottom bar
-    // even at smaller window heights.
-    let mut skills_panel = commands.spawn((
-        panel(Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(14.0),
-            top: Val::Px(70.0),
-            width: Val::Px(250.0),
-            padding: UiRect::axes(Val::Px(12.0), Val::Px(10.0)),
-            row_gap: Val::Px(7.0),
-            flex_direction: FlexDirection::Column,
-            ..default()
-        }),
-        GlobalZIndex(300),
-    ));
-    skills_panel.with_children(|p| {
-        p.spawn(Node {
-            justify_content: JustifyContent::SpaceBetween,
-            align_items: AlignItems::Center,
-            ..default()
-        })
-        .with_children(|hdr| {
-            hdr.spawn(text(f, "SKILLS", 16.0, GOLD));
-            hdr.spawn((
-                Button,
-                panel(Node {
-                    padding: UiRect::axes(Val::Px(8.0), Val::Px(2.0)),
-                    ..default()
-                }),
-                KitButton,
-            ))
-            .with_children(|b| {
-                b.spawn((text(f, format!("Kit: {}", state.kit.name), 12.0, GOLD), KitLabel));
-            });
-        });
-        for (i, skill) in Skill::ALL.iter().enumerate() {
-            p.spawn(Node {
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(2.0),
-                ..default()
-            })
-            .with_children(|row| {
-                row.spawn(Node {
-                    justify_content: JustifyContent::SpaceBetween,
-                    ..default()
-                })
-                .with_children(|line| {
-                    line.spawn(text(f, skill.name(), 14.0, TEXT));
-                    line.spawn((text(f, "Lv 1", 14.0, GOLD), SkillLevel(i)));
-                });
-                row.spawn(bar(6.0, skill.color(), SkillFill(i)));
-                row.spawn((text(f, "", 11.0, DIM), SkillXp(i)));
-            });
-        }
-        p.spawn(text(
-            f,
-            "Click: walk / fight / talk   Tab: next foe\n1-4: abilities\nWheel: zoom   Q/E or middle-drag: turn",
-            11.0,
-            DIM,
-        ));
-    });
+    spawn_skills_panel(&mut commands, f, &state.kit.name);
 
     // Health and action bar, bottom centre.
     let mut bottom = commands.spawn((
@@ -1338,5 +1342,87 @@ mod tests {
             app.world().resource::<Chronicle>().cues.is_empty(),
             "muted cues are still drained"
         );
+    }
+
+    #[test]
+    fn skills_panel_shows_and_refreshes_all_seven_skills() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut app = App::new();
+        let mut skills = Skills::from_save(&super::super::save::SaveFile::default());
+        skills.add(Skill::Herbalism, 100.0); // level 2 (83 XP)
+        skills.add(Skill::Alchemy, 400.0); // level 5 (388 XP)
+        app.insert_resource(skills);
+        app.insert_resource(Zone(crate::data::ZoneFile {
+            name: "Northshire Valley".into(),
+            map: 0,
+            start: [0.0; 3],
+            creature: Vec::new(),
+            spawn: Vec::new(),
+            npc: Vec::new(),
+            item: Vec::new(),
+            loot: Vec::new(),
+            vendor: Vec::new(),
+            gameobject: Vec::new(),
+            go_spawn: Vec::new(),
+        }));
+        let _ = app.world_mut().run_system_once(|mut commands: Commands| {
+            spawn_skills_panel(&mut commands, &Handle::default(), "Warrior");
+        });
+
+        let level_rows: Vec<usize> = app
+            .world_mut()
+            .query::<&SkillLevel>()
+            .iter(app.world())
+            .map(|s| s.0)
+            .collect();
+        let fill_rows = app
+            .world_mut()
+            .query::<&SkillFill>()
+            .iter(app.world())
+            .count();
+        let xp_rows = app
+            .world_mut()
+            .query::<&SkillXp>()
+            .iter(app.world())
+            .count();
+        assert_eq!(Skill::ALL.len(), 7);
+        assert_eq!(level_rows, vec![0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(fill_rows, 7);
+        assert_eq!(xp_rows, 7);
+
+        // Every skill name appears on the panel.
+        let labels: Vec<String> = app
+            .world_mut()
+            .query::<&Text>()
+            .iter(app.world())
+            .map(|t| t.0.clone())
+            .collect();
+        for skill in Skill::ALL {
+            assert!(
+                labels.iter().any(|l| l == skill.name()),
+                "missing skill row for {}",
+                skill.name()
+            );
+        }
+
+        // Refreshing populates level and XP text for Herbalism and Alchemy too.
+        let _ = app.world_mut().run_system_once(refresh_skills);
+        let levels: std::collections::HashMap<usize, String> = app
+            .world_mut()
+            .query::<(&SkillLevel, &Text)>()
+            .iter(app.world())
+            .map(|(s, t)| (s.0, t.0.clone()))
+            .collect();
+        let xps: std::collections::HashMap<usize, String> = app
+            .world_mut()
+            .query::<(&SkillXp, &Text)>()
+            .iter(app.world())
+            .map(|(s, t)| (s.0, t.0.clone()))
+            .collect();
+        assert_eq!(levels.get(&5).map(String::as_str), Some("Lv 2"));
+        assert_eq!(levels.get(&6).map(String::as_str), Some("Lv 5"));
+        assert!(xps[&5].starts_with("100 xp"), "got {}", xps[&5]);
+        assert!(xps[&6].starts_with("400 xp"), "got {}", xps[&6]);
     }
 }

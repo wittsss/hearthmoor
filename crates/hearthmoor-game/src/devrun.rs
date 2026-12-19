@@ -6,11 +6,12 @@
 //!   rests when hurt, hands in. `HEARTHMOOR_EXIT_WHEN_DONE=1` quits once every quest is done.
 //! - `HEARTHMOOR_AUTOCRAFT=1` plays the trades, alone or with `HEARTHMOOR_AUTOQUEST=1`: buys a Mining
 //!   Pick from a vendor once the purse allows (alone, it fights and loots for the copper first),
-//!   mines the veins it passes through the real gathering swing, smelts the ore at the Forge and
-//!   smiths the best recipe it knows at the Anvil (the panel's own `craft::craft_recipe`), wears
-//!   what it may through the stock bag, and sells the spares. With the quest bot it takes a detour
-//!   only in the gaps between the quest bot's own steps. Milestones (`Mining 5`, `Blacksmithing 10`,
-//!   ...) are logged with the ore, bars and pieces so far, and ride the balance CSV (below).
+//!   mines the veins and gathers the herbs it passes through the real gathering cast, smelts the
+//!   ore at the Forge and smiths the best recipe it knows at the Anvil (the panel's own
+//!   `craft::craft_recipe`), wears what it may through the stock bag, and sells the spares. With
+//!   the quest bot it takes a detour only in the gaps between the quest bot's own steps. Milestones
+//!   (`Mining 5`, `Blacksmithing 10`, `Herbalism 5`, ...) are logged with the ore, herbs, bars and
+//!   pieces so far, and ride the balance CSV (below).
 //! - `HEARTHMOOR_TOUR=1` stands the hero beside each quest person in turn, logs whether they stand
 //!   indoors, and takes a picture of each, then quits.
 //! - `HEARTHMOOR_SPEED=<x>` runs game time `x` times as fast (0.1 to 16); the virtual clock's
@@ -46,8 +47,9 @@
 //!   `scripts/balance-run.ps1` plays several runs and `scripts/balance-report.py` reads them.
 //!   With `HEARTHMOOR_AUTOCRAFT` the run file gains columns after `repair_copper`: `ore_mined`,
 //!   `veins_mined`, `bars_smelted`, `items_crafted`, `items_equipped` (kinds of crafted piece
-//!   worn), `pick_bought_s` and the game seconds from the run clock's start to `mining_5_s`,
-//!   `mining_10_s`, `blacksmithing_5_s` and `blacksmithing_10_s` (empty when not reached or off).
+//!   worn), `pick_bought_s`, the game seconds from the run clock's start to `mining_5_s`,
+//!   `mining_10_s`, `blacksmithing_5_s` and `blacksmithing_10_s`, then `herbs_gathered`,
+//!   `herbalism_5_s` and `herbalism_10_s` (empty when not reached or off).
 
 use super::abilities::{self, AbilityDef};
 use super::craft::{self, CraftEvent, CraftPanel, KnownRecipes, RecipeBook, RecipeDef};
@@ -1469,12 +1471,14 @@ const PACK_TIGHT: usize = 3;
 const ERRAND_LIMIT_S: f32 = 60.0;
 /// Game seconds a vein the bot gave up on stays off its list.
 const SKIP_VEIN_S: f32 = 90.0;
-/// The one skill level pairs the bot reports reaching, in the order the CSV lists them.
-const MILESTONES: [(Skill, u32); 4] = [
+/// The skill level pairs the bot reports reaching, in the order the CSV lists them.
+const MILESTONES: [(Skill, u32); 6] = [
     (Skill::Mining, 5),
     (Skill::Mining, 10),
     (Skill::Blacksmithing, 5),
     (Skill::Blacksmithing, 10),
+    (Skill::Herbalism, 5),
+    (Skill::Herbalism, 10),
 ];
 
 /// What the craft bot does next, by priority.
@@ -1490,8 +1494,8 @@ enum CraftStep {
     Smith,
     /// Smelt ore at the Forge.
     Smelt,
-    /// Mine the nearest vein.
-    Mine,
+    /// Gather the nearest usable node (vein or herb).
+    Gather,
     /// Nothing worth leaving the quest for.
     Idle,
 }
@@ -1520,12 +1524,15 @@ struct CraftView {
     /// The zone has a Forge and an Anvil.
     stations: bool,
     near_stations: bool,
-    /// A vein within the bot's reach, not given up on.
+    /// A Mining vein within the bot's reach, not given up on.
     vein_in_reach: bool,
+    /// A wild herb within the bot's reach, not given up on (needs no tool).
+    herb_in_reach: bool,
 }
 
-/// The next thing for the bot to do, by priority: a pick first, then selling, then the stations
-/// once the load is worth the walk (or the hero stands by them), then a vein.
+/// The next thing for the bot to do, by priority: a pick first (gathering herbs along the quest
+/// path while waiting to afford it), then selling, then the stations once the load is worth the
+/// walk (or the hero stands by them), then the nearest vein or herb.
 fn choose_step(v: &CraftView) -> CraftStep {
     if !v.has_pick {
         if v.pick_vendor && v.money >= v.pick_price {
@@ -1534,10 +1541,13 @@ fn choose_step(v: &CraftView) -> CraftStep {
         if v.pick_vendor && v.spare_count > 0 && v.money + v.spare_value >= v.pick_price {
             return CraftStep::Sell;
         }
-        return if v.quest_mode {
-            CraftStep::Idle
+        if !v.quest_mode {
+            return CraftStep::Earn;
+        }
+        return if v.herb_in_reach && v.free_slots > 0 {
+            CraftStep::Gather
         } else {
-            CraftStep::Earn
+            CraftStep::Idle
         };
     }
     if v.vendor
@@ -1552,7 +1562,7 @@ fn choose_step(v: &CraftView) -> CraftStep {
             CRAFT_NEAR_BATCH
         } else {
             CRAFT_BATCH
-        } || (load > 0 && (v.free_slots <= PACK_TIGHT || !v.vein_in_reach));
+        } || (load > 0 && (v.free_slots <= PACK_TIGHT || (!v.vein_in_reach && !v.herb_in_reach)));
     if v.stations && worth {
         if v.ore > 0 {
             return CraftStep::Smelt;
@@ -1561,8 +1571,8 @@ fn choose_step(v: &CraftView) -> CraftStep {
             return CraftStep::Smith;
         }
     }
-    if v.vein_in_reach && v.free_slots > 0 {
-        return CraftStep::Mine;
+    if (v.vein_in_reach || v.herb_in_reach) && v.free_slots > 0 {
+        return CraftStep::Gather;
     }
     CraftStep::Idle
 }
@@ -1690,6 +1700,7 @@ impl Milestones {
 struct CraftReport {
     ore_mined: u32,
     veins_mined: u32,
+    herbs_gathered: u32,
     bars_smelted: u32,
     items_crafted: u32,
     items_equipped: u32,
@@ -1803,7 +1814,11 @@ fn autocraft(
     mut shots: ResMut<Shots>,
     real: Res<Time<Real>>,
 ) {
-    let mined: Vec<u32> = cx.gather_events.read().map(|e| e.count).collect();
+    let gathered: Vec<(String, u32)> = cx
+        .gather_events
+        .read()
+        .map(|e| (e.skill.clone(), e.count))
+        .collect();
     if cx.loading.covering() {
         return;
     }
@@ -1814,8 +1829,18 @@ fn autocraft(
     let game_now = cx.time.elapsed_secs();
     let clock_now = cx.time.elapsed_secs_f64();
     let clock = clock_now - *craft.start.get_or_insert(clock_now);
-    craft.report.veins_mined += mined.len() as u32;
-    craft.report.ore_mined += mined.iter().sum::<u32>();
+    for (skill, count) in &gathered {
+        match skill.as_str() {
+            "mining" => {
+                craft.report.veins_mined += 1;
+                craft.report.ore_mined += *count;
+            }
+            "herbalism" => {
+                craft.report.herbs_gathered += *count;
+            }
+            _ => {}
+        }
+    }
     if craft.crafted.is_empty() {
         craft.crafted = crafted_entries(craft::book());
     }
@@ -1825,10 +1850,11 @@ fn autocraft(
     for i in craft.report.milestones.observe(clock, levels) {
         let (skill, level) = MILESTONES[i];
         info!(
-            "bot: milestone {} {level} at {clock:.0} game s ({} ore mined from {} veins, {} bars smelted, {} pieces crafted)",
+            "bot: milestone {} {level} at {clock:.0} game s ({} ore mined from {} veins, {} herbs gathered, {} bars smelted, {} pieces crafted)",
             skill.name(),
             craft.report.ore_mined,
             craft.report.veins_mined,
+            craft.report.herbs_gathered,
             craft.report.bars_smelted,
             craft.report.items_crafted
         );
@@ -1983,7 +2009,30 @@ fn craft_view(cx: &CraftCx, craft: &CraftBot, has_pick: bool, pick: u32, me: Vec
                 .iter()
                 .any(|(_, _, s)| s.kind == gather::StationKind::Anvil),
         near_stations: near(gather::StationKind::Forge) || near(gather::StationKind::Anvil),
-        vein_in_reach: nearest_vein(cx, craft, me, reach, cx.time.elapsed_secs()).is_some(),
+        vein_in_reach: nearest_node(cx, craft, me, reach, cx.time.elapsed_secs(), Some("mining"))
+            .is_some(),
+        herb_in_reach: nearest_node(
+            cx,
+            craft,
+            me,
+            reach,
+            cx.time.elapsed_secs(),
+            Some("herbalism"),
+        )
+        .is_some(),
+    }
+}
+
+/// Whether the hero has whatever tool `node` requires (or none is required).
+fn node_usable(node: &GatherNode, inv: &Inventory) -> bool {
+    let Some(def) = gather::book().node(&node.key) else {
+        return false;
+    };
+    match &def.tool_item {
+        None => true,
+        Some(tool) => gather::book()
+            .item_entry(tool)
+            .is_some_and(|e| gather::has_tool(inv, e)),
     }
 }
 
@@ -2001,17 +2050,28 @@ fn vendors(cx: &CraftCx) -> Vec<(Entity, u32, bool)> {
         .collect()
 }
 
-/// The nearest live vein within `reach` yards that the bot has not given up on.
-fn nearest_vein(
+/// The nearest live, usable gathering node within `reach` yards that the bot has not given up on
+/// (optionally filtered to one skill key such as `"mining"` or `"herbalism"`).
+fn nearest_node(
     cx: &CraftCx,
     craft: &CraftBot,
     me: Vec3,
     reach: f32,
     now: f32,
+    skill: Option<&str>,
 ) -> Option<(Entity, f32)> {
+    let inv = &cx.belongings.inv;
     cx.nodes
         .iter()
-        .filter(|(e, _, _)| !craft.skip.iter().any(|(s, until)| s == e && *until > now))
+        .filter(|(e, _, node)| {
+            !craft.skip.iter().any(|(s, until)| s == e && *until > now)
+                && node_usable(node, inv)
+                && skill.is_none_or(|want| {
+                    gather::book()
+                        .node(&node.key)
+                        .is_some_and(|def| def.skill == want)
+                })
+        })
         .map(|(e, tf, _)| (e, flat(tf.translation - me).length()))
         .filter(|(_, d)| *d <= reach)
         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -2036,13 +2096,13 @@ fn begin_errand(
         asked_sell: None,
     };
     match step {
-        CraftStep::Mine => {
+        CraftStep::Gather => {
             let reach = if craft.quest_mode {
                 MINE_REACH_QUEST
             } else {
                 MINE_REACH_ALONE
             };
-            errand.target = Some(nearest_vein(cx, craft, me, reach, now)?.0);
+            errand.target = Some(nearest_node(cx, craft, me, reach, now, None)?.0);
         }
         CraftStep::Smelt | CraftStep::Smith => {
             let kind = if step == CraftStep::Smelt {
@@ -2089,13 +2149,13 @@ fn end_errand(cx: &mut CraftCx, craft: &mut CraftBot, bot: &mut Bot, gave_up: Op
     };
     bot.craft_hold = false;
     cx.gather.cancel_intent();
-    if cx.talk.0.is_some() && errand.step != CraftStep::Mine {
+    if cx.talk.0.is_some() && errand.step != CraftStep::Gather {
         cx.talk.0 = None;
     }
     if matches!(errand.step, CraftStep::Smelt | CraftStep::Smith) {
         cx.panel.close();
     }
-    if gave_up.is_some() && errand.step == CraftStep::Mine {
+    if gave_up.is_some() && errand.step == CraftStep::Gather {
         if let Some(e) = errand.target {
             craft.skip.push((e, cx.time.elapsed_secs() + SKIP_VEIN_S));
         }
@@ -2118,17 +2178,17 @@ fn run_errand(
         return Progress::Abort("it took too long");
     }
     match e.step {
-        CraftStep::Mine => {
+        CraftStep::Gather => {
             let Some(node) = e.target else {
-                return Progress::Abort("no vein");
+                return Progress::Abort("no node");
             };
-            // The vein gone: this swing finished (or somebody else's did).
+            // The node gone: this gather finished (or somebody else's did).
             if cx.nodes.get(node).is_err() {
                 return Progress::Done;
             }
             if cx.gather.walk_to.is_none() && cx.gather.swing.is_none() && now - e.sent >= 1.0 {
                 if e.tries >= 3 {
-                    return Progress::Abort("the swing keeps breaking off");
+                    return Progress::Abort("the gather keeps breaking off");
                 }
                 e.tries += 1;
                 e.sent = now;
@@ -2709,7 +2769,7 @@ impl RunRow {
 /// How many skills a tally and a run row count.
 const SKILL_COUNT: usize = Skill::ALL.len();
 
-const QUEST_HEADER: [&str; 20] = [
+const QUEST_HEADER: [&str; 22] = [
     "run",
     "n",
     "quest_id",
@@ -2724,6 +2784,8 @@ const QUEST_HEADER: [&str; 20] = [
     "xp_defence",
     "xp_mining",
     "xp_blacksmithing",
+    "xp_herbalism",
+    "xp_alchemy",
     "xp_total",
     "copper_gained",
     "copper_spent",
@@ -2732,7 +2794,7 @@ const QUEST_HEADER: [&str; 20] = [
     "kits",
 ];
 
-const RUN_HEADER: [&str; 30] = [
+const RUN_HEADER: [&str; 35] = [
     "run",
     "completed",
     "speed",
@@ -2750,6 +2812,8 @@ const RUN_HEADER: [&str; 30] = [
     "level_defence",
     "level_mining",
     "level_blacksmithing",
+    "level_herbalism",
+    "level_alchemy",
     "copper_end",
     "copper_gained",
     "repair_copper",
@@ -2763,6 +2827,9 @@ const RUN_HEADER: [&str; 30] = [
     "mining_10_s",
     "blacksmithing_5_s",
     "blacksmithing_10_s",
+    "herbs_gathered",
+    "herbalism_5_s",
+    "herbalism_10_s",
 ];
 
 /// What the kit adds to the run file, after the crafting columns, before one `lands_<ability>`
@@ -2837,6 +2904,8 @@ fn quests_csv(run: &str, rows: &[QuestRow]) -> String {
             t.xp[2].to_string(),
             t.xp[3].to_string(),
             t.xp[4].to_string(),
+            t.xp[5].to_string(),
+            t.xp[6].to_string(),
             t.xp_total().to_string(),
             t.gained.to_string(),
             t.spent.to_string(),
@@ -2849,7 +2918,7 @@ fn quests_csv(run: &str, rows: &[QuestRow]) -> String {
 }
 
 /// The craft bot's columns of the run file; empty when it did not run, and for a time not reached.
-fn craft_fields(c: Option<&CraftReport>) -> [String; 10] {
+fn craft_fields(c: Option<&CraftReport>) -> [String; 13] {
     let secs = |t: Option<f64>| t.map_or(String::new(), |t| format!("{t:.1}"));
     let Some(c) = c else {
         return std::array::from_fn(|_| String::new());
@@ -2866,6 +2935,9 @@ fn craft_fields(c: Option<&CraftReport>) -> [String; 10] {
         secs(m[1]),
         secs(m[2]),
         secs(m[3]),
+        c.herbs_gathered.to_string(),
+        secs(m[4]),
+        secs(m[5]),
     ]
 }
 
@@ -2897,6 +2969,8 @@ fn run_csv(r: &RunRow) -> String {
         r.levels[2].to_string(),
         r.levels[3].to_string(),
         r.levels[4].to_string(),
+        r.levels[5].to_string(),
+        r.levels[6].to_string(),
         r.copper_end.to_string(),
         r.totals.gained.to_string(),
         r.totals.spent.to_string(),
@@ -2910,6 +2984,9 @@ fn run_csv(r: &RunRow) -> String {
         craft[7].clone(),
         craft[8].clone(),
         craft[9].clone(),
+        craft[10].clone(),
+        craft[11].clone(),
+        craft[12].clone(),
     ];
     row.extend([
         k.kit.clone(),
@@ -3109,14 +3186,16 @@ fn record_balance(
         if let Some(c) = craft.as_deref() {
             let r = c.report;
             info!(
-                "balance: craft: {} ore from {} veins, {} bars smelted, {} pieces crafted, {} kinds worn; Mining {}, Blacksmithing {}",
+                "balance: craft: {} ore from {} veins, {} herbs gathered, {} bars smelted, {} pieces crafted, {} kinds worn; Mining {}, Blacksmithing {}, Herbalism {}",
                 r.ore_mined,
                 r.veins_mined,
+                r.herbs_gathered,
                 r.bars_smelted,
                 r.items_crafted,
                 r.items_equipped,
                 skills.level(Skill::Mining),
-                skills.level(Skill::Blacksmithing)
+                skills.level(Skill::Blacksmithing),
+                skills.level(Skill::Herbalism)
             );
         }
         let extra = RunExtra {
@@ -3190,7 +3269,7 @@ mod tests {
         let mut t = Tracker::default();
         t.begin(&obs(
             10.0,
-            [100, 0, 0, 0, 0],
+            [100, 0, 0, 0, 0, 0, 0],
             50,
             false,
             0,
@@ -3199,20 +3278,20 @@ mod tests {
         // Quest 1 taken, a kill, a win of 30c.
         let q = [view(1, "a", Active), view(2, "b", Open)];
         assert!(t
-            .observe(&obs(20.0, [100, 0, 0, 0, 0], 50, false, 0, &q))
+            .observe(&obs(20.0, [100, 0, 0, 0, 0, 0, 0], 50, false, 0, &q))
             .is_empty());
         assert!(t
-            .observe(&obs(30.0, [140, 5, 0, 17, 0], 80, false, 1, &q))
+            .observe(&obs(30.0, [140, 5, 0, 17, 0, 12, 0], 80, false, 1, &q))
             .is_empty());
         // A death, then a repair bill of 20c, then the hand-in with a reward of 10 XP.
         assert!(t
-            .observe(&obs(40.0, [140, 5, 0, 17, 0], 80, true, 0, &q))
+            .observe(&obs(40.0, [140, 5, 0, 17, 0, 12, 0], 80, true, 0, &q))
             .is_empty());
         assert!(t
-            .observe(&obs(50.0, [140, 5, 0, 17, 0], 60, false, 0, &q))
+            .observe(&obs(50.0, [140, 5, 0, 17, 0, 12, 0], 60, false, 0, &q))
             .is_empty());
         let q = [view(1, "a", Done), view(2, "b", Active)];
-        let closed = t.observe(&obs(60.0, [150, 5, 0, 17, 0], 60, false, 0, &q));
+        let closed = t.observe(&obs(60.0, [150, 5, 0, 17, 0, 12, 0], 60, false, 0, &q));
         assert_eq!(closed.len(), 1);
         let r = &closed[0];
         assert_eq!((r.n, r.id.as_str()), (1, "a"));
@@ -3222,7 +3301,7 @@ mod tests {
             Tally {
                 deaths: 1,
                 kills: 1,
-                xp: [50, 5, 0, 17, 0],
+                xp: [50, 5, 0, 17, 0, 12, 0],
                 gained: 30,
                 spent: 20,
                 damage: 0
@@ -3230,13 +3309,13 @@ mod tests {
         );
         // Quest 2 starts from a fresh baseline: nothing of quest 1 leaks into it.
         let q = [view(1, "a", Done), view(2, "b", Done)];
-        let closed = t.observe(&obs(70.0, [150, 9, 0, 17, 12], 61, false, 2, &q));
-        assert_eq!(closed[0].tally.xp, [0, 4, 0, 0, 12]);
+        let closed = t.observe(&obs(70.0, [150, 9, 0, 17, 12, 12, 5], 61, false, 2, &q));
+        assert_eq!(closed[0].tally.xp, [0, 4, 0, 0, 12, 0, 5]);
         assert_eq!((closed[0].tally.kills, closed[0].tally.gained), (2, 1));
         assert_eq!(closed[0].tally.deaths, 0);
         // A done quest is not recorded twice.
         assert!(t
-            .observe(&obs(80.0, [150, 9, 0, 17, 12], 61, false, 0, &q))
+            .observe(&obs(80.0, [150, 9, 0, 17, 12, 12, 5], 61, false, 0, &q))
             .is_empty());
         assert_eq!(t.rows.len(), 2);
     }
@@ -3254,14 +3333,17 @@ mod tests {
             &[view(1, "a", Active)],
         ));
         let q = [view(1, "a", Done)];
-        t.observe(&obs(1900.0, [900, 90, 0, 0, 0], 120, false, 4, &q));
-        t.finish(&obs(1900.0, [900, 90, 0, 0, 0], 120, false, 0, &q), true);
+        t.observe(&obs(1900.0, [900, 90, 0, 0, 0, 0, 0], 120, false, 4, &q));
+        t.finish(
+            &obs(1900.0, [900, 90, 0, 0, 0, 0, 0], 120, false, 0, &q),
+            true,
+        );
         // After the end nothing counts.
-        t.observe(&obs(2500.0, [9000, 90, 0, 50, 50], 0, true, 40, &q));
+        t.observe(&obs(2500.0, [9000, 90, 0, 50, 50, 50, 50], 0, true, 40, &q));
         let extra = RunExtra {
             speed: 3.0,
             load_real_s: 12.5,
-            levels: [7, 3, 2, 4, 2],
+            levels: [7, 3, 2, 4, 2, 3, 1],
             copper_end: 120,
             craft: None,
             kit: KitReport::new("warrior", &KitStats::default()),
@@ -3279,7 +3361,7 @@ mod tests {
         assert_eq!(lines[1].split(',').count(), run_header().len());
         assert_eq!(
             lines[1],
-            "20261218-120000,1,3,12.5,1800.0,900.0,1,0,4,990,1980.0,0.00,7,3,2,4,2,120,120,0,,,,,,,,,,,warrior,0,0.0,0,0.0,0.0,0.0,0.0,0,0,0,0,0,0,0,0"
+            "20261218-120000,1,3,12.5,1800.0,900.0,1,0,4,990,1980.0,0.00,7,3,2,4,2,3,1,120,120,0,,,,,,,,,,,,,,warrior,0,0.0,0,0.0,0.0,0.0,0.0,0,0,0,0,0,0,0,0"
         );
         // No end, no row.
         let mut t = Tracker::default();
@@ -3307,7 +3389,7 @@ mod tests {
             tally: Tally {
                 deaths: 1,
                 kills: 6,
-                xp: [10, 20, 4, 17, 12],
+                xp: [10, 20, 4, 17, 12, 13, 0],
                 gained: 33,
                 spent: 7,
                 damage: 0,
@@ -3325,16 +3407,16 @@ mod tests {
         assert_eq!(lines[0].split(',').count(), QUEST_HEADER.len());
         assert_eq!(
             lines[1],
-            "r,1,q1,Plain,0.0,100.0,33.3,1,6,10,20,4,17,12,63,33,7,2,0,warrior"
+            "r,1,q1,Plain,0.0,100.0,33.3,1,6,10,20,4,17,12,13,0,76,33,7,2,0,warrior"
         );
         // A quoted title keeps its comma and doubles its quote; quests 1 and 2 overlap in time.
         assert_eq!(
             lines[2],
-            "r,2,q2,\"Say \"\"Hi\"\", Marshal\",50.0,100.0,33.3,1,6,10,20,4,17,12,63,33,7,1,0,warrior"
+            "r,2,q2,\"Say \"\"Hi\"\", Marshal\",50.0,100.0,33.3,1,6,10,20,4,17,12,13,0,76,33,7,1,0,warrior"
         );
         assert_eq!(
             lines[3],
-            "r,3,q3,Later,200.0,10.0,3.3,1,6,10,20,4,17,12,63,33,7,,0,warrior"
+            "r,3,q3,Later,200.0,10.0,3.3,1,6,10,20,4,17,12,13,0,76,33,7,,0,warrior"
         );
         assert_eq!(csv_field("plain"), "plain");
         assert_eq!(csv_field("a\nb"), "\"a\nb\"");
@@ -3639,13 +3721,17 @@ stackable = 1
 
     #[test]
     fn the_craft_bot_buys_the_pick_first_and_hunts_for_it_only_alone() {
-        // Questing and short of copper: the quest bot earns it, the craft bot waits.
+        // Questing and short of copper: the quest bot earns it, the craft bot waits — unless
+        // a wild herb is within reach (needs no pick).
         let mut v = CraftView {
             has_pick: false,
             money: 40,
             ..base_view()
         };
         assert_eq!(choose_step(&v), CraftStep::Idle);
+        v.herb_in_reach = true;
+        assert_eq!(choose_step(&v), CraftStep::Gather);
+        v.herb_in_reach = false;
         // Alone, the same purse sends it out to fight and loot.
         v.quest_mode = false;
         assert_eq!(choose_step(&v), CraftStep::Earn);
@@ -3655,13 +3741,15 @@ stackable = 1
         assert_eq!(choose_step(&v), CraftStep::Sell);
         v.spare_value = 40;
         assert_eq!(choose_step(&v), CraftStep::Earn);
-        // The price in the purse: buy, quest or no quest.
+        // The price in the purse: buy, quest or no quest (even when a herb is near).
         v.money = 81;
+        v.herb_in_reach = true;
         assert_eq!(choose_step(&v), CraftStep::BuyPick);
         v.quest_mode = true;
         assert_eq!(choose_step(&v), CraftStep::BuyPick);
         // No vendor stocks it: nothing to buy, and nothing to sell toward it.
         v.pick_vendor = false;
+        v.herb_in_reach = false;
         assert_eq!(choose_step(&v), CraftStep::Idle);
     }
 
@@ -3672,14 +3760,14 @@ stackable = 1
             ore: 5,
             ..base_view()
         };
-        // Five ore, far from the stations: keep mining.
-        assert_eq!(choose_step(&v), CraftStep::Mine);
+        // Five ore, far from the stations: keep gathering.
+        assert_eq!(choose_step(&v), CraftStep::Gather);
         // A batch: walk to the forge.
         v.ore = CRAFT_BATCH;
         assert_eq!(choose_step(&v), CraftStep::Smelt);
         // Standing by the stations, two is enough.
         v.ore = CRAFT_NEAR_BATCH;
-        assert_eq!(choose_step(&v), CraftStep::Mine);
+        assert_eq!(choose_step(&v), CraftStep::Gather);
         v.near_stations = true;
         assert_eq!(choose_step(&v), CraftStep::Smelt);
         // Ore smelted, the bars are smithed when a recipe takes them.
@@ -3688,15 +3776,22 @@ stackable = 1
         v.smithable = true;
         assert_eq!(choose_step(&v), CraftStep::Smith);
         v.smithable = false;
-        assert_eq!(choose_step(&v), CraftStep::Mine);
-        // No vein left in reach: process what there is.
+        assert_eq!(choose_step(&v), CraftStep::Gather);
+        // No vein left in reach, but a herb is right nearby: pick the herb before trekking back.
         v.vein_in_reach = false;
         v.near_stations = false;
         v.ore = 1;
+        v.herb_in_reach = true;
+        assert_eq!(choose_step(&v), CraftStep::Gather);
+        // No node left in reach at all: process what there is.
+        v.herb_in_reach = false;
         assert_eq!(choose_step(&v), CraftStep::Smelt);
         // A zone without a Forge and an Anvil cannot.
         v.stations = false;
         assert_eq!(choose_step(&v), CraftStep::Idle);
+        // A herb in reach still gathers even with no vein and no stations.
+        v.herb_in_reach = true;
+        assert_eq!(choose_step(&v), CraftStep::Gather);
     }
 
     #[test]
@@ -3707,7 +3802,7 @@ stackable = 1
             spare_value: 3,
             ..base_view()
         };
-        assert_eq!(choose_step(&v), CraftStep::Mine);
+        assert_eq!(choose_step(&v), CraftStep::Gather);
         v.spare_count = SPARE_SELL_AT;
         assert_eq!(choose_step(&v), CraftStep::Sell);
         v.spare_count = 1;
@@ -3823,19 +3918,23 @@ stackable = 1
     #[test]
     fn each_milestone_is_reported_once_at_the_clock_it_was_reached() {
         let mut m = Milestones::default();
-        let levels = |mining: u32, smith: u32| {
+        let levels = |mining: u32, smith: u32, herb: u32| {
             move |s: Skill| match s {
                 Skill::Mining => mining,
                 Skill::Blacksmithing => smith,
+                Skill::Herbalism => herb,
                 _ => 1,
             }
         };
-        assert!(m.observe(10.0, levels(4, 1)).is_empty());
-        assert_eq!(m.observe(20.0, levels(5, 1)), vec![0]);
-        // Both a level at once (a big smelt), and not again once reached.
-        assert_eq!(m.observe(30.0, levels(10, 5)), vec![1, 2]);
-        assert!(m.observe(40.0, levels(10, 5)).is_empty());
-        assert_eq!(m.at, [Some(20.0), Some(30.0), Some(30.0), None]);
+        assert!(m.observe(10.0, levels(4, 1, 4)).is_empty());
+        assert_eq!(m.observe(20.0, levels(5, 1, 4)), vec![0]);
+        // Several milestones at once, and never again once reached.
+        assert_eq!(m.observe(30.0, levels(10, 5, 5)), vec![1, 2, 4]);
+        assert!(m.observe(40.0, levels(10, 5, 5)).is_empty());
+        assert_eq!(
+            m.at,
+            [Some(20.0), Some(30.0), Some(30.0), None, Some(30.0), None]
+        );
     }
 
     #[test]
@@ -3843,12 +3942,13 @@ stackable = 1
         let report = CraftReport {
             ore_mined: 31,
             veins_mined: 20,
+            herbs_gathered: 28,
             bars_smelted: 28,
             items_crafted: 13,
             items_equipped: 2,
             pick_bought_s: Some(412.34),
             milestones: Milestones {
-                at: [Some(520.0), None, Some(1380.5), None],
+                at: [Some(520.0), None, Some(1380.5), None, Some(1100.25), None],
             },
         };
         let mut t = Tracker::default();
@@ -3857,7 +3957,7 @@ stackable = 1
         let extra = |craft| RunExtra {
             speed: 16.0,
             load_real_s: 9.0,
-            levels: [4, 3, 2, 6, 5],
+            levels: [4, 3, 2, 6, 5, 5, 1],
             copper_end: 77,
             craft,
             kit: KitReport {
@@ -3878,11 +3978,13 @@ stackable = 1
         assert_eq!(row.len(), header.len());
         // The columns `scripts/balance-report.py` reads sit where they were.
         assert_eq!(&header[..4], ["run", "completed", "speed", "load_real_s"]);
-        assert_eq!(header[19], "repair_copper");
-        assert_eq!(header[17], "copper_end");
+        assert_eq!(header[21], "repair_copper");
+        assert_eq!(header[19], "copper_end");
         let col = |name: &str| row[header.iter().position(|h| *h == name).unwrap()];
         assert_eq!(col("level_mining"), "6");
         assert_eq!(col("level_blacksmithing"), "5");
+        assert_eq!(col("level_herbalism"), "5");
+        assert_eq!(col("level_alchemy"), "1");
         assert_eq!(col("ore_mined"), "31");
         assert_eq!(col("veins_mined"), "20");
         assert_eq!(col("bars_smelted"), "28");
@@ -3893,6 +3995,9 @@ stackable = 1
         assert_eq!(col("mining_10_s"), "");
         assert_eq!(col("blacksmithing_5_s"), "1380.5");
         assert_eq!(col("blacksmithing_10_s"), "");
+        assert_eq!(col("herbs_gathered"), "28");
+        assert_eq!(col("herbalism_5_s"), "1100.2");
+        assert_eq!(col("herbalism_10_s"), "");
         // Without the craft bot the crafting columns are present and empty.
         let csv = run_csv(&t.run_row("r", extra(None)).unwrap());
         let (header, row) = csv.split_once('\n').unwrap();
@@ -3901,7 +4006,7 @@ stackable = 1
         assert_eq!(row.len(), header.len());
         let first = header.iter().position(|h| *h == "ore_mined").unwrap();
         assert!(
-            row[first..first + 10].iter().all(|f| f.is_empty()),
+            row[first..first + 13].iter().all(|f| f.is_empty()),
             "{row:?}"
         );
     }

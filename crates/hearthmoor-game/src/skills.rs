@@ -1,6 +1,7 @@
-//! Skills that level 1–99 by use, RuneScape-style: Attack, Strength, Defence, Mining and
-//! Blacksmithing, on RuneScape's XP curve. Abilities do not level; they unlock at skill levels
-//! ([`super::abilities`]). Saved with the rest of the game by [`super::save`].
+//! Skills that level 1–99 by use, RuneScape-style: Attack, Strength, Defence, Mining,
+//! Blacksmithing, Herbalism and Alchemy, on RuneScape's XP curve. Abilities do not level; they
+//! unlock at skill levels ([`super::abilities`]). Saved with the rest of the game by
+//! [`super::save`].
 
 use std::sync::LazyLock;
 
@@ -32,15 +33,21 @@ pub(super) enum Skill {
     Mining,
     /// Smelting bars and forging gear.
     Blacksmithing,
+    /// Gathering wild herbs.
+    Herbalism,
+    /// Brewing potions and elixirs from herbs.
+    Alchemy,
 }
 
 impl Skill {
-    pub(super) const ALL: [Skill; 5] = [
+    pub(super) const ALL: [Skill; 7] = [
         Skill::Attack,
         Skill::Strength,
         Skill::Defence,
         Skill::Mining,
         Skill::Blacksmithing,
+        Skill::Herbalism,
+        Skill::Alchemy,
     ];
 
     pub(super) const COMBAT: [Skill; 3] = [Skill::Attack, Skill::Strength, Skill::Defence];
@@ -52,6 +59,8 @@ impl Skill {
             Skill::Defence => "Defence",
             Skill::Mining => "Mining",
             Skill::Blacksmithing => "Blacksmithing",
+            Skill::Herbalism => "Herbalism",
+            Skill::Alchemy => "Alchemy",
         }
     }
 
@@ -63,6 +72,8 @@ impl Skill {
             Skill::Defence => "defence",
             Skill::Mining => "mining",
             Skill::Blacksmithing => "blacksmithing",
+            Skill::Herbalism => "herbalism",
+            Skill::Alchemy => "alchemy",
         }
     }
 
@@ -78,6 +89,8 @@ impl Skill {
             Skill::Defence => 0x5C9BE0,
             Skill::Mining => 0x4EC2B0,
             Skill::Blacksmithing => 0xC282D6,
+            Skill::Herbalism => 0x6CC95B,
+            Skill::Alchemy => 0xE07CB8,
         }
     }
 
@@ -373,12 +386,17 @@ mod tests {
     #[test]
     fn gathering_and_crafting_skills_do_not_inflate_combat_level() {
         let mut s = blank();
-        s.add(Skill::Mining, xp_for_level(MAX_LEVEL) as f32);
-        s.add(Skill::Blacksmithing, xp_for_level(MAX_LEVEL) as f32);
-        assert_eq!(s.level(Skill::Mining), MAX_LEVEL);
-        assert_eq!(s.level(Skill::Blacksmithing), MAX_LEVEL);
+        for skill in [
+            Skill::Mining,
+            Skill::Blacksmithing,
+            Skill::Herbalism,
+            Skill::Alchemy,
+        ] {
+            s.add(skill, xp_for_level(MAX_LEVEL) as f32);
+            assert_eq!(s.level(skill), MAX_LEVEL);
+        }
         assert_eq!(s.combat_level(), 1);
-        assert_eq!(s.total_level(), 3 + 2 * MAX_LEVEL);
+        assert_eq!(s.total_level(), 3 + 4 * MAX_LEVEL);
     }
 
     #[test]
@@ -412,6 +430,8 @@ mod tests {
         let mut a = Skills::from_save(&SaveFile::default());
         a.add(Skill::Mining, 17.5);
         a.add(Skill::Blacksmithing, 12.5);
+        a.add(Skill::Herbalism, 12.5);
+        a.add(Skill::Alchemy, 25.0);
         let mut save = SaveFile::default();
         a.write_save(&mut save);
         let b = Skills::from_save(&save);
@@ -419,6 +439,19 @@ mod tests {
         assert_eq!(b.xp(Skill::Mining), 17);
         assert_eq!(b.xp_exact(Skill::Blacksmithing), 12.5);
         assert_eq!(b.xp(Skill::Blacksmithing), 12);
+        assert_eq!(b.xp_exact(Skill::Herbalism), 12.5);
+        assert_eq!(b.xp(Skill::Herbalism), 12);
+        assert_eq!(b.xp_exact(Skill::Alchemy), 25.0);
+        assert_eq!(b.xp(Skill::Alchemy), 25);
+
+        // Saves from before Herbalism and Alchemy default those keys to 0 XP (level 1).
+        save.xp.remove("herbalism");
+        save.xp.remove("alchemy");
+        let older = Skills::from_save(&save);
+        assert_eq!(older.xp(Skill::Herbalism), 0);
+        assert_eq!(older.level(Skill::Herbalism), 1);
+        assert_eq!(older.xp(Skill::Alchemy), 0);
+        assert_eq!(older.level(Skill::Alchemy), 1);
     }
 
     #[test]

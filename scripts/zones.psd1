@@ -44,19 +44,21 @@
         # Items the hero starts with or earns: a human warrior's starting kit (playercreateinfo_item),
         # then Northshire's own quest rewards.
         items = @(25, 38, 39, 40, 2362, 6070, 11192, 80, 1161, 6076, 3070, 2186, 60, 6078)
-        # Mining and Blacksmithing. Game objects exported by entry: Copper Vein.
-        objects = @(1731)
+        # Game objects exported by entry: Copper Vein; the herbs Silverleaf, Peacebloom, Earthroot.
+        objects = @(1731, 1617, 1618, 1619)
         # Also every spell-focus object (gameobject_template type 8) spawned within the zone radius
         # whose name contains one of these: the forges and anvils a smith works at.
         focus_names = @('Forge', 'Anvil')
-        # Trade items by entry: Mining Pick, Copper Ore, Copper Bar.
-        trade_items = @(2901, 2770, 2840)
+        # Trade items by entry: Mining Pick, Copper Ore, Copper Bar; the herbs Silverleaf, Peacebloom,
+        # Earthroot; Alchemy's Empty Vial, Minor Healing Potion, Elixir of Lion's Strength, Elixir of
+        # Minor Defense.
+        trade_items = @(2901, 2770, 2840, 765, 2447, 2449, 3371, 118, 2454, 5997)
         # Trade items by name: what the earliest Blacksmithing recipes that use Copper Bars make. A
         # weapon or armor of that name that some spell creates (the recipe's product).
         trade_names = @('Copper Dagger', 'Copper Mace', 'Copper Chain Vest', 'Rough Copper Vest')
         # Goods a vendor holds that npc_vendor does not list: Brother Danil, the valley's general
-        # goods, carries the Mining Pick. Appended to that vendor's stock.
-        vendor_extra = @(@{ npc = 152; items = @(2901) })
+        # goods, carries the Mining Pick and Empty Vials. Appended to that vendor's stock.
+        vendor_extra = @(@{ npc = 152; items = @(2901, 3371) })
     }
 
     # A new zone, with every key (copy it, uncomment it, fill it in):
