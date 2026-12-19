@@ -316,6 +316,14 @@ pub(super) struct Bot {
     stats: KitStats,
 }
 
+/// Per-foe fight sample tracked while the foe is in reach until it dies.
+struct FightSample {
+    entity: Entity,
+    since: f32,
+    low_hp_pct: f32,
+    min_res: f32,
+}
+
 /// What the quest bot's fights did with the kit it plays (`HEARTHMOOR_KIT`), written into the run
 /// file and the log.
 #[derive(Default)]
@@ -332,8 +340,8 @@ struct KitStats {
     idle_s: f32,
     /// Abilities that landed, by key.
     lands: std::collections::BTreeMap<String, u32>,
-    /// The foe in reach and the game second it first was.
-    fight: Option<(Entity, f32)>,
+    /// The foe in reach, when it first was, and the lowest hero HP % / resource seen in the fight.
+    fight: Option<FightSample>,
 }
 
 /// The kit the run plays: `HEARTHMOOR_KIT` when it names a kit, else the hero's own.
@@ -790,6 +798,9 @@ fn autoquest(
     let game_now = game.elapsed_secs();
     for l in landed.read() {
         *bot.stats.lands.entry(l.ability.clone()).or_default() += 1;
+        if l.bonus {
+            info!("bot: payoff {} as {}", l.ability, state.kit.id);
+        }
     }
     if quests.all_done() {
         if bot.done_at.is_none() {
@@ -871,8 +882,15 @@ fn autoquest(
     }
     bot.reading = 0.0;
 
-    // The stance a level objective needs (Strength 5 is trained Aggressive), else Accurate.
-    let wanted = style_goal(&quests, &skills).unwrap_or_default();
+    // The stance a level objective needs (Strength 5 is trained Aggressive); once that lesson is
+    // done, keep Attack and Strength balanced as a player using both stances would.
+    let wanted = style_goal(&quests, &skills).unwrap_or_else(|| {
+        if quests.is_done("thunder") && skills.xp(Skill::Strength) < skills.xp(Skill::Attack) {
+            CombatStyle::Aggressive
+        } else {
+            CombatStyle::Accurate
+        }
+    });
     if *style != wanted {
         *style = wanted;
     }
@@ -935,27 +953,41 @@ fn autoquest(
                 _ => {}
             }
         }
-        // How long each foe stood against the hero from the first moment it was in reach.
+        // How long each foe stood against the hero from the first moment it was in reach, and how
+        // low hero health and resource dipped during the fight.
+        let hp_pct = (state.hp / state.max_hp.max(1.0) * 100.0).clamp(0.0, 100.0);
         let cur = if in_reach { target.entity } else { None };
-        match bot.stats.fight {
-            Some((e, since)) => match creatures.get(e) {
+        let start_sample = |entity| FightSample {
+            entity,
+            since: game_now,
+            low_hp_pct: hp_pct,
+            min_res: state.resource,
+        };
+        if let Some(f) = bot.stats.fight.as_mut() {
+            f.low_hp_pct = f.low_hp_pct.min(hp_pct);
+            f.min_res = f.min_res.min(state.resource);
+        }
+        match &bot.stats.fight {
+            Some(f) => match creatures.get(f.entity) {
                 Ok((_, _, c)) if !c.alive() => {
                     info!(
-                        "bot: kill {:?} level {} in {:.1}s as {}",
+                        "bot: kill {:?} level {} in {:.1}s as {} (low_hp {:.0}%, min_res {:.0})",
                         c.name,
                         c.level,
-                        game_now - since,
-                        state.kit.id
+                        game_now - f.since,
+                        state.kit.id,
+                        f.low_hp_pct,
+                        f.min_res
                     );
                     bot.stats.fight = None;
                 }
                 Err(_) => bot.stats.fight = None,
-                Ok(_) if cur.is_some_and(|t| t != e) => {
-                    bot.stats.fight = cur.map(|t| (t, game_now));
+                Ok(_) if cur.is_some_and(|t| t != f.entity) => {
+                    bot.stats.fight = cur.map(start_sample);
                 }
                 Ok(_) => {}
             },
-            None => bot.stats.fight = cur.map(|t| (t, game_now)),
+            None => bot.stats.fight = cur.map(start_sample),
         }
         if let Plan::Press(i) = plan {
             let def = state.abilities[i].def;
@@ -969,7 +1001,7 @@ fn autoquest(
     }
 
     // Rest when hurt and nothing is on the hero.
-    if !hunted && state.hp < state.max_hp * 0.5 {
+    if !hunted && state.hp < state.max_hp * 0.65 {
         bot.resting = true;
     }
     if bot.resting {
@@ -1164,23 +1196,31 @@ fn autoquest(
         bot.say(format!("waits to swap kit to {want_kit}"));
         return;
     }
-    // The nearest fitting foe; for a crowd, one standing among others.
+    // The nearest fitting foe; for a crowd, a small cluster (enough for the objective, not a
+    // lethal mob pile), otherwise prefer isolated targets over dense packs.
     let pick = creatures
         .iter()
         .filter(|(_, _, c)| c.alive() && (foes.is_empty() || foes.contains(&c.entry)))
         .map(|(e, tf, _)| {
             let d = flat(tf.translation - me.translation).length();
-            let company = if crowd.is_some() {
-                creatures
-                    .iter()
-                    .filter(|(_, o, c)| {
-                        c.alive() && flat(o.translation - tf.translation).length() < 9.0
-                    })
-                    .count() as f32
+            let nearby = creatures
+                .iter()
+                .filter(|(_, o, c)| {
+                    c.alive() && flat(o.translation - tf.translation).length() < 9.0
+                })
+                .count() as u32;
+            let score = if let Some(need) = crowd {
+                if nearby >= need && nearby <= need + 1 {
+                    d - 50.0
+                } else if nearby >= need {
+                    d - 20.0 + (nearby - need) as f32 * 15.0
+                } else {
+                    d
+                }
             } else {
-                0.0
+                d + nearby.saturating_sub(1) as f32 * 12.0
             };
-            (e, d - company * 25.0)
+            (e, score)
         })
         .min_by(|a, b| a.1.total_cmp(&b.1));
     if let Some((e, _)) = pick {
@@ -3228,6 +3268,12 @@ mod tests {
         for a in &mut state.abilities {
             a.unlocked = true;
         }
+        // At 0 rage it pools for the first linked ability instead of pressing.
+        assert_eq!(
+            plan_ability(&state, None, true, true, |_| 2, None),
+            Plan::Pool(1)
+        );
+        state.resource = state.kit.max;
         let key = |s: &HeroState, i: Option<usize>| i.map(|k| s.abilities[k].def.key.as_str());
 
         // Group of 2+: opens with Thunder Clap before Heroic Strike or Rend.

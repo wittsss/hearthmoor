@@ -27,6 +27,8 @@ pub(super) struct AbilityLanded {
     /// The ability's key in `abilities.toml`.
     pub(super) ability: String,
     pub(super) targets: u32,
+    /// True when at least one hit got a `bonus_vs` damage multiplier.
+    pub(super) bonus: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -163,15 +165,30 @@ impl Objective {
     }
 }
 
+/// Accepts either `unlock = "heroic_strike"` or `unlock = ["heroic_strike", "sinister_strike"]`.
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    match Option::<OneOrMany>::deserialize(d)? {
+        None => Ok(Vec::new()),
+        Some(OneOrMany::One(s)) => Ok(vec![s]),
+        Some(OneOrMany::Many(v)) => Ok(v),
+    }
+}
+
 #[derive(Deserialize, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Reward {
     /// XP by skill key.
     #[serde(default)]
     pub(super) xp: BTreeMap<String, u64>,
-    /// The ability a trainer teaches, by its key in `abilities.toml`.
-    #[serde(default)]
-    pub(super) unlock: Option<String>,
+    /// The ability (or abilities across kits) a trainer teaches, by key in `abilities.toml`.
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub(super) unlock: Vec<String>,
     /// Items given into the pack, by `item_template` entry.
     #[serde(default)]
     pub(super) items: Vec<u32>,
@@ -189,12 +206,10 @@ impl Reward {
                 out.push(format!("{xp} {} XP", s.name()));
             }
         }
-        if let Some(a) = self
-            .unlock
-            .as_deref()
-            .and_then(|k| abilities::book().ability(k))
-        {
-            out.push(format!("New ability: {}", a.name));
+        for key in &self.unlock {
+            if let Some(a) = abilities::book().ability(key) {
+                out.push(format!("New ability: {}", a.name));
+            }
         }
         for e in &self.items {
             out.push(format!("Item: {}", item(*e)));
@@ -281,7 +296,7 @@ impl Book {
                     out.push(format!("{}: reward XP for no skill `{key}`", q.id));
                 }
             }
-            if let Some(u) = &q.reward.unlock {
+            for u in &q.reward.unlock {
                 if abilities::book().ability(u).is_none() {
                     out.push(format!("{}: `{u}` is not an ability", q.id));
                 }
@@ -621,7 +636,7 @@ impl Quests {
             .book
             .quest
             .iter()
-            .filter(|q| q.reward.unlock.as_deref() == Some(ability))
+            .filter(|q| q.reward.unlock.iter().any(|u| u == ability))
             .peekable();
         teachers.peek().is_none() || teachers.any(|q| self.is_done(&q.id))
     }
@@ -764,8 +779,10 @@ mod tests {
     fn rewards_unlock_abilities_and_name_items() {
         let (mut q, _) = fresh();
         assert!(!q.unlocked("heroic_strike"));
+        assert!(!q.unlocked("sinister_strike"));
         q.state.insert("trainer".into(), QState::Done);
         assert!(q.unlocked("heroic_strike"));
+        assert!(q.unlocked("sinister_strike"));
         assert!(!q.unlocked("thunder_clap"));
         // Nobody teaches Rend: its skill level is all it asks.
         assert!(q.unlocked("rend"));

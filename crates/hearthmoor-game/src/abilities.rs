@@ -648,11 +648,15 @@ mod tests {
         // Spending Sinister Strike and regenerating back up, in and out of combat.
         let ss = def("sinister_strike");
         let after_spend = (kit.max - ss.cost).max(0.0);
-        assert_eq!(after_spend, 75.0);
+        assert_eq!(after_spend, kit.max - ss.cost);
         let after_2s_combat = kit.after_time(after_spend, 2.0, false);
-        assert!((after_2s_combat - 95.0).abs() < 1e-4, "{after_2s_combat}");
-        let after_2s_calm = kit.after_time(after_2s_combat, 2.0, true);
-        assert_eq!(after_2s_calm, kit.max, "capped at max");
+        let want_2s = (after_spend + kit.regen * 2.0).min(kit.max);
+        assert!(
+            (after_2s_combat - want_2s).abs() < 1e-4,
+            "{after_2s_combat}"
+        );
+        let after_calm = kit.after_time(after_2s_combat, 10.0, true);
+        assert_eq!(after_calm, kit.max, "capped at max");
     }
 
     #[test]
@@ -889,7 +893,9 @@ mod tests {
                     if let Some(base) = def.hit_damage(SWING_DMG, tens) {
                         let dmg = base * mult;
                         total_dmg += dmg;
-                        resource = kit.after_dealt(resource, dmg);
+                        if def.cost == 0.0 {
+                            resource = kit.after_dealt(resource, dmg);
+                        }
                     }
                 }
             }

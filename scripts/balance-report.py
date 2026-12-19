@@ -214,10 +214,13 @@ def fmt_pct(p):
 
 
 def read_kill_times(folder, schedule):
-    """`bot: kill "name" level N in S s as KIT` lines of each run's log: (kit, name, level, secs)."""
+    """`bot: kill "name" level N in S s as KIT [(low_hp H%, min_res R)]` lines of each run's log."""
     kills = []
     kit_by_run = {r["run"]: r.get("kit") or "warrior" for r in schedule}
-    pat = re.compile(r'bot: kill "(.*?)" level (\d+) in ([\d.]+)s as (\w+)')
+    pat = re.compile(
+        r'bot: kill "(.*?)" level (\d+) in ([\d.]+)s as (\w+)'
+        r'(?: \(low_hp (\d+)%, min_res (\d+)\))?'
+    )
     for log in sorted(folder.glob("run-*.log")):
         m = re.fullmatch(r"run-(\d+)(?:\.err)?\.log", log.name)
         if not m:
@@ -225,8 +228,40 @@ def read_kill_times(folder, schedule):
         for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
             k = pat.search(line)
             if k:
-                kills.append((k.group(4), k.group(1), int(k.group(2)), float(k.group(3)), kit_by_run.get(m.group(1))))
+                low_hp = int(k.group(5)) if k.group(5) is not None else None
+                min_res = int(k.group(6)) if k.group(6) is not None else None
+                kills.append(
+                    (
+                        k.group(4),
+                        k.group(1),
+                        int(k.group(2)),
+                        float(k.group(3)),
+                        kit_by_run.get(m.group(1)),
+                        low_hp,
+                        min_res,
+                    )
+                )
     return kills
+
+
+def read_log_counters(folder, schedule):
+    """Counts `bot: rests` and `bot: payoff <ability> as <kit>` per run from the logs."""
+    kit_by_run = {r["run"]: r.get("kit") or "warrior" for r in schedule}
+    by_run = {}
+    payoff_pat = re.compile(r"bot: payoff (\w+) as (\w+)")
+    for log in sorted(folder.glob("run-*.log")):
+        m = re.fullmatch(r"run-(\d+)(?:\.err)?\.log", log.name)
+        if not m:
+            continue
+        rid = m.group(1)
+        entry = by_run.setdefault(rid, {"kit": kit_by_run.get(rid, "warrior"), "rests": 0, "payoffs": {}})
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "bot: rests" in line:
+                entry["rests"] += 1
+            p = payoff_pat.search(line)
+            if p:
+                entry["payoffs"][p.group(1)] = entry["payoffs"].get(p.group(1), 0) + 1
+    return by_run
 
 
 def kit_section(folder, quests, runs):
@@ -318,13 +353,34 @@ def kit_section(folder, quests, runs):
         print("\nPer quest, median game time (accept to hand-in)")
         table(["#", "quest", base] + [x for k in kits[1:] for x in (k, "diff")], out, left=2)
 
-    kills = read_kill_times(folder, read_schedule(folder))
+    sched = read_schedule(folder)
+    kills = read_kill_times(folder, sched)
+    counters = read_log_counters(folder, sched)
     if kills:
         per = {}
-        for kit, name, level, secs, run_kit in kills:
+        low_hps = {}
+        min_ress = {}
+        for kit, name, level, secs, run_kit, low_hp, min_res in kills:
             if run_kit and kit != run_kit:
                 continue
             per.setdefault((name, level), {}).setdefault(kit, []).append(secs)
+            if low_hp is not None:
+                low_hps.setdefault(kit, []).append(low_hp)
+            if min_res is not None:
+                min_ress.setdefault(kit, []).append(min_res)
+        if low_hps or counters:
+            print("\nChallenge & payoffs (from the logs)")
+            c_out = []
+            for k in kits:
+                k_runs = [v for v in counters.values() if v["kit"] == k]
+                rests_med = f"{statistics.median(v['rests'] for v in k_runs):g}" if k_runs else "-"
+                hs_pay = f"{statistics.median(v['payoffs'].get('heroic_strike', 0) for v in k_runs):g}" if k_runs else "-"
+                ss_pay = f"{statistics.median(v['payoffs'].get('sinister_strike', 0) for v in k_runs):g}" if k_runs else "-"
+                ev_pay = f"{statistics.median(v['payoffs'].get('eviscerate', 0) for v in k_runs):g}" if k_runs else "-"
+                lhp = f"{statistics.median(low_hps[k]):.0f}%" if k in low_hps else "-"
+                mres = f"{statistics.median(min_ress[k]):.0f} (min {min(min_ress[k])})" if k in min_ress else "-"
+                c_out.append([k, lhp, rests_med, hs_pay, ss_pay, ev_pay, mres])
+            table(["kit", "low hp med", "rests med", "hs payoff", "ss payoff", "ev payoff", "fight min res"], c_out)
         print("\nKill time per mob (game s from first in reach to death, from the logs)")
         out = []
         base = kits[0]

@@ -297,6 +297,9 @@ pub(super) struct CreatureDef {
     /// Copper dropped, rolled evenly between the two; `[0, 0]` for beasts.
     #[serde(default)]
     pub(super) money: [u32; 2],
+    /// VMaNGOS `creature_template.rank`: 0 normal, 1+ elite/rare/boss.
+    #[serde(default)]
+    pub(super) rank: u8,
 }
 
 impl CreatureDef {
@@ -578,6 +581,11 @@ impl Zone {
 
     pub(super) fn creature(&self, entry: u32) -> Option<&CreatureDef> {
         self.0.creature.iter().find(|c| c.entry == entry)
+    }
+
+    /// How many placed spawns belong to `entry` in the loaded zone(s).
+    pub(super) fn spawn_count(&self, entry: u32) -> usize {
+        self.0.spawn.iter().filter(|s| s.entry == entry).count()
     }
 
     /// What a person sells, if they sell.

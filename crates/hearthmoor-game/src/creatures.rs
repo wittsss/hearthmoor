@@ -1,17 +1,135 @@
 //! The zone's creatures: spawned where the database places them, strolling near their spot,
 //! closing on the hero when it comes near or strikes, leashing home, and coming back after death.
 
+use std::sync::LazyLock;
+
 use benilla_world::world_point::WorldPoint;
 use bevy::prelude::*;
+use serde::Deserialize;
 
 use super::combat::{HeroState, MELEE_REACH};
-use super::data::Zone;
+use super::data::{CreatureDef, Zone};
 use super::effects::Afflictions;
 use super::hero::{Hero, RUN_SPEED};
 use super::rng::Rng;
 use super::units::{self, face, flat, wow_to_bevy, UnitSpec};
 use benilla_app::host::ObjectStore;
 use benilla_app::host::{move_flags, MovementState};
+
+const TUNING_DATA: &str = include_str!("content/creatures.toml");
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CreatureTier {
+    Normal,
+    Boss,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatMult {
+    hp: f32,
+    damage: f32,
+}
+
+impl Default for StatMult {
+    fn default() -> Self {
+        Self {
+            hp: 1.0,
+            damage: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TierTable {
+    #[serde(default)]
+    normal: StatMult,
+    #[serde(default)]
+    boss: StatMult,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LevelMult {
+    level: u8,
+    hp: f32,
+    damage: f32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TierOverride {
+    name: String,
+    tier: CreatureTier,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreatureTuning {
+    #[serde(default)]
+    tier: TierTable,
+    #[serde(default)]
+    level: Vec<LevelMult>,
+    #[serde(default)]
+    tier_override: Vec<TierOverride>,
+}
+
+impl CreatureTuning {
+    fn tier_for(&self, def: &CreatureDef, spawn_count: usize) -> CreatureTier {
+        if let Some(ov) = self
+            .tier_override
+            .iter()
+            .find(|o| o.name.eq_ignore_ascii_case(&def.name))
+        {
+            return ov.tier;
+        }
+        if def.rank > 0 || spawn_count == 1 {
+            CreatureTier::Boss
+        } else {
+            CreatureTier::Normal
+        }
+    }
+
+    fn level_mult(&self, level: u8) -> StatMult {
+        let mut best: Option<&LevelMult> = None;
+        for row in &self.level {
+            if row.level <= level && best.is_none_or(|b| row.level >= b.level) {
+                best = Some(row);
+            }
+        }
+        best.or_else(|| self.level.iter().min_by_key(|r| r.level))
+            .map_or(StatMult::default(), |r| StatMult {
+                hp: r.hp,
+                damage: r.damage,
+            })
+    }
+
+    fn scale(&self, def: &CreatureDef, spawn_count: usize, level: u8) -> (f32, f32) {
+        let (base_hp, base_dmg) = def.stats_at(level);
+        let tier = match self.tier_for(def, spawn_count) {
+            CreatureTier::Normal => self.tier.normal,
+            CreatureTier::Boss => self.tier.boss,
+        };
+        let lvl = self.level_mult(level);
+        let hp = (base_hp * lvl.hp * tier.hp).round().max(1.0);
+        let dmg = (base_dmg * lvl.damage * tier.damage).max(1.0);
+        (hp, dmg)
+    }
+}
+
+fn tuning() -> &'static CreatureTuning {
+    static TUNING: LazyLock<CreatureTuning> =
+        LazyLock::new(|| match toml::from_str::<CreatureTuning>(TUNING_DATA) {
+            Ok(t) => t,
+            Err(e) => {
+                error!("hearthmoor: creature tuning unreadable: {e}");
+                CreatureTuning::default()
+            }
+        });
+    &TUNING
+}
 
 /// How near the hero walks before a creature of its own level notices it, yards. As in 1.12 the
 /// radius shrinks a yard per level the hero has over the creature (grows per level under), within
@@ -141,7 +259,7 @@ fn spawn_creature(
     };
     let span = f32::from(def.level_max.saturating_sub(def.level_min)) + 1.0;
     let level = def.level_min + (rng.unit() * span).floor().min(span - 1.0) as u8;
-    let (hp, damage) = def.stats_at(level);
+    let (hp, damage) = tuning().scale(def, zone.spawn_count(spawn.entry), level);
     let scale = if def.scale > 0.0 { def.scale } else { 1.0 };
     respawns.generation += 1;
     let serial = (respawns.generation << 32) | u64::from(spawn.id);
@@ -404,5 +522,41 @@ mod tests {
         assert!((dazed - free * 0.5).abs() < 1e-5, "{dazed} vs {free}");
         // It still stops at its goal rather than overshooting.
         assert_eq!(step_length(run * afflictions.speed(e), dt, 0.1), 0.1);
+    }
+
+    #[test]
+    fn creature_tuning_parses_and_scales_normal_and_boss_tiers() {
+        let t: CreatureTuning = toml::from_str(TUNING_DATA).expect("creatures.toml parses");
+        let make = |name: &str, level: u8, hp: u32, dmg: f32, rank: u8| CreatureDef {
+            entry: 1,
+            name: name.into(),
+            level_min: level,
+            level_max: level,
+            displays: vec![1],
+            scale: 1.0,
+            attack_ms: 2000,
+            health: vec![hp],
+            damage: vec![dmg],
+            speed_walk: 1.0,
+            speed_run: 1.0,
+            money: [0, 0],
+            rank,
+        };
+        let thug = make("Defias Thug", 4, 86, 13.3, 0);
+        let padfoot = make("Garrick Padfoot", 5, 102, 16.6, 0);
+        let elite = make("Elite Guard", 4, 86, 13.3, 1);
+
+        assert_eq!(t.tier_for(&thug, 20), CreatureTier::Normal);
+        assert_eq!(t.tier_for(&padfoot, 1), CreatureTier::Boss);
+        assert_eq!(t.tier_for(&elite, 10), CreatureTier::Boss);
+
+        let (thug_hp, thug_dmg) = t.scale(&thug, 20, 4);
+        assert!(thug_hp > 86.0 && thug_dmg > 13.3);
+        let (boss_hp, boss_dmg) = t.scale(&padfoot, 1, 5);
+        assert!(boss_hp > thug_hp * 2.5, "boss hp {boss_hp} vs {thug_hp}");
+        assert!(
+            boss_dmg > 10.0 && boss_dmg < thug_dmg,
+            "boss dmg {boss_dmg} vs {thug_dmg}"
+        );
     }
 }

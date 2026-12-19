@@ -1,0 +1,42 @@
+# Creature toughness scaling applied on top of exported VMaNGOS baseline stats.
+# When a creature spawns at `level` with tier `normal` or `boss`:
+#   hp     = base_hp     * level_row.hp     * tier.hp
+#   damage = base_damage * level_row.damage * tier.damage
+#
+# A creature is `boss` when its VMaNGOS `rank > 0` (elite/rare/boss) or it is a unique
+# single-spawn named creature in the zone (unless overridden by `[[tier_override]]`),
+# and `normal` otherwise. Level rows are sorted by `level`; levels above the highest row
+# use the highest row's multipliers.
+
+[tier.normal]
+hp = 1.0
+damage = 1.0
+
+[tier.boss]
+hp = 3.6
+damage = 0.50
+
+[[level]]
+level = 1
+hp = 1.30
+damage = 0.92
+
+[[level]]
+level = 2
+hp = 1.95
+damage = 1.08
+
+[[level]]
+level = 3
+hp = 3.2
+damage = 1.15
+
+[[level]]
+level = 4
+hp = 3.8
+damage = 1.22
+
+[[level]]
+level = 5
+hp = 3.8
+damage = 1.22

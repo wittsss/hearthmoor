@@ -15,7 +15,7 @@ pub(super) const MAX_LEVEL: u32 = 99;
 const MAX_XP: f64 = 9_007_199_254_740_992.0;
 
 /// XP per point of damage, dealt or taken.
-pub(super) const XP_PER_DAMAGE: f32 = 4.0;
+pub(super) const XP_PER_DAMAGE: f32 = 0.22;
 
 /// Room for further skills: a new variant goes in [`Skill::ALL`], with its key, name and colour;
 /// the XP array, the save and the skills window follow the list.
@@ -316,9 +316,10 @@ mod tests {
         assert!(s.dirty);
     }
 
-    /// Each style sends the damage it deals, 4 XP a point, to its own skill and no other.
+    /// Each style sends the damage it deals, `XP_PER_DAMAGE` per point, to its own skill and no other.
     #[test]
     fn a_style_routes_damage_xp_to_its_skill() {
+        let want_xp = (100.0 * XP_PER_DAMAGE).round() as u64;
         for (style, skill) in [
             (CombatStyle::Accurate, Skill::Attack),
             (CombatStyle::Aggressive, Skill::Strength),
@@ -326,9 +327,9 @@ mod tests {
         ] {
             assert_eq!(style.skill(), skill);
             let mut s = blank();
-            s.train_dealt(style, 10.0);
+            s.train_dealt(style, 100.0);
             for other in Skill::ALL {
-                let want = if other == skill { 40 } else { 0 };
+                let want = if other == skill { want_xp } else { 0 };
                 assert_eq!(s.xp(other), want, "{style:?} -> {other:?}");
             }
         }
@@ -338,19 +339,25 @@ mod tests {
     #[test]
     fn damage_taken_trains_defence_whatever_the_style() {
         let mut s = blank();
-        s.train_taken(5.0);
-        assert_eq!(s.xp(Skill::Defence), 20);
+        s.train_taken(40.0);
+        assert_eq!(s.xp(Skill::Defence), (40.0 * XP_PER_DAMAGE).round() as u64);
         assert_eq!(s.xp(Skill::Attack) + s.xp(Skill::Strength), 0);
     }
 
     #[test]
     fn combat_training_rounds_per_hit_without_fractional_drift() {
         let mut s = blank();
-        s.train_dealt(CombatStyle::Accurate, 3.7); // 14.8 -> 15
-        s.train_taken(2.3); // 9.2 -> 9
-        s.train_taken(0.1); // 0.4 -> 0 (no tiny fractional dust)
-        assert_eq!(s.xp_exact(Skill::Attack), 15.0);
-        assert_eq!(s.xp_exact(Skill::Defence), 9.0);
+        s.train_dealt(CombatStyle::Accurate, 15.0);
+        s.train_taken(9.0);
+        s.train_taken(0.5);
+        assert_eq!(
+            s.xp_exact(Skill::Attack),
+            f64::from((15.0 * XP_PER_DAMAGE).round())
+        );
+        assert_eq!(
+            s.xp_exact(Skill::Defence),
+            f64::from((9.0 * XP_PER_DAMAGE).round() + (0.5 * XP_PER_DAMAGE).round())
+        );
     }
 
     #[test]

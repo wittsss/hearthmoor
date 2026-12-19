@@ -229,10 +229,14 @@ impl HeroState {
             .collect();
     }
 
-    /// The hero's blow landed `damage`: the kit's resource builds.
-    fn dealt(&mut self, damage: f32) {
+    /// The hero's blow landed `damage`: counted toward DPM, and the kit's resource builds when
+    /// `builds_resource` is true (white swings, bleeds and zero-cost abilities; spenders do not
+    /// refund their own resource).
+    fn dealt(&mut self, damage: f32, builds_resource: bool) {
         self.damage_done += f64::from(damage);
-        self.resource = self.kit.after_dealt(self.resource, damage);
+        if builds_resource {
+            self.resource = self.kit.after_dealt(self.resource, damage);
+        }
     }
 
     /// Damage the hero's effects dealt (a bleed): combat, so health stays put and rage holds; a
@@ -242,7 +246,7 @@ impl HeroState {
             return;
         }
         self.calm_t = 0.0;
-        self.dealt(damage);
+        self.dealt(damage, true);
     }
 
     /// Whether slot `i`'s button glows: it is ready, affordable, and what it pays off is there.
@@ -549,7 +553,7 @@ pub(super) fn hero_attacks(
         defeated(&c, &mut chronicle, &mut kills);
         target.attacking = false;
     }
-    state.dealt(landed);
+    state.dealt(landed, true);
     let reached = skills.train_dealt(*style, landed);
     announce_level(reached, &mut fx, &mut chronicle, hero_e);
 }
@@ -647,6 +651,7 @@ pub(super) fn cast_abilities(
         let level = skills.levels();
         let mut dealt = 0.0;
         let mut connected = 0;
+        let mut bonus = false;
         for &e in hits {
             let Ok((_, c_guid, _, mut c, mut store)) = creatures.get_mut(e) else {
                 continue;
@@ -660,6 +665,9 @@ pub(super) fn cast_abilities(
             connected += 1;
             // The bonus reads the target as it stands, before this ability sets anything on it.
             let mult = def.damage_mult(afflictions.on(e));
+            if mult > 1.0 {
+                bonus = true;
+            }
             let result = def.land(afflictions.on(e), swing, level);
             for effect in &result.applied {
                 fx.word(e, effect.name().to_string(), units::COLOR_EFFECT);
@@ -684,6 +692,7 @@ pub(super) fn cast_abilities(
             landed.write(AbilityLanded {
                 ability: def.key.clone(),
                 targets: connected,
+                bonus,
             });
         }
         // An ability with nothing selected picks a fight with what it hit.
@@ -695,7 +704,7 @@ pub(super) fn cast_abilities(
                 target.engage(e);
             }
         }
-        state.dealt(dealt);
+        state.dealt(dealt, def.cost == 0.0);
         let reached = skills.train_dealt(*style, dealt);
         announce_level(reached, &mut fx, &mut chronicle, hero_e);
     }
@@ -935,7 +944,7 @@ mod tests {
         assert!(!state.effects.has(Effect::Opening));
         assert_eq!(state.abilities.len(), 4);
         assert_eq!(state.abilities[0].def.key, "sinister_strike");
-        assert!(state.abilities[0].unlocked);
+        assert!(!state.abilities[0].unlocked, "gated behind trainer quest");
         assert!(!state.abilities[1].unlocked);
 
         // Switching back to warrior resets resource to 0 rage.

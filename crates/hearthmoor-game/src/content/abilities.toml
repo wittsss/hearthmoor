@@ -27,8 +27,8 @@ id = "warrior"
 name = "Warrior"
 resource = "rage"
 max = 100.0
-gain_dealt = 0.2
-gain_taken = 0.5
+gain_dealt = 0.36
+gain_taken = 0.40
 decay = 1.0
 
 # Heavy hit. Falls on a dazed foe half again as hard, and lengthens a bleed.
@@ -39,7 +39,8 @@ kit = "warrior"
 spell = 78
 slot = 1
 unlock = { skill = "attack", level = 1 }
-cooldown = 6.0
+cooldown = 1.5
+cost = 28.0
 hit = { swing = 1.4, per_level = 4.0, level_skill = "attack" }
 bonus_vs = [{ effect = "dazed", mult = 1.5 }]
 extends = [{ effect = "bleeding", secs = 3.0 }]
@@ -52,7 +53,8 @@ kit = "warrior"
 spell = 6343
 slot = 2
 unlock = { skill = "strength", level = 5 }
-cooldown = 10.0
+cooldown = 8.0
+cost = 15.0
 hit = { flat = 5.0, per_level = 2.5, level_skill = "strength" }
 radius = 8.0
 applies = [{ effect = "dazed" }]
@@ -65,7 +67,8 @@ kit = "warrior"
 spell = 772
 slot = 3
 unlock = { skill = "attack", level = 10 }
-cooldown = 8.0
+cooldown = 10.0
+cost = 10.0
 applies = [{ effect = "bleeding", power = { swing = 1.2, per_level = 3.0, level_skill = "attack" } }]
 
 # The answer to a dodge or a block: only in an Opening, and it hits harder than Heroic Strike.
@@ -77,6 +80,7 @@ spell = 6572
 slot = 4
 unlock = { skill = "defence", level = 10 }
 cooldown = 5.0
+cost = 5.0
 hit = { swing = 1.6, per_level = 4.0, level_skill = "defence" }
 applies = [{ effect = "dazed" }]
 requires_effect = "opening"
@@ -89,7 +93,7 @@ max = 100.0
 gain_dealt = 0.0
 gain_taken = 0.0
 decay = 0.0
-regen = 10.0
+regen = 11.5
 
 # Quick strike: builds Sundered stacks, and hits harder into Dazed or Bleeding foes.
 [[ability]]
@@ -99,8 +103,8 @@ kit = "rogue"
 spell = 1752
 slot = 1
 unlock = { skill = "attack", level = 1 }
-cooldown = 2.5
-cost = 25.0
+cooldown = 0.5
+cost = 40.0
 hit = { swing = 0.8, per_level = 1.8, level_skill = "attack" }
 applies = [{ effect = "sundered" }]
 bonus_vs = [{ effect = "dazed", mult = 1.25 }, { effect = "bleeding", mult = 1.15 }]
@@ -140,7 +144,7 @@ slot = 4
 unlock = { skill = "defence", level = 10 }
 cooldown = 6.0
 cost = 35.0
-hit = { swing = 1.1, per_level = 3.0, level_skill = "defence" }
+hit = { swing = 1.35, per_level = 3.5, level_skill = "defence" }
 bonus_vs = [
     { effect = "sundered", per_stack = 0.15 },
     { effect = "bleeding", mult = 1.25 },

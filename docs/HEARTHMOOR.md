@@ -56,7 +56,11 @@ corrupt).
 
 Skills are Attack, Strength and Defence, 1–99, on RuneScape's XP curve (83 XP for level 2, 1,154
 for 10, 13,034,431 for 99; `skills.rs`). Damage dealt trains the style's skill and damage taken
-trains Defence, both at 4 XP per point. Combat level is the mean of the three skills.
+trains Defence, both at 0.22 XP per point (`XP_PER_DAMAGE`). Combat level is the mean of the three
+skills. Creature toughness sits in `content/creatures.toml` as data-driven HP and damage multipliers
+by level and tier (`normal` and `boss`, where `boss` covers VMaNGOS `rank > 0` or unique
+single-spawn creatures, with optional `[[tier_override]]` by name), applied over the exported
+VMaNGOS baseline when each creature spawns.
 
 | Skill | Trained by | Does |
 | --- | --- | --- |
@@ -65,15 +69,17 @@ trains Defence, both at 4 XP per point. Combat level is the mean of the three sk
 | Defence | Defensive style, and every blow taken | Raises max health; softens blows 1% per level (capped at 60%, with armor); unlocks and scales Revenge |
 
 Abilities do not level; they unlock at a skill level, and some also need a trainer quest. They are
-data in `content/abilities.toml` (cooldown, rage cost, hit, effects), and each builds on an
-earlier one's effect:
+data in `content/abilities.toml` (cooldown, resource cost, hit, effects), and each builds on an
+earlier one's effect. Warrior abilities spend Rage (built from white swings, bleeds and damage
+taken; spenders do not refund Rage); Rogue abilities spend regenerating Energy (11.5/s). Both
+Heroic Strike and Sinister Strike are gated behind Llane's trainer quest so both kits start equal:
 
-| Key | Ability | Unlock | Does |
+| Key | Warrior / Rogue | Unlock | Does |
 | --- | --- | --- | --- |
-| 1 | Heroic Strike | Attack 1, Llane's quest | A heavy hit; 1.5× on a Dazed foe; adds 3 s to a Bleed |
-| 2 | Thunder Clap | Strength 5, Llane's quest | Hits and Dazes everything within 8 yards |
-| 3 | Rend | Attack 10 | 12 s of Bleeding |
-| 4 | Revenge | Defence 10 | Hits harder than Heroic Strike and Dazes, but only in an Opening |
+| 1 | Heroic Strike / Sinister Strike | Attack 1, Llane's quest | Warrior: heavy hit, 1.5× on Dazed, +3 s to Bleed (28 Rage, 1.5 s CD). Rogue: quick strike that stacks Sundered, 1.25× on Dazed, 1.15× on Bleeding (40 Energy, 0.5 s CD) |
+| 2 | Thunder Clap / Gouge | Strength 5 (Thunder Clap: Llane's quest) | Warrior: hits and Dazes within 8 yd (15 Rage, 8 s CD). Rogue: single-target hit and Daze (20 Energy, 10 s CD) |
+| 3 | Rend / Rupture | Attack 10 | 12 s of Bleeding (10 Rage / 25 Energy) |
+| 4 | Revenge / Eviscerate | Defence 10 | Warrior: heavy hit + Daze during an Opening (5 Rage). Rogue: finisher consuming Sundered stacks, bonus vs Bleeding and Dazed (35 Energy) |
 
 Effects (`effects.rs`): Dazed (6 s, creatures move at half speed), Bleeding (12 s, a tick every
 2 s), Opening (4 s after a creature dodges the hero or the hero blocks); Sundered is defined for a
@@ -89,7 +95,7 @@ teaches one thing:
 | --- | --- | --- | --- | --- |
 | 1 | A Watchful Welcome | Deputy Willem | Talking, quest markers | Attack XP |
 | 2 | Wolves at the Treeline | Marshal McBride | Fighting, Tab, health; the bags and wearing gear | Wolfskin Bracers |
-| 3 | Report to the Trainer | McBride → Llane Beshere | Abilities | Heroic Strike |
+| 3 | Report to the Trainer | McBride → Llane Beshere | Abilities | Heroic Strike / Sinister Strike |
 | 4 | Steel Discipline | Llane | Cooldowns | Outfitter Gloves |
 | 5 | Pelts for the Tanner | Eagan Peltskinner | Drops | Soft Fur-lined Shoes |
 | 6 | Scrap for the Forge | Janos Hammerknuckle | Weapons and armor | Militia Shortsword |
