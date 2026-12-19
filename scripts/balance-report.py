@@ -102,6 +102,12 @@ def quest_section(rows, run_count):
 
 
 def run_section(runs):
+    if "level_attack" in runs[0]:
+        level_keys = ("level_attack", "level_strength", "level_defence")
+        level_header = "levels A/S/D"
+    else:
+        level_keys = ("level_melee", "level_defence", "level_heroic_strike", "level_thunder_clap")
+        level_header = "levels M/D/HS/TC"
     out = []
     for r in runs:
         out.append(
@@ -115,16 +121,14 @@ def run_section(runs):
                 r["deaths"],
                 r["xp_per_game_hour"],
                 r["deaths_per_game_hour"],
-                "/".join(r[k] for k in (
-                    "level_melee", "level_defence", "level_heroic_strike", "level_thunder_clap"
-                )),
+                "/".join(r[k] for k in level_keys),
                 r["copper_end"],
                 r["repair_copper"],
             ]
         )  # fmt: skip
     header = [
         "run", "done", "speed", "game", "real", "quests", "deaths",
-        "xp/game h", "deaths/game h", "levels M/D/HS/TC", "copper end", "repair c",
+        "xp/game h", "deaths/game h", level_header, "copper end", "repair c",
     ]  # fmt: skip
     print("Per run")
     table(header, out)
