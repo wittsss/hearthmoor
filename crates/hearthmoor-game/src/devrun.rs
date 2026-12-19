@@ -25,6 +25,11 @@
 //! - `HEARTHMOOR_DIE_AT=<s>[,<s>...]` drops the hero's health to nothing once at each of those
 //!   real seconds in (`40,70,100` kills three times; a single number kills once).
 //! - `HEARTHMOOR_OPEN=1` opens the stock bags and character window ten seconds in.
+//! - `HEARTHMOOR_KIT=warrior|rogue` (default `warrior`) sets the hero's kit once the world is up,
+//!   through the Skills panel's own swap (`HeroState::switch_kit`). The quest bot plays the kit's
+//!   abilities from their data and swaps out of combat to another kit only while an open `use`
+//!   objective names that kit's ability (the chain's Heroic Strike and Thunder Clap quests), then
+//!   back. The balance CSVs gain the kit, damage and ability-use columns.
 //! - `HEARTHMOOR_BALANCE=<dir>` (with `HEARTHMOOR_AUTOQUEST=1`) makes the run a balance probe: it
 //!   writes `<dir>/<timestamp>-quests.csv`, one row per quest handed in (game and real seconds from
 //!   accept to hand-in, deaths, kills, XP per skill, copper gained and spent in that span), and
@@ -41,6 +46,7 @@
 //!   worn), `pick_bought_s` and the game seconds from the run clock's start to `mining_5_s`,
 //!   `mining_10_s`, `blacksmithing_5_s` and `blacksmithing_10_s` (empty when not reached or off).
 
+use super::abilities::{self, AbilityDef};
 use super::craft::{self, CraftEvent, CraftPanel, KnownRecipes, RecipeBook, RecipeDef};
 use super::gather::{self, CraftingStation, GatherEvent, GatherNode, Gathering};
 use super::inventory::{Inventory, PACK_FIRST, SLOTS};
@@ -60,7 +66,7 @@ use super::dialog::{self, Action, Dialog, Page};
 use super::effects::{Afflictions, Effects};
 use super::hero::{Hero, MoveOrder};
 use super::npcs::{Npc, TalkOrder};
-use super::quests::{Killed, Objective, Quests};
+use super::quests::{AbilityLanded, Killed, Objective, Quests};
 use super::skills::{CombatStyle, Skill, Skills};
 use super::ui::Chronicle;
 use super::units::{flat, Fx};
@@ -120,6 +126,13 @@ pub(super) fn plugin(app: &mut App) {
             .add_systems(Update, autocraft.after(after_input).before(autoquest));
         if !quest_bot {
             app.add_systems(Update, (wear_rewards, log_gear));
+        }
+    }
+    if std::env::var("HEARTHMOOR_KIT").is_ok() {
+        if quest_bot {
+            app.add_systems(Update, start_kit.before(autoquest));
+        } else {
+            app.add_systems(Update, start_kit);
         }
     }
     if env_on("HEARTHMOOR_OPEN") {
@@ -299,6 +312,91 @@ pub(super) struct Bot {
     said: String,
     /// A craft errand is under way (`autocraft`): the quest bot leaves the hero to it.
     craft_hold: bool,
+    /// What the bot's fights cost, for the balance probe's kit columns.
+    stats: KitStats,
+}
+
+/// What the quest bot's fights did with the kit it plays (`HEARTHMOOR_KIT`), written into the run
+/// file and the log.
+#[derive(Default)]
+struct KitStats {
+    /// Kit swaps the bot made (to a kit an open `use` objective asks for, and back).
+    swaps: u32,
+    /// Game seconds spent in a kit other than the run's.
+    off_kit_s: f32,
+    /// Game seconds in reach of a foe in a fight, in the run's kit.
+    fight_s: f32,
+    /// Of those: seconds the bot held an ability it wanted because the kit lacked the resource.
+    starved_s: f32,
+    /// Of those: seconds with nothing worth pressing (cooldowns, no payoff).
+    idle_s: f32,
+    /// Abilities that landed, by key.
+    lands: std::collections::BTreeMap<String, u32>,
+    /// The foe in reach and the game second it first was.
+    fight: Option<(Entity, f32)>,
+}
+
+/// The kit the run plays: `HEARTHMOOR_KIT` when it names a kit, else the hero's own.
+fn run_kit() -> &'static str {
+    static KIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    KIT.get_or_init(|| parse_kit(std::env::var("HEARTHMOOR_KIT").ok().as_deref()))
+}
+
+fn parse_kit(v: Option<&str>) -> &'static str {
+    let Some(v) = v else {
+        return abilities::HERO_KIT;
+    };
+    match abilities::book().kit(&v.trim().to_ascii_lowercase()) {
+        Some(k) => k.id.as_str(),
+        None => {
+            warn!(
+                "hearthmoor: HEARTHMOOR_KIT={v:?} is no kit ({}); keeping {}",
+                abilities::book().kit_ids().join(", "),
+                abilities::HERO_KIT
+            );
+            abilities::HERO_KIT
+        }
+    }
+}
+
+/// Sets the hero's kit once the world is up, through the swap the Skills panel's button makes.
+fn start_kit(
+    loading: Res<benilla_app::host::LoadingScreen>,
+    skills: Res<Skills>,
+    quests: Res<Quests>,
+    mut state: ResMut<HeroState>,
+    hero: Query<(), With<Hero>>,
+    mut done: Local<bool>,
+) {
+    if *done || loading.covering() || hero.is_empty() {
+        return;
+    }
+    *done = true;
+    let want = run_kit();
+    if state.kit.id != want {
+        if let Some(kit) = abilities::book().kit(want) {
+            state.switch_kit(kit, &skills, &quests);
+        }
+    }
+    info!(
+        "hearthmoor: hero kit {} ({})",
+        state.kit.id,
+        state.kit.resource.name()
+    );
+}
+
+/// The kit an open `use` objective asks for, when the ability it names belongs to a kit: the
+/// chain's Heroic Strike and Thunder Clap quests are warrior's, so a rogue must swap to finish
+/// them.
+fn kit_goal(quests: &Quests, skills: &Skills) -> Option<&'static str> {
+    quests.active().find_map(|q| {
+        q.objective.iter().enumerate().find_map(|(i, o)| match o {
+            Objective::Use { ability, .. } if quests.have(q, i, skills) < o.need() => {
+                abilities::book().ability(ability).map(|a| a.kit.as_str())
+            }
+            _ => None,
+        })
+    })
 }
 
 impl Bot {
@@ -343,17 +441,75 @@ fn style_goal(quests: &Quests, skills: &Skills) -> Option<CombatStyle> {
     })
 }
 
-/// Picks the next ability for the bot to press, at most one at a time so a setup lands before its
-/// payoff. Uses only each ability's data, never a kit's names:
+/// What the bot does about its abilities this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plan {
+    /// Press this slot now.
+    Press(usize),
+    /// This slot is what the bot wants next and it is off cooldown, but the kit cannot pay for it
+    /// yet: hold the resource for it rather than spend it on something less.
+    Pool(usize),
+    /// Nothing is worth pressing: cooldowns, or no payoff in sight.
+    Idle,
+    /// A press is already queued; it fires this frame or the next.
+    Queued,
+}
+
+/// Whether `def` is a finisher: a blow that spends (consumes) what other abilities built up.
+fn finisher(def: &AbilityDef) -> bool {
+    def.hit.is_some() && !def.consumes.is_empty()
+}
+
+/// Whether a finisher has enough to spend: three stacks of an effect it consumes, or two on a
+/// target that also has an effect the finisher hits harder against.
+fn finisher_ready(def: &AbilityDef, fx: &Effects) -> bool {
+    def.consumes.iter().any(|&e| {
+        let stacks = fx.stacks(e);
+        stacks >= 3
+            || (stacks >= 2
+                && def
+                    .bonus_vs
+                    .iter()
+                    .any(|b| b.effect != e && fx.has(b.effect)))
+    })
+}
+
+/// Picks the ability for the bot to press, at most one at a time so a setup lands before its
+/// payoff, and says when it is saving up the resource for one. Uses only each ability's data,
+/// never a kit's names:
 /// 1. A reactive payoff whose required effect is on the hero (e.g. Revenge during an Opening).
 /// 2. An area ability when enough foes are near (2+, or the open crowd quest's count).
-/// 3. A single-target ability that applies an effect the target lacks (e.g. Rend when not bleeding).
+/// 3. A single-target setup that applies an effect the target lacks: pure setups (no blow of their
+///    own, e.g. Rend, Rupture) first, then setups with no payoff bonus of their own (e.g. Gouge),
+///    then builders that also pay off effects (e.g. Sinister Strike).
 /// 4. An area setup on a single foe in reach when no crowd quest is holding it and it sets a new
 ///    effect (e.g. Thunder Clap to Daze before Heroic Strike).
-/// 5. A payoff ability whose target effect is up (e.g. Heroic Strike on a Dazed or Bleeding foe).
-/// 6. Any plain single-target blow in reach (e.g. Heroic Strike before setups unlock or while they
-///    cool).
-fn choose_ability(
+/// 5. A finisher once its target has the stacks to spend (e.g. Eviscerate on three Sundered).
+/// 6. A payoff ability whose target effect is up (e.g. Heroic Strike on a Dazed or Bleeding foe).
+/// 7. The kit's plain blow in reach (its quickest cooldown: Heroic Strike, Sinister Strike).
+///
+/// The first of these that is off cooldown is what the bot wants; when the kit cannot pay for it
+/// yet it waits ([`Plan::Pool`]) instead of spending on a lesser one.
+fn plan_ability(
+    state: &HeroState,
+    target_fx: Option<&Effects>,
+    in_reach: bool,
+    in_fight: bool,
+    near_within: impl Fn(f32) -> u32,
+    crowd: Option<u32>,
+) -> Plan {
+    if state.abilities.iter().any(|a| a.pressed) {
+        return Plan::Queued;
+    }
+    match wanted_ability(state, target_fx, in_reach, in_fight, near_within, crowd) {
+        None => Plan::Idle,
+        Some(i) if state.resource >= state.abilities[i].def.cost => Plan::Press(i),
+        Some(i) => Plan::Pool(i),
+    }
+}
+
+/// The ability the bot wants next, whatever it costs: see [`plan_ability`].
+fn wanted_ability(
     state: &HeroState,
     target_fx: Option<&Effects>,
     in_reach: bool,
@@ -361,14 +517,13 @@ fn choose_ability(
     near_within: impl Fn(f32) -> u32,
     crowd: Option<u32>,
 ) -> Option<usize> {
-    if state.abilities.iter().any(|a| a.pressed) {
-        return None;
-    }
-    let ready = |i: usize| {
+    let all = 0..state.abilities.len();
+    let def = |i: usize| state.abilities[i].def;
+    let free = |i: usize| {
         let a = &state.abilities[i];
-        a.unlocked && a.left == 0.0 && state.resource >= a.def.cost
+        a.unlocked && a.left == 0.0
     };
-    let sets_new = |def: &super::abilities::AbilityDef| {
+    let sets_new = |def: &AbilityDef| {
         !def.applies.is_empty()
             && def
                 .applies
@@ -378,9 +533,8 @@ fn choose_ability(
 
     // 1. Reactive payoff (needs an effect on the hero, e.g. Revenge during an Opening).
     if in_reach {
-        if let Some(i) = (0..state.abilities.len()).find(|&i| {
-            let def = state.abilities[i].def;
-            ready(i) && def.requires_effect.is_some() && def.missing(&state.effects).is_none()
+        if let Some(i) = all.clone().find(|&i| {
+            free(i) && def(i).requires_effect.is_some() && def(i).missing(&state.effects).is_none()
         }) {
             return Some(i);
         }
@@ -388,11 +542,10 @@ fn choose_ability(
     // 2. Area ability on a group (2+, or the open crowd quest's count).
     let need = crowd.unwrap_or(2);
     if crowd.is_some() || in_fight {
-        if let Some(i) = (0..state.abilities.len()).find(|&i| {
-            let def = state.abilities[i].def;
-            ready(i)
-                && def.requires_effect.is_none()
-                && def.radius.is_some_and(|r| near_within(r) >= need)
+        if let Some(i) = all.clone().find(|&i| {
+            free(i)
+                && def(i).requires_effect.is_none()
+                && def(i).radius.is_some_and(|r| near_within(r) >= need)
         }) {
             return Some(i);
         }
@@ -400,37 +553,65 @@ fn choose_ability(
     if !in_reach {
         return None;
     }
-    // 3. Single-target setup that puts a new effect on the target (e.g. Rend when not bleeding).
-    if let Some(i) = (0..state.abilities.len()).find(|&i| {
-        let def = state.abilities[i].def;
-        ready(i) && def.requires_effect.is_none() && def.radius.is_none() && sets_new(def)
-    }) {
+    // 3. Single-target setup that puts a new effect on the target: a pure setup (no blow of its
+    //    own) first, then a setup with no payoff bonus (e.g. Gouge to Daze before Sinister Strike),
+    //    then a builder that also pays off effects.
+    if let Some(i) = all
+        .clone()
+        .filter(|&i| {
+            free(i)
+                && def(i).requires_effect.is_none()
+                && def(i).radius.is_none()
+                && !finisher(def(i))
+                && sets_new(def(i))
+        })
+        .min_by_key(|&i| (def(i).hit.is_some(), !def(i).bonus_vs.is_empty(), i))
+    {
         return Some(i);
     }
     // 4. Area setup on one foe when no crowd quest is saving it (e.g. Thunder Clap to Daze).
     if crowd.is_none() {
-        if let Some(i) = (0..state.abilities.len()).find(|&i| {
-            let def = state.abilities[i].def;
-            ready(i) && def.requires_effect.is_none() && def.radius.is_some() && sets_new(def)
+        if let Some(i) = all.clone().find(|&i| {
+            free(i)
+                && def(i).requires_effect.is_none()
+                && def(i).radius.is_some()
+                && sets_new(def(i))
         }) {
             return Some(i);
         }
     }
-    // 5. Payoff whose target effect is up (e.g. Heroic Strike on Dazed or Bleeding).
-    if let Some(i) = (0..state.abilities.len()).find(|&i| {
-        let def = state.abilities[i].def;
-        ready(i)
-            && def.requires_effect.is_none()
-            && def.radius.is_none()
-            && def.payoff(&state.effects, target_fx)
+    // 5. Finisher once the target has the stacks to spend.
+    if let Some(i) = all.clone().find(|&i| {
+        free(i)
+            && def(i).requires_effect.is_none()
+            && def(i).radius.is_none()
+            && finisher(def(i))
+            && target_fx.is_some_and(|fx| finisher_ready(def(i), fx))
     }) {
         return Some(i);
     }
-    // 6. Fallback plain blow (e.g. Heroic Strike before setups unlock or while they cool).
-    (0..state.abilities.len()).find(|&i| {
-        let def = state.abilities[i].def;
-        ready(i) && def.requires_effect.is_none() && def.radius.is_none() && def.hit.is_some()
-    })
+    // 6. Payoff whose target effect is up (e.g. Heroic Strike on Dazed or Bleeding).
+    if let Some(i) = all.clone().find(|&i| {
+        free(i)
+            && def(i).requires_effect.is_none()
+            && def(i).radius.is_none()
+            && !finisher(def(i))
+            && def(i).payoff(&state.effects, target_fx)
+    }) {
+        return Some(i);
+    }
+    // 7. The plain blow: the unlocked blow with the quickest cooldown, when it is ready; its
+    //    slower cousins (a setup that already did its work) do not stand in for it.
+    all.clone()
+        .filter(|&i| {
+            state.abilities[i].unlocked
+                && def(i).requires_effect.is_none()
+                && def(i).radius.is_none()
+                && def(i).hit.is_some()
+                && !finisher(def(i))
+        })
+        .min_by(|&a, &b| def(a).cooldown.total_cmp(&def(b).cooldown))
+        .filter(|&i| free(i))
 }
 
 /// Logs the worn gear's durability and the purse whenever either changes (a death, a repair, a
@@ -576,6 +757,15 @@ fn loot_window(
     true
 }
 
+/// Movement, talk, combat stance, afflictions and landed abilities read by [`autoquest`].
+type FightState<'w, 's> = (
+    ResMut<'w, TalkOrder>,
+    ResMut<'w, MoveOrder>,
+    ResMut<'w, CombatStyle>,
+    Res<'w, Afflictions>,
+    MessageReader<'w, 's, AbilityLanded>,
+);
+
 /// Plays the quest chain.
 #[allow(clippy::too_many_arguments)]
 fn autoquest(
@@ -590,12 +780,7 @@ fn autoquest(
     mut chronicle: ResMut<Chronicle>,
     mut state: ResMut<HeroState>,
     mut target: ResMut<Target>,
-    (mut talk, mut order, mut style, afflictions): (
-        ResMut<TalkOrder>,
-        ResMut<MoveOrder>,
-        ResMut<CombatStyle>,
-        Res<Afflictions>,
-    ),
+    (mut talk, mut order, mut style, afflictions, mut landed): FightState,
     hero: Query<(Entity, &Transform), With<Hero>>,
     npcs: Query<(Entity, &Npc, &Transform), Without<Hero>>,
     creatures: Query<(Entity, &Transform, &Creature), Without<Hero>>,
@@ -603,6 +788,9 @@ fn autoquest(
 ) {
     let now = real.elapsed_secs();
     let game_now = game.elapsed_secs();
+    for l in landed.read() {
+        *bot.stats.lands.entry(l.ability.clone()).or_default() += 1;
+    }
     if quests.all_done() {
         if bot.done_at.is_none() {
             bot.done_at = Some(now);
@@ -636,6 +824,7 @@ fn autoquest(
             info!("bot: slain with {} on it: {}", on.len(), on.join(", "));
         }
         bot.resting = false;
+        bot.stats.fight = None;
         return;
     }
     bot.was_dead = false;
@@ -691,6 +880,25 @@ fn autoquest(
     // Abilities: pressed in linked order, one at a time, so setups land before payoffs.
     let crowd = crowd_goal(&quests, &skills);
     let hunted = creatures.iter().any(|(_, _, c)| c.mode == Mode::Chase);
+
+    // The kit: the run's, but an open `use` objective naming another kit's ability asks for that
+    // kit until it is done. A swap is the Skills panel's: alive and out of combat only.
+    let dt = game.delta_secs();
+    let want_kit = kit_goal(&quests, &skills).unwrap_or_else(run_kit);
+    if state.kit.id != want_kit {
+        let in_combat = state.in_combat() || hunted;
+        if abilities::can_swap_kit(in_combat, state.dead()).is_ok() {
+            if let Some(kit) = abilities::book().kit(want_kit) {
+                state.switch_kit(kit, &skills, &quests);
+                bot.stats.swaps += 1;
+                info!("bot: swaps kit to {} ({})", kit.name, kit.resource.name());
+            }
+        }
+    }
+    let on_run_kit = state.kit.id == run_kit();
+    if !on_run_kit {
+        bot.stats.off_kit_s += dt;
+    }
     if !bot.resting {
         let in_reach = target.attacking
             && target
@@ -709,14 +917,47 @@ fn autoquest(
                 })
                 .count() as u32
         };
-        if let Some(i) = choose_ability(
+        let plan = plan_ability(
             &state,
             target_fx,
             in_reach,
             target.attacking || hunted,
             near_within,
             crowd,
-        ) {
+        );
+        // What the fight costs the run's kit: time in reach, and how much of it the bot held an
+        // ability for want of the resource, or had nothing to press.
+        if on_run_kit && in_reach && plan != Plan::Queued {
+            bot.stats.fight_s += dt;
+            match plan {
+                Plan::Pool(_) => bot.stats.starved_s += dt,
+                Plan::Idle => bot.stats.idle_s += dt,
+                _ => {}
+            }
+        }
+        // How long each foe stood against the hero from the first moment it was in reach.
+        let cur = if in_reach { target.entity } else { None };
+        match bot.stats.fight {
+            Some((e, since)) => match creatures.get(e) {
+                Ok((_, _, c)) if !c.alive() => {
+                    info!(
+                        "bot: kill {:?} level {} in {:.1}s as {}",
+                        c.name,
+                        c.level,
+                        game_now - since,
+                        state.kit.id
+                    );
+                    bot.stats.fight = None;
+                }
+                Err(_) => bot.stats.fight = None,
+                Ok(_) if cur.is_some_and(|t| t != e) => {
+                    bot.stats.fight = cur.map(|t| (t, game_now));
+                }
+                Ok(_) => {}
+            },
+            None => bot.stats.fight = cur.map(|t| (t, game_now)),
+        }
+        if let Plan::Press(i) = plan {
             let def = state.abilities[i].def;
             if let Some(r) = def.radius {
                 info!("bot: presses {} ({} near)", def.name, near_within(r));
@@ -918,6 +1159,11 @@ fn autoquest(
     }
     let Some(foes) = want else { return };
     bot.say(doing);
+    // A kit swap waits for the hero to be out of combat: take no new foe until it has.
+    if state.kit.id != want_kit {
+        bot.say(format!("waits to swap kit to {want_kit}"));
+        return;
+    }
     // The nearest fitting foe; for a crowd, one standing among others.
     let pick = creatures
         .iter()
@@ -1990,12 +2236,15 @@ struct Tally {
     /// Copper that went out: the repair bills, and the Mining Pick when `HEARTHMOOR_AUTOCRAFT`
     /// buys one.
     spent: u64,
+    /// Damage the hero dealt, whole points.
+    damage: u64,
 }
 
 impl Tally {
     /// What happened after `start`.
     fn since(&self, start: &Tally) -> Tally {
         Tally {
+            damage: self.damage.saturating_sub(start.damage),
             deaths: self.deaths.saturating_sub(start.deaths),
             kills: self.kills.saturating_sub(start.kills),
             xp: std::array::from_fn(|i| self.xp[i].saturating_sub(start.xp[i])),
@@ -2035,6 +2284,10 @@ struct Obs<'a> {
     dead: bool,
     /// Creatures the hero killed this frame.
     kills: u32,
+    /// Damage the hero has dealt so far, whole points.
+    damage: u64,
+    /// The kit the hero plays this frame.
+    kit: &'a str,
     quests: &'a [QuestView<'a>],
 }
 
@@ -2049,6 +2302,8 @@ struct QuestRow {
     game_s: f64,
     real_s: f64,
     tally: Tally,
+    /// The kits the hero played inside the span, `+`-joined, e.g. `rogue+warrior`.
+    kits: String,
 }
 
 /// A quest taken, waiting for its hand-in.
@@ -2058,6 +2313,7 @@ struct Taken {
     game_s: f64,
     real_s: f64,
     at: Tally,
+    kits: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -2065,6 +2321,7 @@ struct Start {
     game_s: f64,
     real_s: f64,
     xp: [u64; SKILL_COUNT],
+    damage: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -2097,6 +2354,7 @@ impl Tracker {
             game_s: o.game_s,
             real_s: o.real_s,
             xp: o.xp,
+            damage: o.damage,
         });
         self.money = o.money;
         self.dead = o.dead;
@@ -2113,6 +2371,7 @@ impl Tracker {
             game_s: o.game_s,
             real_s: o.real_s,
             at,
+            kits: std::iter::once(o.kit.to_string()).collect(),
         });
     }
 
@@ -2126,6 +2385,12 @@ impl Tracker {
         }
         self.dead = o.dead;
         self.totals.kills += o.kills;
+        self.totals.damage = o.damage.saturating_sub(start.damage);
+        for t in self.open.values_mut() {
+            if !t.kits.contains(o.kit) {
+                t.kits.insert(o.kit.to_string());
+            }
+        }
         for (total, (now, base)) in self.totals.xp.iter_mut().zip(o.xp.iter().zip(start.xp)) {
             *total = now.saturating_sub(base);
         }
@@ -2149,6 +2414,7 @@ impl Tracker {
                             game_s: o.game_s - t.game_s,
                             real_s: o.real_s - t.real_s,
                             tally: self.totals.since(&t.at),
+                            kits: t.kits.into_iter().collect::<Vec<_>>().join("+"),
                         };
                         self.rows.push(row.clone());
                         closed.push(row);
@@ -2186,6 +2452,7 @@ impl Tracker {
             levels: extra.levels,
             copper_end: extra.copper_end,
             craft: extra.craft,
+            kit: extra.kit,
         })
     }
 }
@@ -2198,6 +2465,52 @@ struct RunExtra {
     copper_end: u32,
     /// What the craft bot did, when `HEARTHMOOR_AUTOCRAFT` ran.
     craft: Option<CraftReport>,
+    /// What the kit did.
+    kit: KitReport,
+}
+
+/// What the run's kit did, from the quest bot's own counts.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct KitReport {
+    /// The kit the run plays (`HEARTHMOOR_KIT`).
+    kit: String,
+    swaps: u32,
+    off_kit_s: f32,
+    fight_s: f32,
+    starved_s: f32,
+    idle_s: f32,
+    /// Every ability's key and how often it landed, in the book's order.
+    lands: Vec<(String, u32)>,
+}
+
+impl KitReport {
+    fn new(kit: &str, stats: &KitStats) -> Self {
+        Self {
+            kit: kit.to_string(),
+            swaps: stats.swaps,
+            off_kit_s: stats.off_kit_s,
+            fight_s: stats.fight_s,
+            starved_s: stats.starved_s,
+            idle_s: stats.idle_s,
+            lands: ability_keys()
+                .into_iter()
+                .map(|k| {
+                    let n = stats.lands.get(&k).copied().unwrap_or(0);
+                    (k, n)
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Every ability's key, kit by kit in the book's order.
+fn ability_keys() -> Vec<String> {
+    let book = abilities::book();
+    book.kit_ids()
+        .into_iter()
+        .flat_map(|k| book.abilities_of(k))
+        .map(|a| a.key.clone())
+        .collect()
 }
 
 /// One run.
@@ -2215,6 +2528,7 @@ struct RunRow {
     levels: [u32; SKILL_COUNT],
     copper_end: u32,
     craft: Option<CraftReport>,
+    kit: KitReport,
 }
 
 impl RunRow {
@@ -2230,7 +2544,7 @@ impl RunRow {
 /// How many skills a tally and a run row count.
 const SKILL_COUNT: usize = Skill::ALL.len();
 
-const QUEST_HEADER: [&str; 18] = [
+const QUEST_HEADER: [&str; 20] = [
     "run",
     "n",
     "quest_id",
@@ -2249,6 +2563,8 @@ const QUEST_HEADER: [&str; 18] = [
     "copper_gained",
     "copper_spent",
     "overlaps",
+    "damage",
+    "kits",
 ];
 
 const RUN_HEADER: [&str; 30] = [
@@ -2283,6 +2599,29 @@ const RUN_HEADER: [&str; 30] = [
     "blacksmithing_5_s",
     "blacksmithing_10_s",
 ];
+
+/// What the kit adds to the run file, after the crafting columns, before one `lands_<ability>`
+/// column per ability.
+const KIT_HEADER: [&str; 8] = [
+    "kit",
+    "damage",
+    "damage_per_min",
+    "kit_swaps",
+    "off_kit_s",
+    "fight_s",
+    "starved_s",
+    "idle_s",
+];
+
+/// The run file's header: the run's columns, the crafting ones, then the kit's.
+fn run_header() -> Vec<String> {
+    RUN_HEADER
+        .iter()
+        .map(|h| h.to_string())
+        .chain(KIT_HEADER.iter().map(|h| h.to_string()))
+        .chain(ability_keys().into_iter().map(|k| format!("lands_{k}")))
+        .collect()
+}
 
 /// A CSV field, quoted when it holds a comma, a quote or a line break.
 fn csv_field(s: &str) -> String {
@@ -2337,6 +2676,8 @@ fn quests_csv(run: &str, rows: &[QuestRow]) -> String {
             t.gained.to_string(),
             t.spent.to_string(),
             overlapping.join(" "),
+            t.damage.to_string(),
+            r.kits.clone(),
         ]));
     }
     out
@@ -2365,9 +2706,15 @@ fn craft_fields(c: Option<&CraftReport>) -> [String; 10] {
 
 /// The per-run file: a header and the run's one row.
 fn run_csv(r: &RunRow) -> String {
-    let mut out = csv_line(&RUN_HEADER);
+    let mut out = csv_line(&run_header());
     let craft = craft_fields(r.craft.as_ref());
-    out.push_str(&csv_line(&[
+    let per_min = if r.game_s > 0.0 {
+        r.totals.damage as f64 * 60.0 / r.game_s
+    } else {
+        0.0
+    };
+    let k = &r.kit;
+    let mut row = vec![
         r.run.clone(),
         u8::from(r.completed).to_string(),
         r.speed.to_string(),
@@ -2398,7 +2745,19 @@ fn run_csv(r: &RunRow) -> String {
         craft[7].clone(),
         craft[8].clone(),
         craft[9].clone(),
-    ]));
+    ];
+    row.extend([
+        k.kit.clone(),
+        r.totals.damage.to_string(),
+        format!("{per_min:.1}"),
+        k.swaps.to_string(),
+        format!("{:.1}", k.off_kit_s),
+        format!("{:.1}", k.fight_s),
+        format!("{:.1}", k.starved_s),
+        format!("{:.1}", k.idle_s),
+    ]);
+    row.extend(k.lands.iter().map(|(_, n)| n.to_string()));
+    out.push_str(&csv_line(&row));
     out
 }
 
@@ -2508,6 +2867,7 @@ fn record_balance(
     mut exit: MessageReader<AppExit>,
     mut bal: ResMut<Balance>,
     craft: Option<Res<CraftBot>>,
+    bot: Option<Res<Bot>>,
 ) {
     let kills = killed.read().count() as u32;
     let exiting = exit.read().count() > 0;
@@ -2539,6 +2899,8 @@ fn record_balance(
         money: purse.money,
         dead: state.dead(),
         kills,
+        damage: state.damage_done as u64,
+        kit: state.kit.id.as_str(),
         quests: &views,
     };
     if !bal.tracker.begun() {
@@ -2563,7 +2925,7 @@ fn record_balance(
     }
     for r in bal.tracker.observe(&obs) {
         info!(
-            "balance: quest {} {:?} handed in: {:.1} game s, {:.1} real s, {} deaths, {} kills, {} xp, +{}c",
+            "balance: quest {} {:?} handed in: {:.1} game s, {:.1} real s, {} deaths, {} kills, {} xp, +{}c, {} damage as {}",
             r.n,
             r.title,
             r.game_s,
@@ -2571,7 +2933,9 @@ fn record_balance(
             r.tally.deaths,
             r.tally.kills,
             r.tally.xp_total(),
-            r.tally.gained
+            r.tally.gained,
+            r.tally.damage,
+            r.kits
         );
     }
     let done = quests.all_done();
@@ -2596,6 +2960,10 @@ fn record_balance(
             levels: Skill::ALL.map(|s| skills.level(s)),
             copper_end: purse.money,
             craft: craft.map(|c| c.report),
+            kit: KitReport::new(
+                run_kit(),
+                bot.as_deref().map_or(&KitStats::default(), |b| &b.stats),
+            ),
         };
         bal.write(extra);
     }
@@ -2604,6 +2972,21 @@ fn record_balance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The slot the bot presses now, if it presses one.
+    fn choose_ability(
+        state: &HeroState,
+        target_fx: Option<&Effects>,
+        in_reach: bool,
+        in_fight: bool,
+        near_within: impl Fn(f32) -> u32,
+        crowd: Option<u32>,
+    ) -> Option<usize> {
+        match plan_ability(state, target_fx, in_reach, in_fight, near_within, crowd) {
+            Plan::Press(i) => Some(i),
+            _ => None,
+        }
+    }
 
     fn view(n: usize, id: &str, status: Status) -> QuestView<'_> {
         QuestView {
@@ -2630,6 +3013,8 @@ mod tests {
             money,
             dead,
             kills,
+            damage: 0,
+            kit: "warrior",
             quests,
         }
     }
@@ -2674,7 +3059,8 @@ mod tests {
                 kills: 1,
                 xp: [50, 5, 0, 17, 0],
                 gained: 30,
-                spent: 20
+                spent: 20,
+                damage: 0
             }
         );
         // Quest 2 starts from a fresh baseline: nothing of quest 1 leaks into it.
@@ -2713,6 +3099,7 @@ mod tests {
             levels: [7, 3, 2, 4, 2],
             copper_end: 120,
             craft: None,
+            kit: KitReport::new("warrior", &KitStats::default()),
         };
         let row = t.run_row("20261218-120000", extra).unwrap();
         assert!(row.completed);
@@ -2723,11 +3110,11 @@ mod tests {
         let csv = run_csv(&row);
         let lines: Vec<&str> = csv.lines().collect();
         assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].split(',').count(), RUN_HEADER.len());
-        assert_eq!(lines[1].split(',').count(), RUN_HEADER.len());
+        assert_eq!(lines[0].split(',').count(), run_header().len());
+        assert_eq!(lines[1].split(',').count(), run_header().len());
         assert_eq!(
             lines[1],
-            "20261218-120000,1,3,12.5,1800.0,900.0,1,0,4,990,1980.0,0.00,7,3,2,4,2,120,120,0,,,,,,,,,,"
+            "20261218-120000,1,3,12.5,1800.0,900.0,1,0,4,990,1980.0,0.00,7,3,2,4,2,120,120,0,,,,,,,,,,,warrior,0,0.0,0,0.0,0.0,0.0,0.0,0,0,0,0,0,0,0,0"
         );
         // No end, no row.
         let mut t = Tracker::default();
@@ -2738,6 +3125,7 @@ mod tests {
             levels: [1; SKILL_COUNT],
             copper_end: 0,
             craft: None,
+            kit: KitReport::default(),
         };
         assert!(t.run_row("x", extra).is_none());
     }
@@ -2757,7 +3145,9 @@ mod tests {
                 xp: [10, 20, 4, 17, 12],
                 gained: 33,
                 spent: 7,
+                damage: 0,
             },
+            kits: "warrior".into(),
         };
         let rows = [
             row(1, "Plain", 0.0, 100.0),
@@ -2770,16 +3160,16 @@ mod tests {
         assert_eq!(lines[0].split(',').count(), QUEST_HEADER.len());
         assert_eq!(
             lines[1],
-            "r,1,q1,Plain,0.0,100.0,33.3,1,6,10,20,4,17,12,63,33,7,2"
+            "r,1,q1,Plain,0.0,100.0,33.3,1,6,10,20,4,17,12,63,33,7,2,0,warrior"
         );
         // A quoted title keeps its comma and doubles its quote; quests 1 and 2 overlap in time.
         assert_eq!(
             lines[2],
-            "r,2,q2,\"Say \"\"Hi\"\", Marshal\",50.0,100.0,33.3,1,6,10,20,4,17,12,63,33,7,1"
+            "r,2,q2,\"Say \"\"Hi\"\", Marshal\",50.0,100.0,33.3,1,6,10,20,4,17,12,63,33,7,1,0,warrior"
         );
         assert_eq!(
             lines[3],
-            "r,3,q3,Later,200.0,10.0,3.3,1,6,10,20,4,17,12,63,33,7,"
+            "r,3,q3,Later,200.0,10.0,3.3,1,6,10,20,4,17,12,63,33,7,,0,warrior"
         );
         assert_eq!(csv_field("plain"), "plain");
         assert_eq!(csv_field("a\nb"), "\"a\nb\"");
@@ -2889,6 +3279,123 @@ mod tests {
             ),
             Some("revenge")
         );
+    }
+
+    /// A rogue with every ability unlocked and `energy` to spend.
+    fn rogue(energy: f32) -> HeroState {
+        let kit = abilities::book().kit("rogue").unwrap();
+        let mut state = HeroState::default();
+        state.kit = kit;
+        state.abilities = abilities::book()
+            .abilities_of("rogue")
+            .into_iter()
+            .map(|def| {
+                let mut a = combat::Ability::new(def);
+                a.unlocked = true;
+                a
+            })
+            .collect();
+        state.resource = energy;
+        state
+    }
+
+    fn plan(state: &HeroState, fx: &Effects) -> Plan {
+        plan_ability(state, Some(fx), true, true, |_| 1, None)
+    }
+
+    fn named(state: &HeroState, p: Plan) -> Option<&str> {
+        match p {
+            Plan::Press(i) | Plan::Pool(i) => Some(state.abilities[i].def.key.as_str()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_bot_plays_a_rogue_from_its_data() {
+        use super::super::effects::Effect::{Bleeding, Dazed, Sundered};
+        let mut state = rogue(100.0);
+        let mut fx = Effects::default();
+        // Bleed first: Rupture has no blow of its own, and it is the one to keep up.
+        let p = plan(&state, &fx);
+        assert_eq!(
+            (named(&state, p), matches!(p, Plan::Press(_))),
+            (Some("rupture"), true)
+        );
+        fx.apply(Bleeding, 60.0);
+        state.abilities[2].left = 12.0;
+        // Then Gouge to Daze before Sinister Strike, so Sinister Strike gets the Dazed bonus.
+        let p = plan(&state, &fx);
+        assert_eq!(named(&state, p), Some("gouge"));
+        fx.apply(Dazed, 0.0);
+        state.abilities[1].left = 10.0;
+        let p = plan(&state, &fx);
+        assert_eq!(named(&state, p), Some("sinister_strike"));
+        fx.apply(Sundered, 0.0);
+        state.abilities[0].left = 2.5;
+        // One stack is not enough to spend: with Sinister Strike cooling, it waits.
+        assert_eq!(plan(&state, &fx), Plan::Idle);
+        // Sinister Strike pays off into the Dazed, Bleeding foe, and stacks Sundered.
+        state.abilities[0].left = 0.0;
+        let p = plan(&state, &fx);
+        assert_eq!(named(&state, p), Some("sinister_strike"));
+        fx.apply(Sundered, 0.0);
+        fx.apply(Sundered, 0.0);
+        // Three stacks: Eviscerate, ahead of another Sinister Strike.
+        let p = plan(&state, &fx);
+        assert_eq!(
+            (named(&state, p), matches!(p, Plan::Press(_))),
+            (Some("eviscerate"), true)
+        );
+        // Short of its 35 Energy it saves up rather than spend 25 on Sinister Strike.
+        state.resource = 30.0;
+        let p = plan(&state, &fx);
+        assert!(matches!(p, Plan::Pool(_)), "{p:?}");
+        assert_eq!(named(&state, p), Some("eviscerate"));
+        // Two stacks do when the foe also has an effect Eviscerate hits harder against.
+        let mut two = Effects::default();
+        two.apply(Sundered, 0.0);
+        two.apply(Sundered, 0.0);
+        state.resource = 100.0;
+        state.abilities[2].left = 12.0;
+        state.abilities[1].left = 10.0;
+        let p = plan(&state, &two);
+        assert_eq!(
+            named(&state, p),
+            Some("sinister_strike"),
+            "two bare stacks are not enough"
+        );
+        two.apply(Bleeding, 60.0);
+        let p = plan(&state, &two);
+        assert_eq!(
+            named(&state, p),
+            Some("eviscerate"),
+            "two on a bleeding foe are"
+        );
+    }
+
+    #[test]
+    fn a_cooling_setup_does_not_stand_in_for_the_plain_blow() {
+        use super::super::effects::Effect::{Bleeding, Dazed};
+        let mut state = rogue(100.0);
+        let mut fx = Effects::default();
+        fx.apply(Dazed, 0.0);
+        fx.apply(Bleeding, 60.0);
+        // Sinister Strike cooling, Gouge ready on an already Dazed foe: nothing to press.
+        state.abilities[0].left = 1.0;
+        state.abilities[2].left = 8.0;
+        assert_eq!(plan(&state, &fx), Plan::Idle);
+    }
+
+    #[test]
+    fn the_kit_a_use_objective_asks_for_is_the_kit_of_its_ability() {
+        let book = abilities::book();
+        for (key, kit) in [
+            ("heroic_strike", "warrior"),
+            ("thunder_clap", "warrior"),
+            ("sinister_strike", "rogue"),
+        ] {
+            assert_eq!(book.ability(key).map(|a| a.kit.as_str()), Some(kit));
+        }
     }
 
     fn craft_zone() -> Zone {
@@ -3182,12 +3689,21 @@ stackable = 1
             levels: [4, 3, 2, 6, 5],
             copper_end: 77,
             craft,
+            kit: KitReport {
+                kit: "rogue".into(),
+                swaps: 4,
+                off_kit_s: 61.25,
+                fight_s: 300.0,
+                starved_s: 12.5,
+                idle_s: 80.0,
+                lands: ability_keys().into_iter().zip(1..).collect(),
+            },
         };
         let csv = run_csv(&t.run_row("r", extra(Some(report))).unwrap());
         let (header, row) = csv.split_once('\n').unwrap();
         let header: Vec<&str> = header.split(',').collect();
         let row: Vec<&str> = row.trim_end().split(',').collect();
-        assert_eq!(header.len(), RUN_HEADER.len());
+        assert_eq!(header.len(), run_header().len());
         assert_eq!(row.len(), header.len());
         // The columns `scripts/balance-report.py` reads sit where they were.
         assert_eq!(&header[..4], ["run", "completed", "speed", "load_real_s"]);
@@ -3206,10 +3722,94 @@ stackable = 1
         assert_eq!(col("mining_10_s"), "");
         assert_eq!(col("blacksmithing_5_s"), "1380.5");
         assert_eq!(col("blacksmithing_10_s"), "");
-        // Without the craft bot the new columns are present and empty.
+        // Without the craft bot the crafting columns are present and empty.
         let csv = run_csv(&t.run_row("r", extra(None)).unwrap());
-        let row = csv.lines().nth(1).unwrap();
-        assert_eq!(row.split(',').count(), RUN_HEADER.len());
-        assert!(row.ends_with(",,,,,,,,,,"), "{row}");
+        let (header, row) = csv.split_once('\n').unwrap();
+        let header: Vec<&str> = header.split(',').collect();
+        let row: Vec<&str> = row.trim_end().split(',').collect();
+        assert_eq!(row.len(), header.len());
+        let first = header.iter().position(|h| *h == "ore_mined").unwrap();
+        assert!(
+            row[first..first + 10].iter().all(|f| f.is_empty()),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn the_run_file_names_its_kit_and_counts_what_landed() {
+        let mut t = Tracker::default();
+        t.begin(&obs(0.0, [0; SKILL_COUNT], 0, false, 0, &[]));
+        let mut end = obs(120.0, [0; SKILL_COUNT], 0, false, 0, &[]);
+        end.damage = 900;
+        t.observe(&end);
+        t.finish(&end, true);
+        let keys = ability_keys();
+        assert_eq!(keys.len(), 8, "two kits of four");
+        let report = KitReport {
+            kit: "rogue".into(),
+            swaps: 2,
+            off_kit_s: 30.0,
+            fight_s: 200.0,
+            starved_s: 8.5,
+            idle_s: 60.0,
+            lands: keys.iter().cloned().zip(0..).collect(),
+        };
+        let row = t
+            .run_row(
+                "r",
+                RunExtra {
+                    speed: 16.0,
+                    load_real_s: 1.0,
+                    levels: [1; SKILL_COUNT],
+                    copper_end: 0,
+                    craft: None,
+                    kit: report,
+                },
+            )
+            .unwrap();
+        let csv = run_csv(&row);
+        let (header, line) = csv.split_once('\n').unwrap();
+        let header: Vec<&str> = header.split(',').collect();
+        let line: Vec<&str> = line.trim_end().split(',').collect();
+        let col = |name: &str| line[header.iter().position(|h| *h == name).unwrap()];
+        assert_eq!(col("kit"), "rogue");
+        assert_eq!(col("damage"), "900");
+        assert_eq!(col("damage_per_min"), "450.0");
+        assert_eq!(col("kit_swaps"), "2");
+        assert_eq!(col("off_kit_s"), "30.0");
+        assert_eq!(col("fight_s"), "200.0");
+        assert_eq!(col("starved_s"), "8.5");
+        assert_eq!(col("idle_s"), "60.0");
+        assert_eq!(col("lands_heroic_strike"), "0");
+        assert_eq!(col("lands_eviscerate"), "7");
+        assert!(keys.contains(&"sinister_strike".to_string()));
+    }
+
+    #[test]
+    fn a_quest_row_names_the_kits_played_inside_its_span() {
+        use Status::{Active, Done};
+        let mut t = Tracker::default();
+        t.begin(&obs(0.0, [0; SKILL_COUNT], 0, false, 0, &[]));
+        let active = [view(1, "q", Active)];
+        let mut o = obs(10.0, [0; SKILL_COUNT], 0, false, 0, &active);
+        o.kit = "rogue";
+        t.observe(&o);
+        o.game_s = 20.0;
+        o.kit = "warrior";
+        t.observe(&o);
+        let done = [view(1, "q", Done)];
+        let mut o = obs(30.0, [0; SKILL_COUNT], 0, false, 0, &done);
+        o.damage = 50;
+        let rows = t.observe(&o);
+        assert_eq!(rows[0].kits, "rogue+warrior");
+        assert_eq!(rows[0].tally.damage, 50);
+    }
+
+    #[test]
+    fn a_kit_name_is_read_from_the_book_or_falls_back() {
+        assert_eq!(parse_kit(None), abilities::HERO_KIT);
+        assert_eq!(parse_kit(Some(" Rogue ")), "rogue");
+        assert_eq!(parse_kit(Some("warrior")), "warrior");
+        assert_eq!(parse_kit(Some("mage")), abilities::HERO_KIT);
     }
 }

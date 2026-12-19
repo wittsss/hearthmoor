@@ -12,6 +12,7 @@ MAX_DEATHS times in any run. Exit status 0 whatever the flags; 2 when there is n
 """
 
 import csv
+import re
 import statistics
 import sys
 from pathlib import Path
@@ -142,6 +143,7 @@ def run_section(runs):
         out.append(
             [
                 r["run"],
+                r.get("kit") or "-",
                 "yes" if r["completed"] == "1" else "NO",
                 r["speed"] + "x",
                 clock(float(r["game_s"])),
@@ -156,7 +158,7 @@ def run_section(runs):
             ]
         )  # fmt: skip
     header = [
-        "run", "done", "speed", "game", "real", "quests", "deaths",
+        "run", "kit", "done", "speed", "game", "real", "quests", "deaths",
         "xp/game h", "deaths/game h", levels_header, "copper end", "repair c",
     ]  # fmt: skip
     print("Per run")
@@ -170,6 +172,183 @@ def run_section(runs):
             f"{med('xp_per_game_hour'):g} xp/game h, {med('deaths_per_game_hour'):g} deaths/game h, "
             f"{med('copper_end'):g} copper left, {med('repair_copper'):g} spent on repairs"
         )
+
+
+FLAG_PCT = 15.0  # a kit this far (percent) from the baseline kit on a headline number is flagged
+
+
+def fnum(r, key, default=0.0):
+    try:
+        return float(r[key])
+    except (KeyError, ValueError, TypeError):
+        return default
+
+
+def kit_of(r):
+    return r.get("kit") or "warrior"
+
+
+def kits_in(runs):
+    """The kits the runs played, `warrior` first when there is one, else in the order met."""
+    seen = []
+    for r in runs:
+        k = kit_of(r)
+        if k not in seen:
+            seen.append(k)
+    return sorted(seen, key=lambda k: (k != "warrior", seen.index(k)))
+
+
+def pct(a, b):
+    """How far `a` is from the baseline `b`, in percent; None when there is no baseline."""
+    if b == 0:
+        return None if a == 0 else float("inf")
+    return (a - b) / b * 100.0
+
+
+def fmt_pct(p):
+    if p is None:
+        return "="
+    if p == float("inf"):
+        return "+inf"
+    return f"{p:+.0f}%"
+
+
+def read_kill_times(folder, schedule):
+    """`bot: kill "name" level N in S s as KIT` lines of each run's log: (kit, name, level, secs)."""
+    kills = []
+    kit_by_run = {r["run"]: r.get("kit") or "warrior" for r in schedule}
+    pat = re.compile(r'bot: kill "(.*?)" level (\d+) in ([\d.]+)s as (\w+)')
+    for log in sorted(folder.glob("run-*.log")):
+        m = re.fullmatch(r"run-(\d+)(?:\.err)?\.log", log.name)
+        if not m:
+            continue
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            k = pat.search(line)
+            if k:
+                kills.append((k.group(4), k.group(1), int(k.group(2)), float(k.group(3)), kit_by_run.get(m.group(1))))
+    return kills
+
+
+def kit_section(folder, quests, runs):
+    """Compares the kits the runs played with the first one (warrior). Returns flags."""
+    kits = kits_in(runs)
+    flags = []
+    by_kit = {k: [r for r in runs if kit_of(r) == k] for k in kits}
+    lands_keys = [h for h in runs[0] if h.startswith("lands_")]
+
+    def med(k, key):
+        return statistics.median(fnum(r, key) for r in by_kit[k])
+
+    print("\nBy kit (median over its runs; the run clock stops when the chain is done)")
+    out = []
+    for k in kits:
+        fight = med(k, "fight_s")
+        out.append(
+            [
+                k,
+                len(by_kit[k]),
+                clock(med(k, "game_s")),
+                f"{med(k, 'deaths'):g}",
+                f"{sum(int(fnum(r, 'deaths')) for r in by_kit[k])}",
+                f"{med(k, 'kills'):g}",
+                f"{med(k, 'damage_per_min'):.0f}",
+                f"{med(k, 'xp_per_game_hour'):.0f}",
+                f"{med(k, 'kit_swaps'):g}",
+                clock(med(k, "off_kit_s")),
+                clock(fight),
+                f"{med(k, 'starved_s'):.0f} ({med(k, 'starved_s') / fight * 100:.0f}%)" if fight else "-",
+                f"{med(k, 'idle_s'):.0f} ({med(k, 'idle_s') / fight * 100:.0f}%)" if fight else "-",
+            ]
+        )
+    header = [
+        "kit", "runs", "chain med", "deaths med", "deaths all", "kills med", "dmg/min", "xp/game h",
+        "swaps", "off-kit", "fight", "starved s", "idle s",
+    ]  # fmt: skip
+    table(header, out)
+    print("  (fight = time in reach of a foe in the run's kit; starved = an ability held for lack of "
+          "the resource; idle = nothing worth pressing; off-kit = time spent in the other kit for a "
+          "`use` objective)")
+
+    if lands_keys:
+        print("\nAbility lands (median per run)")
+        out = [[k] + [f"{med(k, h):g}" for h in lands_keys] for k in kits]
+        table(["kit"] + [h[len("lands_"):] for h in lands_keys], out)
+
+    if len(kits) > 1:
+        base = kits[0]
+        stamp_kit = {r["run"]: kit_of(r) for r in runs}
+        print(f"\nAgainst {base} (flags are over {FLAG_PCT:.0f}% apart)")
+        out = []
+        for k in kits[1:]:
+            for name, key in [
+                ("chain game s", "game_s"), ("deaths", "deaths"), ("kills", "kills"),
+                ("damage/min", "damage_per_min"), ("xp/game h", "xp_per_game_hour"),
+            ]:  # fmt: skip
+                a, b = med(k, key), med(base, key)
+                p = pct(a, b)
+                off = p is not None and abs(p) > FLAG_PCT
+                if off:
+                    flags.append(f"{k} {name}: {a:g} vs {base} {b:g} ({fmt_pct(p)})")
+                out.append([k, name, f"{b:g}", f"{a:g}", fmt_pct(p), "FLAG" if off else ""])
+        table(["kit", "metric", base, "kit", "diff", ""], out, left=2)
+
+        # Per quest: the median game time of each kit.
+        per = {}
+        for r in quests:
+            kit = stamp_kit.get(r["run"])
+            if kit:
+                per.setdefault((int(r["n"]), r["title"]), {}).setdefault(kit, []).append(float(r["game_s"]))
+        out = []
+        for (n, title), d in sorted(per.items()):
+            if base not in d:
+                continue
+            b = statistics.median(d[base])
+            row = [n, title, clock(b)]
+            for k in kits[1:]:
+                if k in d:
+                    a = statistics.median(d[k])
+                    p = pct(a, b)
+                    off = p is not None and abs(p) > FLAG_PCT
+                    if off:
+                        flags.append(f"quest {n} {title!r}: {k} {clock(a)} vs {base} {clock(b)} ({fmt_pct(p)})")
+                    row += [clock(a), fmt_pct(p) + (" FLAG" if off else "")]
+                else:
+                    row += ["-", ""]
+            out.append(row)
+        print("\nPer quest, median game time (accept to hand-in)")
+        table(["#", "quest", base] + [x for k in kits[1:] for x in (k, "diff")], out, left=2)
+
+    kills = read_kill_times(folder, read_schedule(folder))
+    if kills:
+        per = {}
+        for kit, name, level, secs, run_kit in kills:
+            if run_kit and kit != run_kit:
+                continue
+            per.setdefault((name, level), {}).setdefault(kit, []).append(secs)
+        print("\nKill time per mob (game s from first in reach to death, from the logs)")
+        out = []
+        base = kits[0]
+        for (name, level), d in sorted(per.items(), key=lambda x: (x[0][1], x[0][0])):
+            row = [f"{name} {level}"]
+            b = statistics.median(d[base]) if base in d else None
+            for k in kits:
+                row.append(f"{statistics.median(d[k]):.1f} (n={len(d[k])})" if k in d else "-")
+            if len(kits) > 1 and b:
+                for k in kits[1:]:
+                    if k in d:
+                        p = pct(statistics.median(d[k]), b)
+                        off = p is not None and abs(p) > FLAG_PCT and len(d[k]) >= 3 and len(d[base]) >= 3
+                        row.append(fmt_pct(p) + (" FLAG" if off else ""))
+                        if off:
+                            flags.append(
+                                f"kill time {name} {level}: {k} {statistics.median(d[k]):.1f}s vs "
+                                f"{base} {b:.1f}s ({fmt_pct(p)})"
+                            )
+                    else:
+                        row.append("-")
+            out.append(row)
+        table(["mob"] + kits + [f"{k} diff" for k in kits[1:]], out)
+    return flags
 
 
 def read_schedule(folder):
@@ -254,9 +433,23 @@ def main(argv):
         print(f"no *-run.csv files in {folder}")
         return 2
     print(f"Balance report: {folder} ({len(runs)} run(s))\n")
-    flags = quest_section(quests, len(runs))
-    print()
+    kits = kits_in(runs)
+    flags = []
+    if len(kits) > 1:
+        stamp_kit = {r["run"]: kit_of(r) for r in runs}
+        for k in kits:
+            n = sum(1 for r in runs if kit_of(r) == k)
+            print(f"== {k} ==")
+            for n_, title_, why_ in quest_section(
+                [q for q in quests if stamp_kit.get(q["run"]) == k], n
+            ):
+                flags.append((n_, f"[{k}] {title_}", why_))
+            print()
+    else:
+        flags = quest_section(quests, len(runs))
+        print()
     run_section(runs)
+    kit_flags = kit_section(folder, quests, runs) if any(r.get("kit") for r in runs) else []
     cut = [r["run"] for r in runs if r["completed"] != "1"]
     # Game time steps at most a quarter second a frame, so a stalled process stretches real time
     # alone: real seconds far past game seconds / speed mean a stall, not slow play.
@@ -279,7 +472,9 @@ def main(argv):
         )
     for n, title, why in flags:
         print(f"  quest {n} {title!r}: {'; '.join(why)}")
-    if not flags and not cut and not stalled and not sched_flags:
+    for f in kit_flags:
+        print(f"  kit: {f}")
+    if not flags and not cut and not stalled and not sched_flags and not kit_flags:
         print("  none")
     overlapping = sorted({int(r["n"]) for r in quests if r.get("overlaps")})
     if overlapping:

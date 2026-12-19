@@ -201,6 +201,15 @@ mended.
   `HEARTHMOOR_AUTOQUEST` the log shows `bot: gear [...] purse ...` after each death and repair.
 - `HEARTHMOOR_AUTOFIGHT=1` fights whatever is nearest.
 - `HEARTHMOOR_OPEN=1` opens the bags and the character window ten seconds in.
+- `HEARTHMOOR_KIT=warrior|rogue` (default `warrior`) sets the hero's kit once the world is up, through
+  the Skills panel's own swap (`HeroState::switch_kit`); the log says `hearthmoor: hero kit <id>`.
+  With `HEARTHMOOR_AUTOQUEST` the bot plays whichever kit it has from the abilities' data alone (a
+  bleed first, then setups like Gouge before payoff builders like Sinister Strike, a finisher once
+  its target holds three stacks it consumes or two on a foe it hits harder, the kit's quickest blow
+  otherwise), presses only through
+  the same press path, and *holds* the resource for the ability it wants rather than spend it on a
+  lesser one. The chain's `use` objectives name Warrior abilities (Heroic Strike, Thunder Clap), so
+  a Rogue bot swaps kit out of combat while one is open (`bot: swaps kit to ...`) and back after.
 - With `HEARTHMOOR_AUTOQUEST`, the bot also wears each reward through the stock bag's right-click.
 - `HEARTHMOOR_BUGREPORT_AT=<s>` makes one bug report that many real seconds in, as if F12 were
   pressed: the folder `benilla-config/hearthmoor/bug-reports/<UTC yyyymmdd-hhmmss>/` with
@@ -251,7 +260,7 @@ The log says `balance: run <stamp> clock started`, a `balance: quest ...` line p
 `balance: wrote ...` at the end; a run is valid when it has all of them and `bot: every quest is
 done`.
 
-`scripts/balance-run.ps1 -Runs N [-Speed X] [-Parallel P] [-Seed S] [-Profile dev|play] [-NoBuild]`
+`scripts/balance-run.ps1 -Runs N [-Speed X] [-Parallel P] [-Seed S] [-Profile dev|play] [-NoBuild] [-Kit warrior,rogue]`
 builds once and plays N runs, up to `-Parallel` at a time (default 3), each with its own scratch
 `BENILLA_HOME`, seed (`-Seed` + run index) and log into `target/balance/<stamp>/`. It records each
 run's real start, end and worst frame hitch in `schedule.csv`, checks each run from its log, and

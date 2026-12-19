@@ -175,6 +175,9 @@ pub(super) struct HeroState {
     pub(super) effects: Effects,
     /// The action bar, in slot order.
     pub(super) abilities: Vec<Ability>,
+    /// Every point of damage the hero has dealt (swings, abilities and its bleeds, capped at the
+    /// foe's health left), for the balance probe's damage per minute.
+    pub(super) damage_done: f64,
 }
 
 impl Default for HeroState {
@@ -193,6 +196,7 @@ impl Default for HeroState {
                 .into_iter()
                 .map(Ability::new)
                 .collect(),
+            damage_done: 0.0,
         }
     }
 }
@@ -227,6 +231,7 @@ impl HeroState {
 
     /// The hero's blow landed `damage`: the kit's resource builds.
     fn dealt(&mut self, damage: f32) {
+        self.damage_done += f64::from(damage);
         self.resource = self.kit.after_dealt(self.resource, damage);
     }
 
