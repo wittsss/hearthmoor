@@ -14,11 +14,13 @@
 #   hit             the blow: swing × the hero's swing + flat + per_level × level of `level_skill`
 #   radius          hits everything within this many yards instead of the target alone
 #   applies         effects it sets; a bleed's `power` is the damage it deals over its 12 s
-#   bonus_vs        hits `mult` times as hard on a target that has `effect`
+#   bonus_vs        hits `mult + per_stack × stacks` times as hard on a target that has `effect`
+#                   (`mult` defaults to 1.0)
 #   extends         adds `secs` to `effect` on a target that has it
+#   consumes        clears these effects from the target when the ability lands, after `bonus_vs`
 #   requires_effect usable only while the hero has this effect
-# The button glows while its payoff is ready: a bonus_vs or extends effect on the target, or its
-# requires_effect on the hero.
+# The button glows while its payoff is ready: a bonus_vs, extends or consumes effect on the target,
+# or its requires_effect on the hero (and the kit has enough resource to pay its cost).
 
 [[kit]]
 id = "warrior"
@@ -78,3 +80,70 @@ cooldown = 5.0
 hit = { swing = 1.6, per_level = 4.0, level_skill = "defence" }
 applies = [{ effect = "dazed" }]
 requires_effect = "opening"
+
+[[kit]]
+id = "rogue"
+name = "Rogue"
+resource = "energy"
+max = 100.0
+gain_dealt = 0.0
+gain_taken = 0.0
+decay = 0.0
+regen = 10.0
+
+# Quick strike: builds Sundered stacks, and hits harder into Dazed or Bleeding foes.
+[[ability]]
+key = "sinister_strike"
+name = "Sinister Strike"
+kit = "rogue"
+spell = 1752
+slot = 1
+unlock = { skill = "attack", level = 1 }
+cooldown = 2.5
+cost = 25.0
+hit = { swing = 0.8, per_level = 1.8, level_skill = "attack" }
+applies = [{ effect = "sundered" }]
+bonus_vs = [{ effect = "dazed", mult = 1.25 }, { effect = "bleeding", mult = 1.15 }]
+
+# Strikes low to daze the foe, opening them up to Sinister Strike and Eviscerate.
+[[ability]]
+key = "gouge"
+name = "Gouge"
+kit = "rogue"
+spell = 1776
+slot = 2
+unlock = { skill = "strength", level = 5 }
+cooldown = 10.0
+cost = 20.0
+hit = { flat = 6.0, per_level = 2.0, level_skill = "strength" }
+applies = [{ effect = "dazed" }]
+
+# Tears a deep wound: no blow of its own, but 12 s of bleeding scaling with Attack.
+[[ability]]
+key = "rupture"
+name = "Rupture"
+kit = "rogue"
+spell = 1943
+slot = 3
+unlock = { skill = "attack", level = 10 }
+cooldown = 12.0
+cost = 25.0
+applies = [{ effect = "bleeding", power = { swing = 1.25, per_level = 3.2, level_skill = "attack" } }]
+
+# Heavy finisher: scales with every Sundered stack (spending them) and punishes Bleeding or Dazed foes.
+[[ability]]
+key = "eviscerate"
+name = "Eviscerate"
+kit = "rogue"
+spell = 2098
+slot = 4
+unlock = { skill = "defence", level = 10 }
+cooldown = 6.0
+cost = 35.0
+hit = { swing = 1.1, per_level = 3.0, level_skill = "defence" }
+bonus_vs = [
+    { effect = "sundered", per_stack = 0.15 },
+    { effect = "bleeding", mult = 1.25 },
+    { effect = "dazed", mult = 1.2 },
+]
+consumes = ["sundered"]

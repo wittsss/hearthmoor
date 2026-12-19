@@ -82,6 +82,29 @@ impl Kit {
         let decay = if calm { self.decay } else { 0.0 };
         (pool + (self.regen - decay) * dt).clamp(0.0, self.max)
     }
+
+    /// The pool's resting level out of combat: full when it regenerates faster than it decays,
+    /// empty otherwise.
+    #[allow(dead_code)] // Wired into HeroState on kit swap in the follow-up.
+    pub(super) fn resting_resource(&self) -> f32 {
+        if self.regen > self.decay {
+            self.max
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Whether the hero may swap kits now: allowed only while alive and out of combat.
+#[allow(dead_code)] // Wired into HeroState and the kit-switcher UI in the follow-up.
+pub(super) fn can_swap_kit(in_combat: bool, dead: bool) -> Result<(), &'static str> {
+    if dead {
+        Err("You cannot change kits while dead.")
+    } else if in_combat {
+        Err("You cannot change kits in combat.")
+    } else {
+        Ok(())
+    }
 }
 
 /// A number that grows with the swing and a skill: `swing × the hero's swing + flat + per_level ×
@@ -120,12 +143,19 @@ pub(super) struct Applies {
     power: Option<Scale>,
 }
 
-/// A hit on a target that has `effect` lands `mult` times as hard.
+fn default_one() -> f32 {
+    1.0
+}
+
+/// A hit on a target that has `effect` lands `mult + per_stack × stacks` times as hard.
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BonusVs {
     pub(super) effect: Effect,
+    #[serde(default = "default_one")]
     pub(super) mult: f32,
+    #[serde(default)]
+    pub(super) per_stack: f32,
 }
 
 /// A hit on a target that has `effect` adds `secs` to it.
@@ -163,6 +193,9 @@ pub(super) struct AbilityDef {
     pub(super) bonus_vs: Vec<BonusVs>,
     #[serde(default)]
     pub(super) extends: Vec<Extends>,
+    /// Effects cleared from the target when the ability lands, after `damage_mult` reads them.
+    #[serde(default)]
+    pub(super) consumes: Vec<Effect>,
     /// Usable only while the hero has this effect.
     #[serde(default)]
     pub(super) requires_effect: Option<Effect>,
@@ -172,6 +205,7 @@ pub(super) struct AbilityDef {
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Landed {
     pub(super) extended: Vec<Effect>,
+    pub(super) consumed: Vec<Effect>,
     pub(super) applied: Vec<Effect>,
 }
 
@@ -212,8 +246,10 @@ impl AbilityDef {
     pub(super) fn damage_mult(&self, target: &Effects) -> f32 {
         self.bonus_vs
             .iter()
-            .filter(|b| target.has(b.effect))
-            .map(|b| b.mult)
+            .filter_map(|b| {
+                let stacks = target.stacks(b.effect);
+                (stacks > 0).then(|| b.mult + b.per_stack * f32::from(stacks))
+            })
             .product()
     }
 
@@ -222,8 +258,9 @@ impl AbilityDef {
         self.hit.map(|s| s.amount(swing, level))
     }
 
-    /// Extends and applies its effects on `target`; what it did. The damage bonus reads the
-    /// target before this, so an effect an ability sets does not buff its own hit.
+    /// Extends, consumes and applies its effects on `target`; what it did. The damage bonus reads
+    /// the target before this, so an effect an ability sets does not buff its own hit and a
+    /// consumed effect still buffs the hit that spent it.
     pub(super) fn land(
         &self,
         target: &mut Effects,
@@ -236,6 +273,11 @@ impl AbilityDef {
                 landed.extended.push(x.effect);
             }
         }
+        for &effect in &self.consumes {
+            if target.remove(effect) > 0 {
+                landed.consumed.push(effect);
+            }
+        }
         for a in &self.applies {
             let power = a.power.map_or(0.0, |s| s.amount(swing, &level));
             target.apply(a.effect, power);
@@ -244,13 +286,14 @@ impl AbilityDef {
         landed
     }
 
-    /// Whether what it pays off is there: the effect it needs on the hero, or one it hits harder
-    /// or longer on the target.
+    /// Whether what it pays off is there: the effect it needs on the hero, or one it hits harder,
+    /// extends or consumes on the target.
     pub(super) fn payoff(&self, hero: &Effects, target: Option<&Effects>) -> bool {
         self.requires_effect.is_some_and(|e| hero.has(e))
             || target.is_some_and(|t| {
                 self.bonus_vs.iter().any(|b| t.has(b.effect))
                     || self.extends.iter().any(|x| t.has(x.effect))
+                    || self.consumes.iter().any(|e| t.has(*e))
             })
     }
 
@@ -274,6 +317,26 @@ impl Book {
         self.kit.iter().find(|k| k.id == id)
     }
 
+    /// Every kit's id, in the order defined in `abilities.toml`.
+    #[allow(dead_code)] // Wired into the kit-switcher UI in the follow-up.
+    pub(super) fn kit_ids(&self) -> Vec<&str> {
+        self.kit.iter().map(|k| k.id.as_str()).collect()
+    }
+
+    /// The kit after `current`, wrapping to the first; none when the book has no kits.
+    #[allow(dead_code)] // Wired into HeroState and the kit-switcher UI in the follow-up.
+    pub(super) fn next_kit(&self, current: &str) -> Option<&Kit> {
+        if self.kit.is_empty() {
+            return None;
+        }
+        let next = self
+            .kit
+            .iter()
+            .position(|k| k.id == current)
+            .map_or(0, |i| (i + 1) % self.kit.len());
+        self.kit.get(next)
+    }
+
     pub(super) fn ability(&self, key: &str) -> Option<&AbilityDef> {
         self.ability.iter().find(|a| a.key == key)
     }
@@ -295,12 +358,19 @@ impl Book {
             if k.max <= 0.0 {
                 out.push(format!("kit {}: no room for its resource", k.id));
             }
+            if k.gain_dealt < 0.0 || k.gain_taken < 0.0 || k.decay < 0.0 || k.regen < 0.0 {
+                out.push(format!("kit {}: negative resource rate", k.id));
+            }
         }
         for (i, a) in self.ability.iter().enumerate() {
             if self.ability[..i].iter().any(|o| o.key == a.key) {
                 out.push(format!("{}: key used twice", a.key));
             }
-            if self.kit(&a.kit).is_none() {
+            if let Some(kit) = self.kit(&a.kit) {
+                if a.cost > kit.max {
+                    out.push(format!("{}: cost exceeds kit `{}` max", a.key, kit.id));
+                }
+            } else {
                 out.push(format!("{}: no kit `{}`", a.key, a.kit));
             }
             if !(1..=4).contains(&a.slot) {
@@ -321,7 +391,9 @@ impl Book {
             if a.hit.is_none() && a.applies.is_empty() {
                 out.push(format!("{}: does nothing", a.key));
             }
-            if a.bonus_vs.iter().any(|b| b.mult <= 0.0) {
+            if a.bonus_vs.iter().any(|b| {
+                b.mult <= 0.0 || b.per_stack < 0.0 || (b.mult == 1.0 && b.per_stack == 0.0)
+            }) {
                 out.push(format!("{}: a bonus of nothing", a.key));
             }
             if a.applies
@@ -355,7 +427,8 @@ pub(super) fn book() -> &'static Book {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::effects::Effect::{Bleeding, Dazed, Opening};
+    use crate::combat::{Ability, HeroState};
+    use crate::effects::Effect::{Bleeding, Dazed, Opening, Sundered};
 
     fn def(key: &str) -> &'static AbilityDef {
         book().ability(key).unwrap_or_else(|| panic!("no {key}"))
@@ -370,13 +443,26 @@ mod tests {
     fn the_data_is_sound() {
         let b: Book = toml::from_str(DATA).expect("abilities.toml parses");
         assert_eq!(b.problems(), Vec::<String>::new());
+        assert_eq!(b.kit_ids(), ["warrior", "rogue"]);
         assert!(b.kit(HERO_KIT).is_some());
-        let bar: Vec<_> = b
-            .abilities_of(HERO_KIT)
+        let warrior_bar: Vec<_> = b
+            .abilities_of("warrior")
             .iter()
             .map(|a| a.key.as_str())
             .collect();
-        assert_eq!(bar, ["heroic_strike", "thunder_clap", "rend", "revenge"]);
+        assert_eq!(
+            warrior_bar,
+            ["heroic_strike", "thunder_clap", "rend", "revenge"]
+        );
+        let rogue_bar: Vec<_> = b
+            .abilities_of("rogue")
+            .iter()
+            .map(|a| a.key.as_str())
+            .collect();
+        assert_eq!(
+            rogue_bar,
+            ["sinister_strike", "gouge", "rupture", "eviscerate"]
+        );
     }
 
     #[test]
@@ -530,5 +616,365 @@ mod tests {
         assert_eq!(kit.after_dealt(kit.max, 50.0), kit.max, "capped");
         assert!(kit.after_time(a, 1.0, true) < a, "fades out of combat");
         assert_eq!(kit.after_time(a, 1.0, false), a, "holds in combat");
+    }
+
+    #[test]
+    fn rogue_abilities_unlock_at_their_skill_levels() {
+        for (key, skill, level, spell) in [
+            ("sinister_strike", Skill::Attack, 1, 1752),
+            ("gouge", Skill::Strength, 5, 1776),
+            ("rupture", Skill::Attack, 10, 1943),
+            ("eviscerate", Skill::Defence, 10, 2098),
+        ] {
+            let a = def(key);
+            assert_eq!((a.unlock.skill, a.unlock.level), (skill, level), "{key}");
+            assert_eq!(a.spell, spell, "{key} spell id");
+            assert!(!a.unlocked_at(level - 1), "{key} unlocks no sooner");
+            assert!(a.unlocked_at(level));
+        }
+    }
+
+    #[test]
+    fn rogue_energy_regenerates_and_spends() {
+        let kit = book().kit("rogue").expect("rogue kit");
+        assert_eq!(kit.resource, ResourceKind::Energy);
+        assert_eq!(kit.max, 100.0);
+        assert_eq!(kit.resting_resource(), 100.0);
+
+        // Energy does not build from damage dealt or taken.
+        assert_eq!(kit.after_dealt(40.0, 50.0), 40.0);
+        assert_eq!(kit.after_taken(40.0, 50.0), 40.0);
+
+        // Spending Sinister Strike and regenerating back up, in and out of combat.
+        let ss = def("sinister_strike");
+        let after_spend = (kit.max - ss.cost).max(0.0);
+        assert_eq!(after_spend, 75.0);
+        let after_2s_combat = kit.after_time(after_spend, 2.0, false);
+        assert!((after_2s_combat - 95.0).abs() < 1e-4, "{after_2s_combat}");
+        let after_2s_calm = kit.after_time(after_2s_combat, 2.0, true);
+        assert_eq!(after_2s_calm, kit.max, "capped at max");
+    }
+
+    #[test]
+    fn rogue_ability_links_and_finisher_burst() {
+        let ss = def("sinister_strike");
+        let gouge = def("gouge");
+        let rupture = def("rupture");
+        let evisc = def("eviscerate");
+
+        // Gouge dazes; Sinister Strike hits harder into Dazed and builds Sundered stacks.
+        let mut target = Effects::default();
+        assert_eq!(ss.damage_mult(&target), 1.0);
+        assert_eq!(gouge.land(&mut target, 28.0, tens).applied, [Dazed]);
+        assert!((ss.damage_mult(&target) - 1.25).abs() < 1e-4);
+
+        // Rupture applies Bleeding (no direct hit) scaling with Attack.
+        assert!(rupture.hit.is_none());
+        let mut bleed_only = Effects::default();
+        assert_eq!(
+            rupture.land(&mut bleed_only, 28.0, tens).applied,
+            [Bleeding]
+        );
+        assert!((ss.damage_mult(&bleed_only) - 1.15).abs() < 1e-4);
+        let bleed_total: f32 =
+            std::iter::from_fn(|| bleed_only.has(Bleeding).then(|| bleed_only.tick(0.05))).sum();
+        // 1.25 * 28 + 3.2 * 10 = 67.0 over 12 s.
+        assert!((bleed_total - 67.0).abs() < 0.1, "{bleed_total}");
+
+        // Both Dazed and Bleeding stack multiplicatively for Sinister Strike.
+        rupture.land(&mut target, 28.0, tens);
+        assert!((ss.damage_mult(&target) - 1.25 * 1.15).abs() < 1e-4);
+
+        // Build 3 stacks of Sundered via Sinister Strike, then verify Eviscerate burst and consumption.
+        let mut sunder_only = Effects::default();
+        assert_eq!(evisc.damage_mult(&sunder_only), 1.0);
+        for n in 1..=3u8 {
+            assert_eq!(ss.land(&mut sunder_only, 28.0, tens).applied, [Sundered]);
+            assert_eq!(sunder_only.stacks(Sundered), n);
+            let want = 1.0 + 0.15 * f32::from(n);
+            assert!(
+                (evisc.damage_mult(&sunder_only) - want).abs() < 1e-4,
+                "stack {n}"
+            );
+            ss.land(&mut target, 28.0, tens);
+        }
+
+        // Eviscerate sees 3 Sundered + Bleeding + Dazed before land(), then consumes Sundered only.
+        let full_mult = evisc.damage_mult(&target);
+        assert!(
+            (full_mult - 1.45 * 1.25 * 1.2).abs() < 1e-4,
+            "full finisher mult {full_mult}"
+        );
+        let base_evisc = evisc.hit_damage(28.0, tens).unwrap();
+        assert!(
+            base_evisc * full_mult > base_evisc * 2.0,
+            "heavy finisher burst"
+        );
+
+        let landed = evisc.land(&mut target, 28.0, tens);
+        assert_eq!(landed.consumed, [Sundered]);
+        assert!(!target.has(Sundered), "Sundered stacks spent");
+        assert!(target.has(Bleeding), "Bleeding remains");
+        assert!(target.has(Dazed), "Dazed remains");
+    }
+
+    #[test]
+    fn rogue_eviscerate_button_glow_requires_payoff_and_energy() {
+        let rogue = book().kit("rogue").unwrap();
+        let mut state = HeroState::default();
+        state.kit = rogue;
+        state.resource = rogue.max;
+        state.abilities = book()
+            .abilities_of("rogue")
+            .into_iter()
+            .map(|def| {
+                let mut a = Ability::new(def);
+                a.unlocked = true;
+                a
+            })
+            .collect();
+        let evisc_idx = 3;
+        let ss_idx = 0;
+
+        // No effects on target: neither payoff ability glows, even at full Energy.
+        let mut target = Effects::default();
+        assert!(!state.glows(evisc_idx, Some(&target)));
+        assert!(!state.glows(ss_idx, Some(&target)));
+
+        // Target has Sundered: Eviscerate glows when Energy >= cost, dims when Energy < cost.
+        target.apply(Sundered, 0.0);
+        assert!(
+            state.glows(evisc_idx, Some(&target)),
+            "payoff + full energy"
+        );
+        state.resource = def("eviscerate").cost - 1.0;
+        assert!(
+            !state.glows(evisc_idx, Some(&target)),
+            "payoff present but not enough energy"
+        );
+        state.resource = def("eviscerate").cost;
+        assert!(
+            state.glows(evisc_idx, Some(&target)),
+            "exact energy cost lights up"
+        );
+
+        // Sinister Strike glows once Dazed is present and Energy >= its cost.
+        target.apply(Dazed, 0.0);
+        state.resource = def("sinister_strike").cost - 1.0;
+        assert!(!state.glows(ss_idx, Some(&target)));
+        state.resource = def("sinister_strike").cost;
+        assert!(state.glows(ss_idx, Some(&target)));
+    }
+
+    #[test]
+    fn kit_swapping_and_cycling() {
+        let b = book();
+        assert_eq!(b.kit_ids(), ["warrior", "rogue"]);
+        assert_eq!(b.next_kit("warrior").map(|k| k.id.as_str()), Some("rogue"));
+        assert_eq!(b.next_kit("rogue").map(|k| k.id.as_str()), Some("warrior"));
+        assert_eq!(
+            b.next_kit("unknown").map(|k| k.id.as_str()),
+            Some("warrior"),
+            "unknown falls back to first kit"
+        );
+        assert!(Book::default().next_kit("warrior").is_none());
+
+        assert!(can_swap_kit(false, false).is_ok());
+        assert!(can_swap_kit(true, false).is_err(), "refused in combat");
+        assert!(can_swap_kit(false, true).is_err(), "refused while dead");
+        assert!(can_swap_kit(true, true).is_err(), "refused dead in combat");
+    }
+
+    /// Simulates a level-10 (Attack 10, Strength 10, Defence 10, base swing 28.0 every 2.0 s)
+    /// single-target rotation for `duration_s` seconds, strictly driven by `book()`'s kit and
+    /// ability data. Returns damage per minute (DPM).
+    fn simulate_dpm(
+        kit_id: &str,
+        duration_s: f32,
+        start_at_resting: bool,
+        opening_every_s: Option<f32>,
+    ) -> f32 {
+        const DT: f32 = 0.05;
+        const SWING_S: f32 = 2.0;
+        const SWING_DMG: f32 = 28.0;
+
+        let b = book();
+        let kit = b.kit(kit_id).unwrap_or_else(|| panic!("no kit {kit_id}"));
+        let defs = b.abilities_of(kit_id);
+        let mut cds = vec![0.0_f32; defs.len()];
+        let mut resource = if start_at_resting {
+            kit.resting_resource()
+        } else {
+            0.0
+        };
+        let mut hero_fx = Effects::default();
+        let mut target_fx = Effects::default();
+        let mut swing_t = 0.0_f32;
+        let mut next_opening = opening_every_s;
+        let mut total_dmg = 0.0_f32;
+
+        let steps = (duration_s / DT).round() as u32;
+        for step in 0..steps {
+            let t = step as f32 * DT;
+            // Tick cooldowns, resources and effects.
+            if step > 0 {
+                for cd in &mut cds {
+                    *cd = (*cd - DT).max(0.0);
+                    if *cd < 1e-4 {
+                        *cd = 0.0;
+                    }
+                }
+                swing_t = (swing_t - DT).max(0.0);
+                if swing_t < 1e-4 {
+                    swing_t = 0.0;
+                }
+                resource = kit.after_time(resource, DT, false);
+                hero_fx.tick(DT);
+                let bleed = target_fx.tick(DT);
+                if bleed > 0.0 {
+                    total_dmg += bleed;
+                    resource = kit.after_dealt(resource, bleed);
+                }
+            }
+            if let Some(at) = next_opening {
+                if t + 1e-4 >= at {
+                    hero_fx.apply(Opening, 0.0);
+                    next_opening = opening_every_s.map(|interval| at + interval);
+                }
+            }
+
+            // Automatic white swing.
+            if swing_t == 0.0 {
+                swing_t = SWING_S;
+                total_dmg += SWING_DMG;
+                resource = kit.after_dealt(resource, SWING_DMG);
+            }
+
+            // Data-driven priority order:
+            // 1. Reactive ability requiring an effect on the hero (e.g. Revenge during Opening)
+            // 2. Bleed applicator when target is not yet bleeding
+            // 3. Daze setup when target is not yet dazed
+            // 4. Consuming finisher once target has >= 3 stacks of its consumed effect (or >= 2 while Dazed)
+            // 5. Primary spammable / payoff strike (slot 1)
+            // If a higher-priority ability is off cooldown and only waiting on resource, pool for it.
+            'priorities: for priority in 0..5 {
+                for (i, def) in defs.iter().enumerate() {
+                    if cds[i] > 0.0 || def.missing(&hero_fx).is_some() {
+                        continue;
+                    }
+                    let applies = |e: Effect| def.applies.iter().any(|a| a.effect == e);
+                    let want = match priority {
+                        0 => def.requires_effect.is_some(),
+                        1 => applies(Bleeding) && !target_fx.has(Bleeding),
+                        2 => applies(Dazed) && !target_fx.has(Dazed),
+                        3 => {
+                            !def.consumes.is_empty()
+                                && def.consumes.iter().any(|&e| {
+                                    let s = target_fx.stacks(e);
+                                    s >= 3 || (s >= 2 && target_fx.has(Dazed))
+                                })
+                        }
+                        _ => def.slot == 1,
+                    };
+                    if !want {
+                        continue;
+                    }
+                    if resource < def.cost {
+                        break 'priorities;
+                    }
+                    cds[i] = def.cooldown;
+                    resource = (resource - def.cost).max(0.0);
+                    let mult = def.damage_mult(&target_fx);
+                    def.land(&mut target_fx, SWING_DMG, tens);
+                    if let Some(base) = def.hit_damage(SWING_DMG, tens) {
+                        let dmg = base * mult;
+                        total_dmg += dmg;
+                        resource = kit.after_dealt(resource, dmg);
+                    }
+                }
+            }
+        }
+        total_dmg * (60.0 / duration_s)
+    }
+
+    #[test]
+    fn warrior_and_rogue_level_10_dpm_within_15_percent() {
+        let warrior_dpm = simulate_dpm("warrior", 30.0, true, None);
+        let rogue_dpm = simulate_dpm("rogue", 30.0, true, None);
+        let diff = (rogue_dpm - warrior_dpm).abs() / warrior_dpm;
+        assert!(
+            diff <= 0.15,
+            "30s Lv10 DPM parity failed: warrior={warrior_dpm:.1} DPM, rogue={rogue_dpm:.1} DPM ({:.1}% diff)",
+            diff * 100.0
+        );
+
+        // Also holds with realistic Opening procs (~1 every 15 s) and in steady state (0 starting energy).
+        let warrior_with_openings = simulate_dpm("warrior", 30.0, true, Some(15.0));
+        let diff_openings = (rogue_dpm - warrior_with_openings).abs() / warrior_with_openings;
+        assert!(
+            diff_openings <= 0.15,
+            "30s Lv10 DPM parity (with Opening procs) failed: warrior={warrior_with_openings:.1} DPM, rogue={rogue_dpm:.1} DPM ({:.1}% diff)",
+            diff_openings * 100.0
+        );
+
+        let rogue_steady = simulate_dpm("rogue", 60.0, false, None);
+        let warrior_steady = simulate_dpm("warrior", 60.0, false, None);
+        let diff_steady = (rogue_steady - warrior_steady).abs() / warrior_steady;
+        assert!(
+            diff_steady <= 0.15,
+            "60s steady-state DPM parity failed: warrior={warrior_steady:.1} DPM, rogue={rogue_steady:.1} DPM ({:.1}% diff)",
+            diff_steady * 100.0
+        );
+
+        println!(
+            "Lv10 DPM parity: 30s warrior={warrior_dpm:.1} vs rogue={rogue_dpm:.1} ({:+.1}%); \
+             30s w/ Opening warrior={warrior_with_openings:.1} vs rogue={rogue_dpm:.1} ({:+.1}%); \
+             60s steady warrior={warrior_steady:.1} vs rogue={rogue_steady:.1} ({:+.1}%)",
+            (rogue_dpm - warrior_dpm) / warrior_dpm * 100.0,
+            (rogue_dpm - warrior_with_openings) / warrior_with_openings * 100.0,
+            (rogue_steady - warrior_steady) / warrior_steady * 100.0,
+        );
+    }
+
+    #[test]
+    fn problems_catches_invalid_cost_and_stack_bonus() {
+        let bad: Book = toml::from_str(
+            r#"
+[[kit]]
+id = "test"
+name = "Test"
+resource = "energy"
+max = 50.0
+regen = -1.0
+
+[[ability]]
+key = "bad_hit"
+name = "Bad Hit"
+kit = "test"
+spell = 1
+slot = 1
+unlock = { skill = "attack", level = 1 }
+cooldown = 2.0
+cost = 60.0
+hit = { flat = 5.0, level_skill = "attack" }
+bonus_vs = [{ effect = "sundered" }]
+"#,
+        )
+        .expect("parses");
+        let problems = bad.problems();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("negative resource rate")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("cost exceeds kit")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("a bonus of nothing")),
+            "{problems:?}"
+        );
     }
 }
