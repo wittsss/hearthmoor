@@ -105,6 +105,25 @@ teaches one thing:
 | 9 | The Echo Ridge Kobolds | McBride | — | Outfitter Belt |
 | 10 | Brigands in the Vineyard | McBride | Tougher foes | Layered Tunic |
 | 11 | The Man Behind the Mask | McBride | A boss: Garrick Padfoot | Pikeman Shield |
+| 12 | Bars for the Armorer | Godric Rothgar | Smelting: hand in 4 Copper Bars (needs `scrap`) | Blacksmithing XP, Elixir of Minor Defense |
+| 13 | A Blade for the Watch | Godric → Deputy Willem | Smithing: craft a Copper Dagger | Blacksmithing XP, Elixir of Lion's Strength |
+| 14 | Herbs for Merissa | Merissa Stilwell | Herbalism: hand in 3 Peacebloom and 2 Silverleaf (needs `pelts`) | Herbalism XP |
+| 15 | The Healer's Draught | Merissa | Alchemy: brew 2 Minor Healing Potions | Alchemy XP, Minor Healing Potion |
+| 16 | A Craftsman's Standing | Janos Hammerknuckle | Reach Blacksmithing 3 and Alchemy 3 | Mining and Herbalism XP |
+
+Quests 12-16 are the trades line. They ask for no fight, so a hero can take them as soon as the
+quest they need is done and finish them beside its other work. Rewards are small beside the skill
+curve (30-50 XP; level 2 is 83, level 5 is 388), and there is no recipe reward: the Copper Dagger
+pattern is already `scrap`'s, and every other recipe is known from the start.
+
+Besides `kill`, `collect`, `use` and `level` (which takes any of the seven skills), an objective can be:
+
+- `deliver` (`item`, `count`, `label`): hand over items already in the pack. The count is read
+  live from the pack, so it fills as items arrive and unfills if they go; the turn-in takes them
+  (`quests::take_deliveries`, applied by `realm::serve`). `item` is an `[item_map]` key of
+  `content/recipes.toml`.
+- `craft` (`recipe`, `count`, `label`): craft a recipe key of `recipes.toml` after taking the quest,
+  counted from each `CraftEvent`, so progress is saved and a craft made earlier does not count.
 
 A gold label points the way to the nearest thing the quest log wants: a foe to fight, the person to
 hand a finished quest to, or, with nothing taken, someone with a quest to give. It sits over the
@@ -268,7 +287,10 @@ The armorer is unchanged.
   quest fights and an elixir before a named or elite fight, wears what it may through the stock bag,
   and sells the spare pieces. After a death it walks to the Anvil and mends the worn gear with
   bars when it has them and the Blacksmithing level (`bot: craft: anvil repair: ...` says the
-  pieces, bars and XP; this errand comes before brewing and before buying the pick). With the quest bot it goes out only between that bot's steps, and
+  pieces, bars and XP; this errand comes before brewing and before buying the pick). Taken quests
+  steer it: bars and herbs a `deliver` goal will take are held back from smithing and brewing, a
+  `craft` goal's recipe is made ahead of the best-XP one, and a deliver goal owed bars sends it to
+  smelt what ore it has. With the quest bot it goes out only between that bot's steps, and
   gives an errand up when something chases the hero. The log has `bot: craft: ...` lines per errand
   and `bot: milestone Mining 5 at ...` (also Mining 10, Blacksmithing 5 and 10, Herbalism 5 and 10,
   Alchemy 5 and 10).

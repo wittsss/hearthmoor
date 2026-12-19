@@ -11,7 +11,12 @@
 #   { kind = "collect", item, count, from = [entries], chance }   (drops straight into the pack)
 #   { kind = "use",     ability, count, min_targets, label }      (landed ability uses; the key
 #                                                                 is abilities.toml's)
-#   { kind = "level",   skill, level }                            (attack, strength or defence)
+#   { kind = "level",   skill, level }                            (any skill, trades included)
+#   { kind = "deliver", item, count, label }                      (items already in the pack, an
+#                                                                 `[item_map]` key of recipes.toml;
+#                                                                 the turn-in takes them)
+#   { kind = "craft",   recipe, count, label }                    (crafts made after taking the
+#                                                                 quest; a recipe key of recipes.toml)
 # Rewards: `xp` by skill key (attack, strength, defence), `unlock` the ability a trainer teaches, by
 # its abilities.toml key (it also needs its skill level), `items` a list of item_template entries
 # given into the pack (named from the zone file's [[item]] rows), and `recipes` a list of recipe
@@ -51,6 +56,14 @@ text = "Mind the drying racks. Those hides took me all week."
 [[greeting]]
 entry = 78
 text = "If it's sharp, I made it. If it's dull, bring it back."
+
+[[greeting]]
+entry = 1213
+text = "Mail, plate, shields: every one of them started as a bar on that anvil."
+
+[[greeting]]
+entry = 11940
+text = "Fresh-picked or not, a good tonic starts with good leaves."
 
 # --- 1. Talking --------------------------------------------------------------------------------
 
@@ -263,3 +276,99 @@ Take this pikeman's shield. It's turned more blades than I can count, and you've
 hint = "Garrick Padfoot hides at the south end of the vineyard."
 objective = [{ kind = "kill", entry = 103, count = 1, label = "Garrick Padfoot slain" }]
 reward = { xp = { attack = 60, defence = 60 }, items = [6078] }
+
+# --- 11-15. The trades: bars, a blade, herbs, a draught, a craftsman's standing -----------------
+# A short line for the professions. Two roads that meet at Janos' last word: Godric's (smelt bars,
+# hand them in, smith a blade for the watch) and Merissa's (gather herbs, hand them in, brew a
+# draught). No quest here asks for a fight; the chain's fights fill the valley around them.
+
+[[quest]]
+id = "bars"
+title = "Bars for the Armorer"
+giver = 1213
+ender = 1213
+requires = ["scrap"]
+level = 2
+text = """
+Janos hammers out the blades, but anything you wear starts life as a Copper Bar. Mine copper ore (Brother Danil sells a Mining Pick), smelt it at the forge beside Janos' anvil, and bring me four bars.
+
+Bars are counted from your pack and I'll take them off your hands when you hand this in, so don't smith them all away first."""
+progress = "Four Copper Bars. Ore goes in the forge, bars come out."
+complete = "Good, even bars. I'll have these hammered into shield studs by morning. Take this elixir for the trouble; it'll toughen your hide."
+hint = "Mine Copper Veins, smelt the ore at the Forge, then bring four Copper Bars."
+objective = [{ kind = "deliver", item = "copper_bar", count = 4, label = "Copper Bar" }]
+reward = { xp = { blacksmithing = 30 }, items = [5997] }
+
+[[quest]]
+id = "dagger"
+title = "A Blade for the Watch"
+giver = 1213
+ender = 823
+requires = ["bars"]
+level = 2
+text = """
+Deputy Willem has been after me for a spare blade for the gate watch. I haven't the hands for it, and you have the pattern: Janos wrote down the Copper Dagger for you.
+
+Press K at the anvil, pick the dagger and hammer one out. Then show it to Willem; he's by the gate."""
+progress = "A Copper Dagger, from your own hands. The anvil is by Janos."
+complete = "Plain, but it holds an edge. That's more than I can say for the watch's old knives. Take this elixir; the gate could use a stronger arm."
+hint = "Press K beside the Anvil and craft a Copper Dagger (two Copper Bars)."
+objective = [{ kind = "craft", recipe = "copper_dagger", count = 1, label = "Copper Dagger forged" }]
+reward = { xp = { blacksmithing = 50 }, items = [2454] }
+
+[[quest]]
+id = "herbs"
+title = "Herbs for Merissa"
+giver = 11940
+ender = 11940
+requires = ["pelts"]
+level = 2
+text = """
+The brothers keep running out of tonic, and I keep running out of leaves. Peacebloom and Silverleaf grow wild in the meadows and along the roads; you need no tools for them, just a steady hand and a moment.
+
+Bring me three Peacebloom and two Silverleaf. I'll take them off you when you hand this in, so brew nothing with them first."""
+progress = "Three Peacebloom and two Silverleaf. The meadows are full of them."
+complete = "Fresh, and not a bruise on them. These will stretch a long way. I'll want to see what you can do with some of your own, though."
+hint = "Click Peacebloom and Silverleaf plants along the roads to gather them."
+objective = [
+    { kind = "deliver", item = "peacebloom", count = 3, label = "Peacebloom" },
+    { kind = "deliver", item = "silverleaf", count = 2, label = "Silverleaf" },
+]
+reward = { xp = { herbalism = 30 } }
+
+[[quest]]
+id = "draught"
+title = "The Healer's Draught"
+giver = 11940
+ender = 11940
+requires = ["herbs"]
+level = 2
+text = """
+Now brew it yourself. Press K anywhere to open the crafting panel; Minor Healing Potion needs a Peacebloom, a Silverleaf and an Empty Vial. Brother Danil sells vials, five for a few coppers.
+
+Brew two. The first will teach you more than I can."""
+progress = "Two Minor Healing Potions, brewed by your own hand."
+complete = "Cloudy, but they'll mend a wound. A second and a third batch will come out clearer. Keep this one for the road."
+hint = "Press K, pick Minor Healing Potion, and brew it twice (Empty Vials from Brother Danil)."
+objective = [{ kind = "craft", recipe = "minor_healing_potion", count = 2, label = "Minor Healing Potion brewed" }]
+reward = { xp = { alchemy = 40 }, items = [118] }
+
+[[quest]]
+id = "craftsman"
+title = "A Craftsman's Standing"
+giver = 78
+ender = 78
+requires = ["dagger", "draught"]
+level = 3
+text = """
+Godric says you pressed a decent dagger, and Merissa swears by your brewing. One piece and one batch don't make a trade, though.
+
+Keep at the anvil until your Blacksmithing reaches level 3, and brew until your Alchemy does the same. Your skills are listed on the left."""
+progress = "Not yet. Blacksmithing 3 and Alchemy 3. The anvil and the cauldron keep no secrets."
+complete = "That's steady work. A hero who can mend their own gear and mix their own tonic will go a long way past this valley."
+hint = "Smith pieces at the Anvil and brew potions or elixirs to raise both skills."
+objective = [
+    { kind = "level", skill = "blacksmithing", level = 3 },
+    { kind = "level", skill = "alchemy", level = 3 },
+]
+reward = { xp = { mining = 30, herbalism = 30 } }
