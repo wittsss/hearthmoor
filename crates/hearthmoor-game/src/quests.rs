@@ -1292,12 +1292,12 @@ mod tests {
                 assert!(*xp <= 60, "{}: {xp} {skill} XP is not small", q.id);
             }
         }
-        // The last quest asks for both trades to level 3, which nothing else teaches.
+        // The last quest asks for both trades to level 5, which nothing else teaches.
         assert!(matches!(
             b.quest("craftsman").unwrap().objective[..],
             [
-                Objective::Level { ref skill, level: 3 },
-                Objective::Level { skill: ref other, level: 3 },
+                Objective::Level { ref skill, level: 5 },
+                Objective::Level { skill: ref other, level: 5 },
             ] if skill == "blacksmithing" && other == "alchemy"
         ));
     }

@@ -363,13 +363,13 @@ level = 3
 text = """
 Godric says you pressed a decent dagger, and Merissa swears by your brewing. One piece and one batch don't make a trade, though.
 
-Keep at the anvil until your Blacksmithing reaches level 3, and brew until your Alchemy does the same. Your skills are listed on the left."""
-progress = "Not yet. Blacksmithing 3 and Alchemy 3. The anvil and the cauldron keep no secrets."
+Keep at the anvil until your Blacksmithing reaches level 5, and brew until your Alchemy does the same. Your skills are listed on the left."""
+progress = "Not yet. Blacksmithing 5 and Alchemy 5. The anvil and the cauldron keep no secrets."
 complete = "That's steady work. A hero who can mend their own gear and mix their own tonic will go a long way past this valley."
 hint = "Smith pieces at the Anvil and brew potions or elixirs to raise both skills."
 objective = [
-    { kind = "level", skill = "blacksmithing", level = 3 },
-    { kind = "level", skill = "alchemy", level = 3 },
+    { kind = "level", skill = "blacksmithing", level = 5 },
+    { kind = "level", skill = "alchemy", level = 5 },
 ]
 reward = { xp = { mining = 30, herbalism = 30 } }
 

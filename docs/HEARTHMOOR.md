@@ -109,7 +109,7 @@ teaches one thing:
 | 13 | A Blade for the Watch | Godric → Deputy Willem | Smithing: craft a Copper Dagger | Blacksmithing XP, Elixir of Lion's Strength |
 | 14 | Herbs for Merissa | Merissa Stilwell | Herbalism: hand in 3 Peacebloom and 2 Silverleaf (needs `pelts`) | Herbalism XP |
 | 15 | The Healer's Draught | Merissa | Alchemy: brew 2 Minor Healing Potions | Alchemy XP, Minor Healing Potion |
-| 16 | A Craftsman's Standing | Janos Hammerknuckle | Reach Blacksmithing 3 and Alchemy 3 | Mining and Herbalism XP |
+| 16 | A Craftsman's Standing | Janos Hammerknuckle | Reach Blacksmithing 5 and Alchemy 5 | Mining and Herbalism XP |
 | 17 | Wolves Across the Border | Eagan Peltskinner | Collect Tough Wolf Meat (8) | Attack & Strength XP |
 | 18 | Kobold Camp Cleanup | McBride | Slay Kobold Vermin (12) | Tarnished Chain Bracers |
 | 19 | Investigate Echo Ridge | McBride | Collect Kobold Mining Candles (10) | Tarnished Chain Gloves |
