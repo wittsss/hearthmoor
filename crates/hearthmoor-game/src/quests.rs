@@ -517,6 +517,11 @@ impl Quests {
         self.state.get(id)
     }
 
+    /// The quest was taken: it is in the log or handed in.
+    pub(super) fn is_taken(&self, id: &str) -> bool {
+        self.state.contains_key(id)
+    }
+
     pub(super) fn is_done(&self, id: &str) -> bool {
         self.state.get(id) == Some(&QState::Done)
     }

@@ -40,3 +40,32 @@ damage = 1.22
 level = 5
 hp = 3.8
 damage = 1.22
+
+# Per-creature overrides, on top of the tier and level rows. An override applies to every spawn of
+# `entry` once its `when_quest` is taken (always, with none); a creature standing whole when that
+# happens picks it up at once. Keys, all but `entry` optional:
+#   tier, hp_mult, damage_mult, attack_speed_mult   replace the tier / multiply HP, swing, swing rate
+#   drop    item_template entries that always drop, once each, on top of the loot table
+#   [[creature_override.phase]]  below_hp (share of max HP, once per fight), then any of
+#                                say, call = { entry, count }, attack_speed_mult (an enrage)
+#
+# Garrick Padfoot, back at the vineyard shack with his crew for `bounty_padfoot`: the capstone is
+# an elite fight. The earlier `padfoot` quest meets him as the plain boss. The drop is the zone
+# file's one uncommon weapon or armor piece, the Copper Chain Vest.
+[[creature_override]]
+entry = 103
+when_quest = "bounty_padfoot"
+tier = "boss"
+hp_mult = 6.4
+damage_mult = 0.95
+drop = [3471]
+
+[[creature_override.phase]]
+below_hp = 0.5
+say = "Garrick Padfoot bellows: \"Get over here, lads!\""
+call = { entry = 38, count = 2 }
+
+[[creature_override.phase]]
+below_hp = 0.25
+say = "Garrick Padfoot flies into a rage!"
+attack_speed_mult = 1.3

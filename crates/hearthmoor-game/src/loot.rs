@@ -141,7 +141,13 @@ pub(super) fn roll_deaths(
         if c.alive() {
             continue;
         }
-        let loot = roll(&zone, c.entry, &mut rng);
+        let mut loot = roll(&zone, c.entry, &mut rng);
+        // An elite foe's own drops come on top of its table, always, when the zone file has them.
+        for &entry in super::creatures::guaranteed_drops(c) {
+            if zone.item(entry).is_some() {
+                loot.items.push(Some((entry, 1)));
+            }
+        }
         let mut ent = commands.entity(e);
         ent.insert(Rolled);
         if !loot.is_empty() {
