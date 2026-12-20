@@ -1,0 +1,602 @@
+# Northshire Valley: Hearthmoor's first zone, levels 1-6, and its tutorial. Every quest teaches one
+# thing: talking, fighting, your pack and gear, abilities, drops, skill levels, crowds, then a boss.
+#
+# This file is Hearthmoor's own writing and ships in the binary. The people and creatures it names
+# come from the zone file (hearthmoor-data/, exported from the player's VMaNGOS database), by
+# creature entry.
+#
+# A quest: `giver` and `ender` are NPC entries; `requires` lists quests that must be done first;
+# `level` is the recommended combat level. Objectives are one of:
+#   { kind = "kill",    entry, count, label }
+#   { kind = "collect", item, count, from = [entries], chance }   (drops straight into the pack)
+#   { kind = "use",     ability, count, min_targets, label }      (landed ability uses; the key
+#                                                                 is abilities.toml's)
+#   { kind = "level",   skill, level }                            (any skill, trades included)
+#   { kind = "deliver", item, count, label }                      (items already in the pack, an
+#                                                                 `[item_map]` key of recipes.toml;
+#                                                                 the turn-in takes them)
+#   { kind = "craft",   recipe, count, label }                    (crafts made after taking the
+#                                                                 quest; a recipe key of recipes.toml)
+# Rewards: `xp` by skill key (attack, strength, defence), `unlock` the ability a trainer teaches, by
+# its abilities.toml key (it also needs its skill level), `items` a list of item_template entries
+# given into the pack (named from the zone file's [[item]] rows), and `recipes` a list of recipe
+# keys from recipes.toml taught on turn-in. The hero starts in a human warrior's kit; each quest
+# adds a piece, which the player puts on from the bags.
+
+zone_done = "Northshire Valley is safe. The road south to Goldshire and Elwynn Forest opens, coming soon."
+
+# Where a quest NPC stands when the database puts them indoors, out of sight of the camera:
+# WoW coordinates and facing.
+[[npc_place]]
+entry = 197 # Marshal McBride
+pos = [-8921.5, -132.0, 82.2]
+facing = 3.4
+
+[[npc_place]]
+entry = 911 # Llane Beshere
+pos = [-8944.0, -151.0, 82.6]
+facing = 1.2
+
+[[greeting]]
+entry = 823
+text = "Keep your eyes on the treeline, recruit. Something always comes out of it."
+
+[[greeting]]
+entry = 197
+text = "Northshire stands because people like you stand with it. What do you need?"
+
+[[greeting]]
+entry = 911
+text = "Feet apart. Shoulders loose. Again."
+
+[[greeting]]
+entry = 196
+text = "Mind the drying racks. Those hides took me all week."
+
+[[greeting]]
+entry = 78
+text = "If it's sharp, I made it. If it's dull, bring it back."
+
+[[greeting]]
+entry = 1213
+text = "Mail, plate, shields: every one of them started as a bar on that anvil."
+
+[[greeting]]
+entry = 11940
+text = "Fresh-picked or not, a good tonic starts with good leaves."
+
+# --- 1. Talking --------------------------------------------------------------------------------
+
+[[quest]]
+id = "welcome"
+title = "A Watchful Welcome"
+giver = 823
+ender = 197
+level = 1
+text = """
+Easy there, recruit. You look like you slept on the road. Welcome to Northshire Valley.
+
+Marshal McBride commands the watch here, and he wants to see every sword arm that comes through our gate. He's just up the path, by the abbey doors.
+
+Click on a person to walk over and talk with them. Anyone with a gold ! over their head has work for you. A gold ? means you've finished something they asked for."""
+progress = ""
+complete = "Willem sent you? Good. We have more trouble in this valley than hands to meet it, and I won't turn away anyone who can hold a blade."
+hint = "Click Marshal McBride to walk over and talk."
+objective = []
+reward = { xp = { attack = 25 } }
+
+# --- 2. Fighting -------------------------------------------------------------------------------
+
+[[quest]]
+id = "wolves"
+title = "Wolves at the Treeline"
+giver = 197
+ender = 197
+requires = ["welcome"]
+level = 1
+text = """
+The young wolves have grown bold. They're nosing right up to the abbey wall. Thin them out.
+
+Click a wolf to attack it. You'll close in and keep swinging on your own until it falls. Tab picks the nearest foe for you, and Escape breaks off a fight.
+
+Watch the green bar at the bottom. If your health runs low, step away from the fight. Out of combat, it comes back on its own."""
+progress = "The wolves still prowl. Six of them, recruit."
+complete = """
+Six fewer mouths at our gate. You handle yourself well. Every blow you land trains a skill (Attack, in the stance you start in), and every blow you weather hardens your Defence.
+
+Take these bracers, too. Wolfskin, they'll turn a bite. Press B to open your pack, then right-click them to put them on. Press C to see everything you're wearing."""
+hint = "Young Wolves roam the meadow north of the abbey. Click one, or press Tab."
+objective = [{ kind = "kill", entry = 299, count = 6, label = "Young Wolf slain" }]
+reward = { xp = { attack = 35, defence = 60 }, items = [6070] }
+
+# --- 3. Abilities ------------------------------------------------------------------------------
+
+[[quest]]
+id = "trainer"
+title = "Report to the Trainer"
+giver = 197
+ender = 911
+requires = ["wolves"]
+level = 1
+text = "Brawn will only carry you so far. Llane Beshere trains our warriors. He drills recruits on the lawn beside the abbey. Go to him and he'll teach you a proper strike."
+progress = ""
+complete = """
+McBride's recruit, is it? Show me your stance... Hm. Raw, but there's something there.
+
+Let me show you Heroic Strike: your whole weight behind a single blow. It's yours now. Press 1, or click its button, when a foe is in reach."""
+hint = "Llane Beshere drills recruits on the lawn beside the abbey."
+objective = []
+reward = { xp = { attack = 25 }, unlock = ["heroic_strike", "sinister_strike"] }
+
+[[quest]]
+id = "discipline"
+title = "Steel Discipline"
+giver = 911
+ender = 911
+requires = ["trainer"]
+level = 2
+text = """
+A technique you've used once is a technique you don't know. Land Heroic Strike on six foes. Any beast or brigand will do.
+
+Heroic Strike needs a moment to recover after each use. The shade sweeping across its button shows how long. Your sword arm swings on its own; a technique never does. Press 1 the moment it's ready."""
+progress = "Six strikes, landed true. I'll know if you're counting the misses."
+complete = "Better. A strike hits harder the stronger the arm behind it, and techniques open up as your skills rise. Here, a pair of gloves. A good grip makes a good strike."
+hint = "Fight anything and press 1 when Heroic Strike is ready."
+objective = [{ kind = "use", ability = "heroic_strike", count = 6, min_targets = 1, label = "Heroic Strikes landed" }]
+reward = { xp = { attack = 45, defence = 30 }, items = [11192] }
+
+# --- 4. Drops ----------------------------------------------------------------------------------
+
+[[quest]]
+id = "pelts"
+title = "Pelts for the Tanner"
+giver = 196
+ender = 196
+requires = ["wolves"]
+level = 2
+text = """
+The abbey's cold at night, and the brothers keep asking me for blankets. Timber Wolf pelts make the best ones: thick and warm. Bring me five.
+
+Not every hide survives a fight, mind. When one does, it goes straight into your pack. You'll see it counted off in your quest list."""
+progress = "Five pelts. Timber Wolves, not those scrawny pups."
+complete = "Fine pelts, barely a nick in them. The brothers will sleep warm tonight. Here, for your trouble: shoes lined with the last of the fur. Your feet will thank you."
+hint = "Timber Wolves prowl the woods east of the abbey."
+objective = [{ kind = "collect", item = "Timber Wolf Pelt", count = 5, from = [69], chance = 0.6 }]
+reward = { xp = { defence = 120 }, items = [80] }
+
+# --- 5. Gear -----------------------------------------------------------------------------------
+
+[[quest]]
+id = "scrap"
+title = "Scrap for the Forge"
+giver = 78
+ender = 78
+requires = ["discipline"]
+level = 2
+text = """
+That shortsword of yours is more rust than steel. The kobolds have been hauling copper out of the hills. Bring me their scrap and I'll forge you something worth carrying.
+
+The little ones, the Kobold Vermin, are always clutching some. Six pieces should do it."""
+progress = "Six pieces of copper. The vermin hoard it like treasure."
+complete = "Copper, tin, a bit of slag... it'll do. Here: a militia shortsword. Better steel means harder hits. Put it in your hand and you'll feel it right away. And armor? Every piece you wear softens the blows you take. I've also written down the pattern for a Copper Dagger—smelt copper ore at a forge, then press K at an anvil to hammer one out yourself."
+hint = "Kobold Vermin scurry through the fields north-east of the abbey."
+objective = [{ kind = "collect", item = "Copper Scrap", count = 6, from = [6], chance = 0.55 }]
+reward = { xp = { attack = 30, defence = 40 }, items = [1161], recipes = ["copper_dagger"] }
+
+# --- 6. Skill levels ---------------------------------------------------------------------------
+
+[[quest]]
+id = "thunder"
+title = "The Ringing Blow"
+giver = 911
+ender = 911
+requires = ["discipline"]
+level = 3
+text = """
+The next lesson isn't one I can simply hand you. Thunder Clap means striking the earth so hard that every foe around you reels, and it needs a strong arm. Train your Strength to level 5, then come back to me.
+
+Your skills are listed on the left. Each one levels from use alone, and the three buttons above your abilities pick which one your blows train: Accurate trains Attack, Aggressive trains Strength, Defensive trains Defence. Fight Aggressive."""
+progress = "Not yet. I can see it in your grip. Fight some more."
+complete = "There it is. I can see it in how you hold the blade. Plant your feet and strike the ground: Thunder Clap hits every foe around you at once. Press 2. And get out of those recruit's trousers. Take these."
+hint = "Press Aggressive above your abilities, then fight anything to raise your Strength."
+objective = [{ kind = "level", skill = "strength", level = 5 }]
+reward = { xp = { defence = 100 }, unlock = "thunder_clap", items = [6076] }
+
+# --- 7. Crowds ---------------------------------------------------------------------------------
+
+[[quest]]
+id = "crowd"
+title = "Thunder in the Ranks"
+giver = 911
+ender = 911
+requires = ["thunder"]
+level = 3
+text = """
+Thunder Clap shines when you're surrounded. Let two or more foes close in, then catch them all together. Do it three times.
+
+Walk near a pack and they'll come for you. Watch your health while they do."""
+progress = "Three claps, two foes or more each. Let them crowd you."
+complete = "That's the sound of a warrior who's ready for real work. Wear this cloak with pride, then go and see the Marshal. He'll have more for you."
+hint = "Get two or more foes on you, then press 2."
+objective = [{ kind = "use", ability = "thunder_clap", count = 3, min_targets = 2, label = "Thunder Claps on 2+ foes" }]
+reward = { xp = { strength = 60, defence = 100 }, items = [3070] }
+
+# --- 8-10. The valley's troubles ---------------------------------------------------------------
+
+[[quest]]
+id = "kobolds"
+title = "The Echo Ridge Kobolds"
+giver = 197
+ender = 197
+requires = ["crowd"]
+level = 3
+text = """
+The kobolds digging at Echo Ridge have grown too many to ignore, and their workers are wandering into the abbey's fields.
+
+Drive them back: eight Kobold Workers. Expect them in groups. Your Thunder Clap will earn its keep."""
+progress = "The kobolds are still digging. Eight workers, recruit."
+complete = "That'll teach them to keep to their tunnels. You're becoming quite the defender of Northshire. Here, an outfitter's belt from our stores."
+hint = "Kobold Workers dig in the hills east of the abbey, toward Echo Ridge Mine."
+objective = [{ kind = "kill", entry = 257, count = 8, label = "Kobold Worker slain" }]
+reward = { xp = { attack = 40, defence = 130 }, items = [2186] }
+
+[[quest]]
+id = "defias"
+title = "Brigands in the Vineyard"
+giver = 197
+ender = 197
+requires = ["kobolds"]
+level = 4
+text = """
+Worse news. Men in red masks have taken over the vineyard to the south. The Defias, they call themselves: thieves and cutthroats.
+
+They hit harder than any wolf, so be ready. Put down eight Defias Thugs and break their hold on the vineyard."""
+progress = "The vineyard's still crawling with red masks."
+complete = "Eight fewer cutthroats. But they have a leader, and as long as he stands they'll keep coming. You'll want this tunic before you face him."
+hint = "The Defias hold the vineyard south of the abbey."
+objective = [{ kind = "kill", entry = 38, count = 8, label = "Defias Thug slain" }]
+reward = { xp = { attack = 60, strength = 50, defence = 110 }, items = [60] }
+
+[[quest]]
+id = "padfoot"
+title = "The Man Behind the Mask"
+giver = 197
+ender = 197
+requires = ["defias"]
+level = 5
+text = """
+Their leader is a man named Garrick Padfoot. He hides at the far end of the vineyard, behind his thugs. End him, and Northshire is safe.
+
+He's the toughest foe in the valley. Go in with full health and sharp skills. And if you fall, you'll rise again at the abbey to try once more."""
+progress = "Padfoot still breathes. Northshire won't rest until he doesn't."
+complete = """
+It's done, then. Northshire breathes easier tonight because of you.
+
+Take this pikeman's shield. It's turned more blades than I can count, and you've earned it. The road south to Goldshire and Elwynn Forest is open to you now."""
+hint = "Garrick Padfoot hides at the south end of the vineyard."
+objective = [{ kind = "kill", entry = 103, count = 1, label = "Garrick Padfoot slain" }]
+reward = { xp = { attack = 60, defence = 60 }, items = [6078] }
+
+# --- 11-15. The trades: bars, a blade, herbs, a draught, a craftsman's standing -----------------
+# A short line for the professions. Two roads that meet at Janos' last word: Godric's (smelt bars,
+# hand them in, smith a blade for the watch) and Merissa's (gather herbs, hand them in, brew a
+# draught). No quest here asks for a fight; the chain's fights fill the valley around them.
+
+[[quest]]
+id = "bars"
+title = "Bars for the Armorer"
+giver = 1213
+ender = 1213
+requires = ["scrap"]
+level = 2
+text = """
+Janos hammers out the blades, but anything you wear starts life as a Copper Bar. Mine copper ore (Brother Danil sells a Mining Pick), smelt it at the forge beside Janos' anvil, and bring me four bars.
+
+Bars are counted from your pack and I'll take them off your hands when you hand this in, so don't smith them all away first."""
+progress = "Four Copper Bars. Ore goes in the forge, bars come out."
+complete = "Good, even bars. I'll have these hammered into shield studs by morning. Take this elixir for the trouble; it'll toughen your hide."
+hint = "Mine Copper Veins, smelt the ore at the Forge, then bring four Copper Bars."
+objective = [{ kind = "deliver", item = "copper_bar", count = 4, label = "Copper Bar" }]
+reward = { xp = { blacksmithing = 30 }, items = [5997] }
+
+[[quest]]
+id = "dagger"
+title = "A Blade for the Watch"
+giver = 1213
+ender = 823
+requires = ["bars"]
+level = 2
+text = """
+Deputy Willem has been after me for a spare blade for the gate watch. I haven't the hands for it, and you have the pattern: Janos wrote down the Copper Dagger for you.
+
+Press K at the anvil, pick the dagger and hammer one out. Then show it to Willem; he's by the gate."""
+progress = "A Copper Dagger, from your own hands. The anvil is by Janos."
+complete = "Plain, but it holds an edge. That's more than I can say for the watch's old knives. Take this elixir; the gate could use a stronger arm."
+hint = "Press K beside the Anvil and craft a Copper Dagger (two Copper Bars)."
+objective = [{ kind = "craft", recipe = "copper_dagger", count = 1, label = "Copper Dagger forged" }]
+reward = { xp = { blacksmithing = 50 }, items = [2454] }
+
+[[quest]]
+id = "herbs"
+title = "Herbs for Merissa"
+giver = 11940
+ender = 11940
+requires = ["pelts"]
+level = 2
+text = """
+The brothers keep running out of tonic, and I keep running out of leaves. Peacebloom and Silverleaf grow wild in the meadows and along the roads; you need no tools for them, just a steady hand and a moment.
+
+Bring me three Peacebloom and two Silverleaf. I'll take them off you when you hand this in, so brew nothing with them first."""
+progress = "Three Peacebloom and two Silverleaf. The meadows are full of them."
+complete = "Fresh, and not a bruise on them. These will stretch a long way. I'll want to see what you can do with some of your own, though."
+hint = "Click Peacebloom and Silverleaf plants along the roads to gather them."
+objective = [
+    { kind = "deliver", item = "peacebloom", count = 3, label = "Peacebloom" },
+    { kind = "deliver", item = "silverleaf", count = 2, label = "Silverleaf" },
+]
+reward = { xp = { herbalism = 30 } }
+
+[[quest]]
+id = "draught"
+title = "The Healer's Draught"
+giver = 11940
+ender = 11940
+requires = ["herbs"]
+level = 2
+text = """
+Now brew it yourself. Press K anywhere to open the crafting panel; Minor Healing Potion needs a Peacebloom, a Silverleaf and an Empty Vial. Brother Danil sells vials, five for a few coppers.
+
+Brew two. The first will teach you more than I can."""
+progress = "Two Minor Healing Potions, brewed by your own hand."
+complete = "Cloudy, but they'll mend a wound. A second and a third batch will come out clearer. Keep this one for the road."
+hint = "Press K, pick Minor Healing Potion, and brew it twice (Empty Vials from Brother Danil)."
+objective = [{ kind = "craft", recipe = "minor_healing_potion", count = 2, label = "Minor Healing Potion brewed" }]
+reward = { xp = { alchemy = 40 }, items = [118] }
+
+[[quest]]
+id = "craftsman"
+title = "A Craftsman's Standing"
+giver = 78
+ender = 78
+requires = ["dagger", "draught"]
+level = 3
+text = """
+Godric says you pressed a decent dagger, and Merissa swears by your brewing. One piece and one batch don't make a trade, though.
+
+Keep at the anvil until your Blacksmithing reaches level 5, and brew until your Alchemy does the same. Your skills are listed on the left."""
+progress = "Not yet. Blacksmithing 5 and Alchemy 5. The anvil and the cauldron keep no secrets."
+complete = "That's steady work. A hero who can mend their own gear and mix their own tonic will go a long way past this valley."
+hint = "Smith pieces at the Anvil and brew potions or elixirs to raise both skills."
+objective = [
+    { kind = "level", skill = "blacksmithing", level = 5 },
+    { kind = "level", skill = "alchemy", level = 5 },
+]
+reward = { xp = { mining = 30, herbalism = 30 } }
+
+# ===============================================================================================
+# Northshire Valley Expanded Quests & Capstone (vanilla valley quests)
+# ===============================================================================================
+
+[[greeting]]
+entry = 9296
+text = "My poor vineyard... those red-masked thugs drove everyone out before the harvest was in."
+
+[[greeting]]
+entry = 152
+text = "The Light keeps Northshire, and good supplies keep the watch. What can I help you with?"
+
+# --- 12-15. Northern woods and Echo Ridge ------------------------------------------------------
+
+[[quest]]
+id = "wolves_border"
+title = "Wolves Across the Border"
+giver = 196
+ender = 196
+requires = ["pelts"]
+level = 2
+text = """
+The pelts are drying nicely, but the abbey watch still has mouths to feed. The wolves have been swarming over the ridge since the orcs pushed them out of the mountains.
+
+Bring me eight cuts of tough wolf meat—either Young Wolves or Timber Wolves will do—and I'll make sure the kitchen puts them to good use."""
+progress = "Eight cuts of tough wolf meat. Keep hunting along the treeline."
+complete = "Good, solid meat. The abbey cooks will turn this into stew before sundown. You've earned your keep, recruit."
+hint = "Young Wolves and Timber Wolves roam the woods around Northshire Abbey."
+objective = [{ kind = "collect", item = "Tough Wolf Meat", count = 8, from = [299, 69], chance = 0.55 }]
+reward = { xp = { attack = 60, strength = 60 } }
+
+[[quest]]
+id = "kobold_cleanup"
+title = "Kobold Camp Cleanup"
+giver = 197
+ender = 197
+requires = ["scrap"]
+level = 2
+text = """
+You did Janos a good turn collecting that scrap, but the Kobold Vermin are still creeping closer to the abbey walls. Leave them alone and they'll be chewing through our stores by week's end.
+
+Head north into the woods and drive out twelve Kobold Vermin. Make sure they know this valley belongs to Stormwind."""
+progress = "The vermin are still skulking north of the abbey. Twelve of them, recruit."
+complete = "That clears the northern woods, for now. Here—a pair of tarnished chain bracers from the armory. Heavier than wolfskin, and they'll hold up better against kobold picks."
+hint = "Kobold Vermin camp in the woods north and north-east of the abbey."
+objective = [{ kind = "kill", entry = 6, count = 12, label = "Kobold Vermin slain" }]
+reward = { xp = { attack = 70, defence = 70 }, items = [2384] }
+
+[[quest]]
+id = "investigate_echo"
+title = "Investigate Echo Ridge"
+giver = 197
+ender = 197
+requires = ["kobolds", "kobold_cleanup"]
+level = 4
+text = """
+My scouts report that the kobolds are still pouring out of Echo Ridge Mine faster than we can turn them back. We need to know how deep they've dug.
+
+Go back to the mine approaches and take ten mining candles from the Kobold Workers. Fresh tallow will tell us how many shifts they're running."""
+progress = "Ten kobold mining candles from the workers at Echo Ridge."
+complete = "Half-burned and still warm—they're digging round the clock. Take these chain gloves; you'll need the grip for what's waiting at the mine mouth."
+hint = "Kobold Workers gather along the hills leading to Echo Ridge Mine."
+objective = [{ kind = "collect", item = "Kobold Mining Candle", count = 10, from = [257], chance = 0.55 }]
+reward = { xp = { strength = 90, defence = 110 }, items = [2385] }
+
+[[quest]]
+id = "skirmish_echo"
+title = "Skirmish at Echo Ridge"
+giver = 197
+ender = 197
+requires = ["investigate_echo"]
+level = 4
+text = """
+It's worse than I feared. The Kobold Laborers have moved up from the deeper shafts to hold the mouth of Echo Ridge Mine, with workers hauling ore behind them.
+
+Push into their camp, clear twelve Kobold Workers, and cut down four Kobold Laborers at the mine mouth before they undermine the whole ridge."""
+progress = "Echo Ridge is still overrun. Twelve Kobold Workers and four Kobold Laborers, recruit."
+complete = "Well fought! With their work crews broken, the abbey's northern flank can finally breathe. Take these chain leggings—you've earned real soldier's mail."
+hint = "Kobold Workers and Kobold Laborers hold the approaches and mouth of Echo Ridge Mine, far north-east of the abbey."
+objective = [
+    { kind = "kill", entry = 257, count = 12, label = "Kobold Worker slain" },
+    { kind = "kill", entry = 80, count = 4, label = "Kobold Laborer slain" },
+]
+reward = { xp = { attack = 100, strength = 100, defence = 100 }, items = [2381] }
+
+# --- 16-20. Brotherhood of Thieves and Milly's Vineyard ----------------------------------------
+
+[[quest]]
+id = "brotherhood"
+title = "Brotherhood of Thieves"
+giver = 823
+ender = 823
+requires = ["padfoot"]
+level = 4
+text = """
+You took the fight to the vineyard, and I'm glad for it—but the Defias Brotherhood is bigger than one raid. Stormwind won't send reinforcements on my word alone.
+
+Bring me twelve Red Burlap Bandanas off the Defias Thugs across the river. A dozen red masks on my desk will make the Marshal—and Stormwind—take notice."""
+progress = "Twelve Red Burlap Bandanas from the Defias Thugs in the vineyard."
+complete = "Twelve red masks... Stormwind can't shrug that off. Here, take these chain boots from the watch stores—good iron treads for muddy vineyard rows."
+hint = "Defias Thugs wear red bandanas across the river in Northshire Vineyards."
+objective = [{ kind = "collect", item = "Red Burlap Bandana", count = 12, from = [38], chance = 0.55 }]
+reward = { xp = { attack = 110, strength = 90, defence = 120 }, items = [2383] }
+
+[[quest]]
+id = "milly_osworth"
+title = "Milly Osworth"
+giver = 823
+ender = 9296
+requires = ["brotherhood"]
+level = 4
+text = """
+One more thing while you're dealing with those thugs. Milly Osworth tends the abbey's vineyards, and she's beside herself over the grape harvest.
+
+She's waiting just behind the abbey wall to the south-east. Go speak with her and see what can still be saved."""
+progress = ""
+complete = "Oh, thank the Light Deputy Willem sent someone with a sword! Those brigands chased my workers out right in the middle of picking."
+hint = "Milly Osworth stands outside the south-east wall of Northshire Abbey."
+objective = []
+reward = { xp = { defence = 50 } }
+
+[[quest]]
+id = "millys_harvest"
+title = "Milly's Harvest"
+giver = 9296
+ender = 9296
+requires = ["milly_osworth"]
+level = 4
+text = """
+The Defias thugs haven't just camped in my vineyards—they've been hauling off my crates of harvested grapes! If they torch or steal the rest, the abbey will have nothing to press this autumn.
+
+Please, head into the vineyard and take back ten crates of my harvest from those Defias Thugs."""
+progress = "Have you recovered ten crates of my grape harvest from the Defias?"
+complete = "Ten whole crates, barely bruised! You've saved the abbey's vintage—and my livelihood. Thank you from the bottom of my heart."
+hint = "Fight Defias Thugs in Northshire Vineyards to recover Milly's Harvest crates."
+objective = [{ kind = "collect", item = "Milly's Harvest", count = 10, from = [38], chance = 0.55 }]
+reward = { xp = { attack = 100, defence = 130 } }
+
+[[quest]]
+id = "grape_manifest"
+title = "Grape Manifest"
+giver = 9296
+ender = 152
+requires = ["millys_harvest"]
+level = 4
+text = """
+Now that the harvest is safe, Brother Danil needs my tally for the abbey's stores before he closes the autumn ledgers.
+
+Take this grape manifest over to Brother Danil beside the forge. He'll see you rewarded properly."""
+progress = ""
+complete = "Milly's full harvest, accounted for down to the last crate! That's the best news Northshire has had all week. Take this chain belt from the abbey's stores with our thanks."
+hint = "Brother Danil stands outdoors beside the abbey smithy."
+objective = []
+reward = { xp = { strength = 60 }, items = [2380] }
+
+[[quest]]
+id = "abbey_supplies"
+title = "Stolen Abbey Supplies"
+giver = 152
+ender = 152
+requires = ["grape_manifest"]
+level = 5
+text = """
+Milly's grapes are accounted for, thank the Light—but the Defias weren't content with her vineyard. They raided my supply cart along the southern lane and carried off ten crates of abbey provisions.
+
+Head back into the vineyard and reclaim ten Abbey Supply Crates from the Defias Thugs before winter sets in."""
+progress = "Ten Abbey Supply Crates from the Defias Thugs in the vineyard."
+complete = "Every crate back where it belongs! The brothers won't go short this season, thanks to you. Llane Beshere was asking for you—go see him when you're ready."
+hint = "Fight Defias Thugs in Northshire Vineyards to recover Abbey Supply Crates."
+objective = [{ kind = "collect", item = "Abbey Supply Crate", count = 10, from = [38], chance = 0.55 }]
+reward = { xp = { attack = 120, strength = 120, defence = 120 } }
+
+# --- 21-23. Veteran mastery and the capstone bounty --------------------------------------------
+
+[[quest]]
+id = "iron_edge"
+title = "Iron Defence"
+giver = 911
+ender = 911
+requires = ["skirmish_echo", "abbey_supplies"]
+level = 5
+text = """
+You've held Echo Ridge and driven the Defias back across the vineyard, and your strikes are sharp—but a seasoned fighter knows how to weather the hardest blows too.
+
+Hold a Defensive stance and train your Defence to level 18. When your guard is iron, you'll be ready for whatever the Brotherhood throws at you next."""
+progress = "Defence level 18, recruit. Fight Defensive and let your guard harden."
+complete = "Steady feet, unbroken guard—now you fight like a true defender of Stormwind. Put on this chain vest; you've earned every link of it."
+hint = "Set your stance to Defensive and fight foes until your Defence reaches level 18."
+objective = [{ kind = "level", skill = "defence", level = 18 }]
+reward = { xp = { attack = 120, strength = 120 }, items = [2379] }
+
+[[quest]]
+id = "vineyard_purge"
+title = "Shadows at the Shack"
+giver = 823
+ender = 823
+requires = ["iron_edge"]
+level = 5
+text = """
+Bad news from the river watch. The Defias didn't scatter after your first raid—they've pulled back around the old shack at the far end of the vineyard, and they're arming up for another push.
+
+Sweep the vineyard and put down sixteen Defias Thugs. Thin out their perimeter and find out who's rallying them."""
+progress = "Sixteen Defias Thugs around the vineyard. Don't let them dig in."
+complete = "Worse than I thought. One of those thugs talked before he fell—Padfoot didn't stay down. His cutthroats dragged him back to the shack and patched him up, and now he's calling for blood. Catch your breath; I've got one last job for you."
+hint = "Defias Thugs patrol Northshire Vineyards south-east of the abbey."
+objective = [{ kind = "kill", entry = 38, count = 16, label = "Defias Thug slain" }]
+reward = { xp = { attack = 130, strength = 130, defence = 140 } }
+
+[[quest]]
+id = "bounty_padfoot"
+title = "Bounty on Garrick Padfoot"
+giver = 823
+ender = 823
+requires = ["vineyard_purge"]
+level = 5
+text = """
+Garrick Padfoot is a cutthroat who has plagued our farmers for weeks, and he's back at the vineyard shack boasting that Northshire can't kill him.
+
+No more half measures. Go to the south end of the vineyard, end Garrick Padfoot for good, and bring me Garrick's Head to claim the watch's bounty. Make sure your health is full before you pull him—he's the deadliest blade in the valley."""
+progress = "Garrick's Head, recruit. Padfoot hides by the shack at the south end of the vineyard."
+complete = """
+Garrick Padfoot is finished—and this time there's no doubt about it. Without him, the Brotherhood's hold on Northshire Valley is broken for good.
+
+Take this pearl we recovered from his stolen strongbox—every merchant in the abbey will pay handsomely for it. Northshire owes you its peace, hero."""
+hint = "Garrick Padfoot stands by the shack at the far south-east end of Northshire Vineyards."
+objective = [{ kind = "collect", item = "Garrick's Head", count = 1, from = [103], chance = 1.0 }]
+reward = { xp = { attack = 200, strength = 200, defence = 200 }, items = [5498] }

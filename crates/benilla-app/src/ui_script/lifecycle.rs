@@ -326,9 +326,12 @@ pub(super) fn font_found(
 
 /// Whether this run wants the player UI: always outside a capture, and in one only when opted in
 /// ([`crate::run_mode::capture_ui_opted_in`]), since capture baselines test the world render.
+/// A game on top ([`crate::run_offline`]) runs in capture mode for its server-less world and wants
+/// the UI.
 fn ui_wanted(world: &World) -> bool {
     !world.contains_resource::<crate::run_mode::CaptureMode>()
         || crate::run_mode::capture_ui_opted_in()
+        || crate::run_mode::offline_game()
 }
 
 /// The world-entry UI load still owed: armed at `OnEnter(InWorld)`, run by
@@ -337,7 +340,7 @@ fn ui_wanted(world: &World) -> bool {
 /// whole duration. The wait is [`crate::loading_screen::EntryCover`]'s, and the loading
 /// screen does not clear while this exists, so the reveal never precedes the UI.
 #[derive(Resource, Default)]
-pub(crate) struct PendingEntryUiLoad;
+pub struct PendingEntryUiLoad;
 
 /// The glue VM, parked between the world-entry edge and the deferred load, out of every feed's
 /// reach: each feed takes the VM as an `Option` and returns on `None`.
@@ -384,7 +387,7 @@ fn unpark_glue_vm(world: &mut World) {
 /// drains `Connected`, holding the login burst behind it until the load has run, and the `InWorld`
 /// transition that arms the latch and parks the VM runs at the next frame's `StateTransition`; the
 /// `InWorld` term covers that frame.
-pub(crate) fn ingame_ui_up(
+pub fn ingame_ui_up(
     pending: Option<Res<PendingEntryUiLoad>>,
     state: Option<Res<State<crate::client_state::ClientState>>>,
 ) -> bool {

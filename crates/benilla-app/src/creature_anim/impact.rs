@@ -42,12 +42,28 @@ pub(crate) struct SwingImpact {
     pub(crate) pos: Option<Vec3>,
 }
 
+/// A melee swing's impact moment, for a game built on the client ([`crate::host`]): one beside
+/// every [`SwingImpact`], the frame it fires, so the game's own feedback lands with the blow. The
+/// victim's flinch and blood read the impact the next frame (the driver runs ahead of the router).
+/// Registered by the animation plugin; an app that does not register it gets none.
+#[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwingLanded {
+    pub attacker: Entity,
+    pub victim: Option<Entity>,
+    /// The swing's `HitInfo`: `0x2` a flinching hit, `0x80` a critical one.
+    pub hit_info: u32,
+    pub damage: u32,
+    /// A supersede or attack-stop flush: floating text only, no flinch or blood.
+    pub text_only: bool,
+}
+
 /// Where a swing's victim feedback goes: the [`SwingImpact`] its float, blood, sound and flinch
-/// read, and its `UNIT_COMBAT`, queued in the chat drain at once
-/// ([`crate::ui_unit::melee_unit_combat`]).
+/// read, its [`SwingLanded`] for a game on top, and its `UNIT_COMBAT`, queued in the chat drain at
+/// once ([`crate::ui_unit::melee_unit_combat`]).
 #[derive(SystemParam)]
 pub(crate) struct ImpactSinks<'w, 's> {
     out: MessageWriter<'w, SwingImpact>,
+    landed: Option<ResMut<'w, Messages<SwingLanded>>>,
     log: Res<'w, ChatLog>,
     guids: Query<'w, 's, &'static Guid>,
     pub(crate) stores: Query<'w, 's, &'static ObjectStore>,
@@ -61,6 +77,16 @@ impl ImpactSinks<'_, '_> {
             .victim
             .and_then(|v| Some((self.guids.get(v).ok()?.0, self.stores.get(v).ok()?)));
         crate::ui_unit::melee_unit_combat(&self.log, &impact.swing, victim);
+        if let Some(landed) = self.landed.as_deref_mut() {
+            let s = &impact.swing;
+            landed.write(SwingLanded {
+                attacker: s.attacker,
+                victim: s.victim,
+                hit_info: s.hit_info,
+                damage: s.damage,
+                text_only: impact.text_only,
+            });
+        }
         self.out.write(impact);
     }
 }
@@ -259,6 +285,7 @@ mod tests {
         app.init_resource::<ChatLog>();
         app.add_message::<AnimSoundEvent>();
         app.add_message::<SwingImpact>();
+        app.add_message::<SwingLanded>();
         app.add_message::<DefenseAnim>();
         app.add_message::<SwingSlowdown>();
         app.add_systems(Update, route_swing_impacts);
@@ -571,6 +598,99 @@ mod tests {
         assert_eq!(kinds(&app), ["unit combat"], "superseded");
         stop(&mut app, a);
         assert_eq!(kinds(&app), ["unit combat", "unit combat"], "stopped");
+    }
+
+    fn drain_landed(app: &mut App, cursor: &mut MessageCursor<SwingLanded>) -> Vec<SwingLanded> {
+        let msgs = app.world().resource::<Messages<SwingLanded>>();
+        cursor.read(msgs).copied().collect()
+    }
+
+    /// The game's [`SwingLanded`] is written the frame the impact key fires, beside the
+    /// [`SwingImpact`] whose `HitInfo & 0x2` arms the victim's flinch, and only then.
+    #[test]
+    fn swing_landed_is_written_with_the_flinch_trigger() {
+        let mut app = app();
+        let mut impacts = MessageCursor::<SwingImpact>::default();
+        let mut landed = MessageCursor::<SwingLanded>::default();
+        let (a, v) = (unit(&mut app), unit(&mut app));
+        receive(&mut app, swing(a, Some(v), 1));
+        assert!(
+            drain_landed(&mut app, &mut landed).is_empty(),
+            "waits for the key"
+        );
+        tag(&mut app, a, *b"$CAH");
+        let fired = drain(&mut app, &mut impacts);
+        assert_eq!(fired, vec![(0x2, 1, false, None)], "the flinch trigger");
+        assert_eq!(
+            drain_landed(&mut app, &mut landed),
+            vec![SwingLanded {
+                attacker: a,
+                victim: Some(v),
+                hit_info: 0x2,
+                damage: 42,
+                text_only: false,
+            }],
+            "the same frame, one for one",
+        );
+        app.update();
+        assert!(drain_landed(&mut app, &mut landed).is_empty(), "once");
+    }
+
+    /// A flush (stop or supersede) lands as text only, as its impact does; a lootable victim lands
+    /// nothing; and `$CPP` clears `0x2` while leaving other `HitInfo` bits intact.
+    #[test]
+    fn swing_landed_follows_flushes_and_the_lootable_gate() {
+        let mut app = app();
+        let mut landed = MessageCursor::<SwingLanded>::default();
+        let (a, v) = (unit(&mut app), unit(&mut app));
+        receive(&mut app, swing(a, Some(v), 1));
+        stop(&mut app, a);
+        let got = drain_landed(&mut app, &mut landed);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].text_only);
+        // Supersede flush: a second swing before the impact key flushes the first as text only.
+        let mut first = swing(a, Some(v), 1);
+        first.damage = 11;
+        let mut second = swing(a, Some(v), 3);
+        second.damage = 22;
+        second.hit_info = 0x2 | 0x80;
+        receive(&mut app, first);
+        receive(&mut app, second);
+        let got = drain_landed(&mut app, &mut landed);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].damage, 11);
+        assert!(got[0].text_only);
+        // `$CPP` clears bit `0x2` on the held swing while keeping `0x80` (crit).
+        tag(&mut app, a, *b"$CPP");
+        tag(&mut app, a, *b"$CAH");
+        let got = drain_landed(&mut app, &mut landed);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].damage, 22);
+        assert_eq!(got[0].hit_info, 0x80);
+        assert!(!got[0].text_only);
+        // Lootable victim: full impact is gated off.
+        dynamic_flags(&mut app, v, 0x1);
+        receive(&mut app, swing(a, Some(v), 1));
+        tag(&mut app, a, *b"$CAH");
+        assert!(drain_landed(&mut app, &mut landed).is_empty());
+    }
+
+    /// Without the message registered the impact still fires: the hook is the game's to opt in.
+    #[test]
+    fn an_app_without_swing_landed_still_fires_impacts() {
+        let mut app = App::new();
+        app.init_resource::<PendingImpacts>();
+        app.init_resource::<ChatLog>();
+        app.add_message::<AnimSoundEvent>();
+        app.add_message::<SwingImpact>();
+        app.add_message::<DefenseAnim>();
+        app.add_message::<SwingSlowdown>();
+        app.add_systems(Update, route_swing_impacts);
+        let mut cursor = MessageCursor::<SwingImpact>::default();
+        let a = unit(&mut app);
+        receive(&mut app, swing(a, None, 1));
+        tag(&mut app, a, *b"$CAH");
+        assert_eq!(drain(&mut app, &mut cursor), vec![(0x2, 1, false, None)]);
     }
 
     /// An untagged record with no stop waits: there is no timer fallback.

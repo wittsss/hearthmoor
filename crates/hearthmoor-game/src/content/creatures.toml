@@ -1,0 +1,121 @@
+# Creature toughness scaling applied on top of exported VMaNGOS baseline stats.
+# When a creature spawns at `level` with tier `normal` or `boss`:
+#   hp     = base_hp     * level_row.hp     * tier.hp
+#   damage = base_damage * level_row.damage * tier.damage
+#
+# A creature is `boss` when its VMaNGOS `rank > 0` (elite/rare/boss) or it is a unique
+# single-spawn named creature in the zone (unless overridden by `[[tier_override]]`),
+# and `normal` otherwise. Level rows are sorted by `level`; levels above the highest row
+# use the highest row's multipliers.
+
+[tier.normal]
+hp = 1.0
+damage = 1.0
+
+[tier.boss]
+hp = 3.6
+damage = 0.50
+
+[[level]]
+level = 1
+hp = 1.30
+damage = 0.92
+
+[[level]]
+level = 2
+hp = 1.95
+damage = 1.08
+
+[[level]]
+level = 3
+hp = 3.2
+damage = 1.15
+
+[[level]]
+level = 4
+hp = 3.8
+damage = 1.22
+
+[[level]]
+level = 5
+hp = 3.8
+damage = 1.22
+
+# Per-creature overrides, on top of the tier and level rows. An override applies to every spawn of
+# `entry` once its `when_quest` is taken (always, with none); a creature standing whole when that
+# happens picks it up at once. An entry may have one per quest; the first listed whose quest is
+# taken wins, so the override of the later quest comes first. Keys, all but `entry` optional:
+#   tier, hp_mult, damage_mult, attack_speed_mult   replace the tier / multiply HP, swing, swing rate
+#   drops   items on top of the loot table, each rolled on its own at its `chance` (0-1, 1 when
+#           left out): `drops = [{ item = 1917, chance = 0.8 }, { item = 2961, chance = 0.3 }]`
+#   [[creature_override.phase]]  below_hp (share of max HP, once per fight), then any of
+#                                say, call = { entry, count }, attack_speed_mult (an enrage)
+#   [creature_override.strike]   a telegraphed heavy blow: every_s between one landing and the next
+#                                wind-up, first_s before the first, windup_s of wind-up (the target
+#                                frame shows a bar and `say` is told), damage_mult times a swing;
+#                                Dazed as it lands the foe stumbles: stumble_mult of that, say
+#                                `stumble_say`, and the hero gets an Opening
+#   [[creature_override.bandage]]  below_hp (share of max HP, once per row per fight): the foe
+#                                stops swinging and heals `heal` (share of max HP) over `over_s`;
+#                                damage does not stop it; it begins by clearing any bleed on the
+#                                foe, and a bleed laid on it while it binds does (fail_say)
+#
+# Garrick Padfoot, back at the vineyard shack with his crew for `bounty_padfoot`: the capstone is
+# an elite fight. The earlier `padfoot` quest meets him as the plain boss. His own drops are
+# vanilla uncommons exported for him through `scripts/zones.psd1`: a Jeweled Dagger (80%), and
+# Burnt Leather Vest and Breeches (30% each, rolled apart), the two pieces of the set in
+# `content/sets.toml`.
+[[creature_override]]
+entry = 103
+when_quest = "bounty_padfoot"
+tier = "boss"
+hp_mult = 10.0
+damage_mult = 0.8
+drops = [
+    { item = 1917, chance = 0.8 }, # Jeweled Dagger
+    { item = 2961, chance = 0.3 }, # Burnt Leather Vest
+    { item = 2962, chance = 0.3 }, # Burnt Leather Breeches
+]
+
+[creature_override.strike]
+name = "Heavy strike"
+every_s = 15.0
+first_s = 10.0
+windup_s = 2.0
+damage_mult = 8.0
+stumble_mult = 0.5
+say = "Garrick Padfoot draws back his blade!"
+stumble_say = "Garrick Padfoot stumbles, his blow gone wide!"
+
+[[creature_override.bandage]]
+below_hp = 0.5
+heal = 0.25
+over_s = 3.0
+say = "Garrick Padfoot stops to bandage his wounds."
+fail_say = "Garrick Padfoot's bandage soaks through!"
+
+[[creature_override.bandage]]
+below_hp = 0.25
+heal = 0.25
+over_s = 3.0
+say = "Garrick Padfoot binds his wounds once more."
+fail_say = "Garrick Padfoot's bandage soaks through!"
+
+[[creature_override.phase]]
+below_hp = 0.5
+say = "Garrick Padfoot bellows: \"Get over here, lads!\""
+call = { entry = 38, count = 2 }
+
+[[creature_override.phase]]
+below_hp = 0.25
+say = "Garrick Padfoot flies into a rage!"
+attack_speed_mult = 1.3
+
+# The plain boss of `padfoot` ("The Man Behind the Mask"): Garrick keeps the tier's stats exactly as
+# they are and may let fall a Jeweled Dagger, 15%. An override only for its `drops`, so it is no
+# elite (no phases, no elite fight in the log). Listed after the elite: once `bounty_padfoot` is
+# taken the elite above is the one that applies, with its own, better chance at the same dagger.
+[[creature_override]]
+entry = 103
+when_quest = "padfoot"
+drops = [{ item = 1917, chance = 0.15 }] # Jeweled Dagger

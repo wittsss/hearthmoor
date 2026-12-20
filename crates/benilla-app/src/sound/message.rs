@@ -29,7 +29,7 @@ use super::{AudioListener, SoundConfig, SoundOutput};
 /// Shared through `&self`, as [`crate::ui_chat::ChatLog`] is: a call the host applies inside a
 /// system's Lua sounds its refusal while that system sounds its own lines, in one order.
 #[derive(Resource, Default)]
-pub(crate) struct MessageSounds(std::sync::Mutex<SoundQueue>);
+pub struct MessageSounds(std::sync::Mutex<SoundQueue>);
 
 /// What [`MessageSounds`] holds.
 #[derive(Default)]
@@ -58,7 +58,7 @@ impl MessageSounds {
     }
 
     /// Queue a named cue with no message behind it.
-    pub(crate) fn push_cue(&self, name: &'static str) {
+    pub fn push_cue(&self, name: &'static str) {
         self.q().cues.push(name);
     }
 

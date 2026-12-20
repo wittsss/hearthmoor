@@ -11,7 +11,7 @@ use bevy::prelude::*;
 /// Something other than the player authors the camera and the avatar this run. Only the capture
 /// harness inserts it; the type lives here because non-dev run conditions name it.
 #[derive(Resource)]
-pub(crate) struct CaptureMode;
+pub struct CaptureMode;
 
 /// The rig's derived character name when `$WOW_RIG` names a body, inserted by
 /// `capture::ProbeRigPlugin`. While present the roster ignores `$WOW_CHAR`: the rig may have to
@@ -23,6 +23,15 @@ pub(crate) struct RigCharacter(pub(crate) String);
 /// the net thread starts, the window size, and whether clutter and anim-LOD randomness is pinned.
 pub(crate) fn scenario_active() -> bool {
     std::env::var("WOW_CAPTURE").is_ok()
+}
+
+/// Set by [`crate::run_offline`] before the app builds: a game on top of the client, with no server.
+pub(crate) static OFFLINE_GAME: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Is this run a game on top of the client, with no server ([`crate::run_offline`])?
+pub(crate) fn offline_game() -> bool {
+    OFFLINE_GAME.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Is the player UI opted into this capture? Forwards [`crate::capture::ui_opted_in`] for readers

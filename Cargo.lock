@@ -3780,6 +3780,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "hearthmoor"
+version = "0.3.1"
+dependencies = [
+ "benilla-app",
+ "benilla-buildstamp",
+ "hearthmoor-game",
+]
+
+[[package]]
+name = "hearthmoor-game"
+version = "0.3.1"
+dependencies = [
+ "benilla-app",
+ "benilla-formats",
+ "benilla-protocol",
+ "benilla-world",
+ "bevy",
+ "image",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

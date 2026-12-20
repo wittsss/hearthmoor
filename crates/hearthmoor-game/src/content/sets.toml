@@ -1,0 +1,32 @@
+# Hearthmoor's item sets: gear that is worth more worn together. A set is Hearthmoor's own, not a
+# row of the client's `ItemSet.dbc`: its pieces are `item_template` entries, and its bonuses are
+# data here that depend on the hero's active kit (the same set helps a Warrior and a Rogue
+# differently). A bonus is on while at least `pieces` of the set are worn and whole (an item at
+# 0 durability gives nothing), and goes off with the kit.
+#
+# A bonus may only make a pressed ability or the kit's resource better; nothing here fires a
+# thing on its own, so the effect kinds below are all there is:
+#   cost_cut   { ability, amount }               the ability costs `amount` less of its kit's resource
+#   damage_vs  { ability, effect, mult }         the ability hits a target with `effect` `mult` times as hard
+#
+#   [[set]]            key, name, pieces = [item entries]
+#   [[set.bonus]]      kit, pieces (how many must be worn), effects = [...]
+# The bonus text on the item tooltip and in the chronicle is made from the effects.
+
+[[set]]
+key = "padfoots_burnt_leathers"
+name = "Padfoot's Burnt Leathers"
+pieces = [2961, 2962] # Burnt Leather Vest, Burnt Leather Breeches
+
+[[set.bonus]]
+kit = "warrior"
+pieces = 2
+effects = [
+    { kind = "cost_cut", ability = "heroic_strike", amount = 3.0 },
+    { kind = "damage_vs", ability = "heroic_strike", effect = "dazed", mult = 1.1 },
+]
+
+[[set.bonus]]
+kit = "rogue"
+pieces = 2
+effects = [{ kind = "cost_cut", ability = "sinister_strike", amount = 5.0 }]
