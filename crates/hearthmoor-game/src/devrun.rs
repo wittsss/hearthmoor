@@ -1155,6 +1155,11 @@ fn show_set_tip(
     }
 }
 
+/// Clicks Okay on the stock "binds when equipped" question, as a player would.
+const CONFIRM_BIND: &str = "for i = 1, 4 do local f = getglobal(\"StaticPopup\" .. i) \
+    if f and f:IsShown() and (f.which == \"AUTOEQUIP_BIND\" or f.which == \"EQUIP_BIND\") then \
+    StaticPopup_OnClick(f, 1) end end";
+
 /// The bot wears what it is given, as a player would: each new piece in the pack is right-clicked
 /// through the stock bag's own call, and the bags and character window are pictured open. A piece
 /// once worn is not put back on when a newer one sends it to the pack.
@@ -1168,7 +1173,9 @@ fn wear_rewards(
     mut seen: Local<u32>,
     mut wait: Local<Option<(f32, u32)>>,
     mut known: Local<std::collections::HashSet<u32>>,
+    mut tried: Local<std::collections::HashMap<u32, (u8, f32)>>,
     mut later: Local<Vec<(f32, String)>>,
+    mut held: Local<bool>,
 ) {
     let now = real.elapsed_secs();
     // The clicks wait for the client to have the new item in its bag, as a player's would.
@@ -1179,7 +1186,8 @@ fn wear_rewards(
         }
         !due
     });
-    if *seen == b.rev {
+    // A piece held back by the spacing below is looked at again, bag change or none.
+    if *seen == b.rev && !*held {
         // Close the windows a little after they were pictured.
         if let Some((t, rev)) = *wait {
             if now >= t {
@@ -1193,12 +1201,15 @@ fn wear_rewards(
         return;
     }
     *seen = b.rev;
+    *held = false;
     known.extend(
         b.inv
             .items()
             .filter(|(slot, _)| *slot < super::inventory::EQUIP_END)
             .map(|(_, s)| s.entry),
     );
+    // A piece that took is no failure: only tries that left it in the pack count.
+    tried.retain(|entry, _| !b.inv.equipped().any(|(_, s)| s.entry == *entry));
     let wearable: Vec<u8> = b
         .inv
         .items()
@@ -1213,7 +1224,17 @@ fn wear_rewards(
                 // A set piece is worn when it beats what is on or completes the set, whenever
                 // that becomes so (its partner may drop later); anything else once, as it came.
                 && match super::sets::bot_wants(super::sets::book(), s.entry, &b.inv, &zone) {
-                    Some(wants) => wants,
+                    // One click at a time (a second before the first lands would put the old
+                    // piece back on), and five tries at most, should the stock bag keep refusing.
+                    Some(wants) => {
+                        let (n, last) = tried.entry(s.entry).or_insert((0, f32::MIN));
+                        let go = wants && *n < 5 && now - *last >= 6.0;
+                        *held |= wants && *n < 5 && !go;
+                        if go {
+                            (*n, *last) = (*n + 1, now);
+                        }
+                        go
+                    }
                     None => known.insert(s.entry),
                 }
         })
@@ -1230,6 +1251,14 @@ fn wear_rewards(
         let n = slot - super::inventory::PACK_FIRST + 1;
         info!("bot: wearing the piece in backpack slot {n}");
         later.push((now + 1.2, format!("UseContainerItem(0, {n})")));
+        // Binds when equipped: the stock bag asks first, and the bot answers Okay as a player would.
+        if b.inv
+            .get(slot)
+            .and_then(|st| zone.item(st.entry))
+            .is_some_and(|d| d.bonding == 2)
+        {
+            later.push((now + 1.8, CONFIRM_BIND.to_string()));
+        }
     }
     shots.ask(now, 2.2, &format!("worn_r{}", b.rev));
     *wait = Some((now + 3.0, b.rev));

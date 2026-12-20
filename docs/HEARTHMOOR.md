@@ -229,8 +229,10 @@ touches logs `hearthmoor: set bonus: Heroic Strike costs 25 rage (base 28)` and
 `... hit x1.10 harder, <damage> damage (x1.65 in all)`.
 
 The quest bot wears a set piece from its pack when it beats what is worn in the slot or completes
-the set (the other pieces are worn or carried), rechecked whenever the pack changes; any other new
-piece it wears once, as before. The rules are checked by the tests (`sets.rs`) and, against the
+the set (the other pieces are worn or carried), rechecked whenever the pack changes (one click at a
+time, five tries at most); any other new piece it wears once, as before. Burnt Leather pieces bind
+when equipped, so the stock bag asks first, and the bot clicks Okay on that question as a player
+would. A reward worn over a set piece takes the set off for a moment: the bot puts the piece back. The rules are checked by the tests (`sets.rs`) and, against the
 zone file, at start-up (`item sets:` warnings).
 
 ### Using items
