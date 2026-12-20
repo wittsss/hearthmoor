@@ -444,6 +444,20 @@ pub(super) struct Bot {
     done_at: Option<f32>,
     /// When the open loot window was first seen.
     loot_window: Option<f32>,
+    /// The corpse the bot last walked to loot, to detect loot left behind on a full pack.
+    loot_target: Option<Entity>,
+    /// The corpse just released from the loot window, checked next frame for leftover items.
+    loot_check: Option<Entity>,
+    /// Corpses that could not be emptied due to a full pack, skipped until the game second.
+    skip_corpses: Vec<(Entity, f32)>,
+    /// Pack space was refused (loot left on a corpse or quest hand-in blocked): make room.
+    need_room: bool,
+    /// Game second when the bot asked the open vendor to sell, to avoid double-sending sells.
+    sell_asked: Option<f32>,
+    /// Vendor trips started to free pack space during the run.
+    make_room_trips: u32,
+    /// Total vendor sell errands started during the run (including spare-selling trips).
+    vendor_sell_trips: u32,
     /// Asked the open vendor for repairs already.
     repair_asked: bool,
     /// A log line once per decision, not per frame.
@@ -559,6 +573,17 @@ impl Bot {
             info!("bot: {what}");
             self.said = what;
         }
+    }
+
+    fn is_corpse_skipped(&self, e: Entity, now: f32) -> bool {
+        self.skip_corpses
+            .iter()
+            .any(|(s, until)| *s == e && *until > now)
+    }
+
+    fn note_room_made(&mut self) {
+        self.need_room = false;
+        self.skip_corpses.clear();
     }
 }
 
@@ -1180,8 +1205,23 @@ fn loot_window(
         }
         requests.0.push(ClientCommand::LootRelease { guid: 0 });
         bot.loot_window = None;
+        bot.loot_check = bot.loot_target.take();
     }
     true
+}
+
+/// Checks whether the corpse just released from the loot window still carries unlootable items
+/// (pack full). When it does, skips that corpse and marks `bot.need_room` so the bot goes to a
+/// vendor instead of re-opening the corpse every second.
+fn check_loot_leftover(bot: &mut Bot, corpses: &Corpses, game_now: f32) {
+    bot.skip_corpses.retain(|(_, until)| *until > game_now);
+    if let Some(e) = bot.loot_check.take() {
+        if corpses.get(e).is_ok() {
+            bot.skip_corpses.push((e, game_now + SKIP_CORPSE_S));
+            bot.need_room = true;
+            info!("bot: loot refused for pack space; will make room");
+        }
+    }
 }
 
 /// Movement, talk, combat stance, afflictions, landed abilities and consumables read by
@@ -1286,11 +1326,38 @@ fn try_drink_elixir(
     true
 }
 
-/// Carried items the quest bot may sell at a vendor: grey junk, non-potion food/drink, and
-/// white armor/one-handers already outclassed by what the hero wears. Tools, trade goods,
-/// potions/elixirs, and unequipped upgrades are kept.
+/// Empty slots currently free in the 16-slot backpack.
+fn free_pack_slots(inv: &Inventory) -> usize {
+    (PACK_FIRST..SLOTS as u8)
+        .filter(|s| inv.get(*s).is_none())
+        .count()
+}
+
+/// Whether `d` is non-tool armor or a one-handed weapon already outclassed by what the hero wears.
+fn is_outclassed_gear(inv: &Inventory, zone: &Zone, d: &super::data::ItemDef) -> bool {
+    if d.inventory_type == 0 || (d.class == 2 && (d.subclass == 14 || d.inventory_type == 17)) {
+        return false;
+    }
+    let slots = super::inventory::slots_for(d.inventory_type);
+    !slots.is_empty()
+        && slots.iter().all(|&eq| {
+            inv.get(eq)
+                .and_then(|w| zone.item(w.entry))
+                .is_some_and(|w| match d.class {
+                    4 => w.armor >= d.armor,
+                    2 => w.dmg_min + w.dmg_max >= d.dmg_min + d.dmg_max,
+                    _ => false,
+                })
+        })
+}
+
+/// Carried items the bot may always sell at a vendor: grey junk, non-potion food/drink,
+/// unusable pouches, non-recipe white trade goods, and white armor/one-handers already outclassed
+/// by what the hero wears. Tools, recipe trade goods, potions/elixirs, and unequipped upgrades
+/// are kept.
 fn sellable_junk(inv: &Inventory, zone: &Zone) -> Vec<u64> {
     let consumables = super::consume::book();
+    let recipes = craft::book();
     inv.items()
         .filter(|(slot, st)| {
             if *slot < PACK_FIRST {
@@ -1311,23 +1378,15 @@ fn sellable_junk(inv: &Inventory, zone: &Zone) -> Vec<u64> {
             if d.class == 0 && consumables.by_client_item(d.entry).is_none() {
                 return true;
             }
-            // Obsolete non-tool armor or one-handed weapon already outclassed by worn gear.
-            if d.inventory_type == 0
-                || (d.class == 2 && (d.subclass == 14 || d.inventory_type == 17))
-            {
-                return false;
+            // Containers (pouches) cannot be equipped beyond the 16-slot backpack.
+            if d.class == 1 {
+                return true;
             }
-            let slots = super::inventory::slots_for(d.inventory_type);
-            !slots.is_empty()
-                && slots.iter().all(|&eq| {
-                    inv.get(eq)
-                        .and_then(|w| zone.item(w.entry))
-                        .is_some_and(|w| match d.class {
-                            4 => w.armor >= d.armor,
-                            2 => w.dmg_min + w.dmg_max >= d.dmg_min + d.dmg_max,
-                            _ => false,
-                        })
-                })
+            // White trade goods that no recipe uses (e.g. Rough Stone, Iron Ore, Clam Meat).
+            if d.class == 7 && !recipes.item_map.values().any(|&e| e == d.entry) {
+                return true;
+            }
+            is_outclassed_gear(inv, zone, d)
         })
         .map(|(_, st)| st.guid)
         .collect()
@@ -1366,9 +1425,11 @@ fn autoquest(
             bot.done_at = Some(now);
             info!("bot: every quest is done");
             info!(
-                "bot: purse {}, pack {} stacks",
+                "bot: purse {}, pack {} stacks, make-room trips {} (vendor sells {})",
                 super::loot::coins(purse.money),
-                purse.inv.items().count()
+                purse.inv.items().count(),
+                bot.make_room_trips,
+                bot.vendor_sell_trips
             );
             shots.ask(now, 1.5, "done");
             if env_on("HEARTHMOOR_EXIT_WHEN_DONE") {
@@ -1426,6 +1487,7 @@ fn autoquest(
                     .quest(id)
                     .map_or(0, |q| q.reward.items.len() as u32);
                 if wants > quests.pack_room {
+                    bot.need_room = true;
                     Action::Close
                 } else {
                     shots.ask(now, 0.0, "complete");
@@ -1704,13 +1766,39 @@ fn autoquest(
     if looting.walk_to.is_some() {
         return;
     }
+    check_loot_leftover(&mut bot, &corpses, game_now);
 
-    // A pack nearly full goes to the nearest vendor: sell every grey item, plus obsolete
-    // replaced white gear and non-potion food so longer quest chains never deadlock on a full bag.
-    let free = (PACK_FIRST..SLOTS as u8)
-        .filter(|s| purse.inv.get(*s).is_none())
-        .count();
-    let junk = sellable_junk(&purse.inv, &zone);
+    // A pack nearly full or blocked on space goes to the nearest vendor: sell junk (grey items,
+    // food/drink, pouches, non-recipe trade goods, obsolete gear) and, when still tight, surplus
+    // trade goods/consumables beyond what open quests, repairs and kept potions need.
+    let free = free_pack_slots(&purse.inv);
+    let ready_needs_room = quests
+        .active()
+        .any(|q| quests.ready(q, &skills) && q.reward.items.len() as u32 > quests.pack_room);
+    let need_room = free == 0 || bot.need_room || ready_needs_room;
+    let no_worn = std::collections::HashSet::new();
+    let to_sell = if need_room {
+        make_room_sales(&MakeRoomCx {
+            inv: &purse.inv,
+            zone: &zone,
+            quests: &quests,
+            skills: &skills,
+            tables: tables.as_deref(),
+            known: None,
+            crafted: &[],
+            worn_ever: &no_worn,
+            urgent: true,
+        })
+    } else {
+        sellable_junk(&purse.inv, &zone)
+            .into_iter()
+            .filter_map(|g| {
+                let (_, st) = purse.inv.items().find(|(_, s)| s.guid == g)?;
+                let d = zone.item(st.entry)?;
+                Some((g, 0u8, d.sell_price.saturating_mul(st.count)))
+            })
+            .collect()
+    };
     // Worn gear half gone (or broken) wants an armorer.
     let worn_out = purse.inv.equipped().any(|(_, st)| {
         zone.item(st.entry)
@@ -1718,6 +1806,7 @@ fn autoquest(
     });
     if !shop.is_open() {
         bot.repair_asked = false;
+        bot.sell_asked = None;
     }
     // What mending everything worn or carried costs now.
     let bill: u32 = super::durability::to_mend(&purse.inv, 0)
@@ -1726,25 +1815,41 @@ fn autoquest(
         .sum();
     // A repair trip needs the purse to cover the bill, or junk to sell for it; a vendor refuses
     // a bill the purse cannot pay, so a broke hero would walk back and forth for nothing.
-    let repair_trip = wants_repair_trip(worn_out, bill, purse.money, !junk.is_empty());
+    let repair_trip = wants_repair_trip(worn_out, bill, purse.money, !to_sell.is_empty());
     if shop.is_open() {
         // Opening: the stock goes out next frame.
         if shop.guid().is_none() {
             return;
         }
-        // Junk first, so the bill is paid from what it fetches.
-        if !junk.is_empty() {
-            bot.say(format!("sells {} junk", junk.len()));
+        // Junk / surplus first, so room is made and the bill is paid from what it fetches.
+        if bot.sell_asked.is_none() && !to_sell.is_empty() {
+            if free <= BOT_SELL_AT || need_room {
+                bot.make_room_trips += 1;
+                bot.vendor_sell_trips += 1;
+                info!(
+                    "bot: make-room trip #{} completed (free_slots={free}, selling {})",
+                    bot.make_room_trips,
+                    to_sell.len()
+                );
+            }
+            bot.say(format!("sells {} junk", to_sell.len()));
             if let Some(vendor) = shop.guid() {
-                for g in junk {
+                for &(g, count, _) in &to_sell {
                     sales.0.push(ClientCommand::SellItem {
                         vendor,
                         item_guid: g,
-                        count: 0,
+                        count,
                     });
                 }
             }
+            bot.sell_asked = Some(game_now);
             return;
+        }
+        if let Some(at) = bot.sell_asked {
+            if game_now - at < 0.5 {
+                return;
+            }
+            bot.note_room_made();
         }
         let repairs = shop
             .npc()
@@ -1773,7 +1878,7 @@ fn autoquest(
             }
             return;
         }
-    } else if (free <= BOT_SELL_AT && !junk.is_empty()) || repair_trip {
+    } else if ((free <= BOT_SELL_AT || need_room) && !to_sell.is_empty()) || repair_trip {
         let vendor = npcs
             .iter()
             .filter(|(_, n, _)| {
@@ -1795,10 +1900,12 @@ fn autoquest(
     }
     let corpse = corpses
         .iter()
+        .filter(|(e, _)| !bot.is_corpse_skipped(*e, game_now))
         .map(|(e, tf)| (e, flat(tf.translation - me.translation).length()))
         .filter(|(_, d)| *d < BOT_LOOT_RANGE)
         .min_by(|a, b| a.1.total_cmp(&b.1));
     if let Some((e, _)) = corpse {
+        bot.loot_target = Some(e);
         looting.go(e, false);
         return;
     }
@@ -2148,6 +2255,18 @@ const MINE_REACH_ALONE: f32 = 400.0;
 const SPARE_SELL_AT: usize = 4;
 /// Free pack slots at or under which any spare piece is sold.
 const PACK_TIGHT: usize = 1;
+/// Minimum free backpack slots aimed for when selling surplus items to make room.
+const MAKE_ROOM_TARGET_FREE: usize = 2;
+/// Game seconds a refused craft or failed purchase backs off before retrying (cleared on a sale).
+const CRAFT_REFUSE_BACKOFF_S: f32 = 15.0;
+/// Game seconds a failed vendor trip backs off before retrying.
+const SELL_ABORT_BACKOFF_S: f32 = 10.0;
+/// Game seconds an unlootable corpse (pack full) is skipped before retrying (cleared on a sale).
+const SKIP_CORPSE_S: f32 = 120.0;
+/// Game seconds `autocraft` yields to a combat quest transit after a vendor/station detour (reset
+/// immediately when any quest objective makes progress), preventing stray aggro from ping-ponging
+/// the hero back to the Abbey stations before reaching distant quest mobs.
+const DETOUR_COOLDOWN_S: f32 = 45.0;
 /// Game seconds an errand may take before the bot gives it up.
 const ERRAND_LIMIT_S: f32 = 60.0;
 /// Game seconds a node the bot gave up on stays off its list (shorter when a mob chased it).
@@ -2219,18 +2338,22 @@ struct CraftView {
     herbs_for_brews: u32,
     /// An Alchemy recipe the current herbs, vials, level and pack space allow right now.
     brewable: bool,
-    /// Any such vendor buys.
+    /// Any such vendor buys (and Sell is not backed off).
     vendor: bool,
-    /// Spare pieces and junk a vendor pays for, and what it pays.
+    /// Spare pieces, junk, and (when full/tight) surplus items a vendor pays for, and what it pays.
     spare_count: usize,
     spare_value: u32,
+    /// Pack space was refused (craft/loot/turn-in) or pack is full: make room before crafting.
+    need_room: bool,
     ore: u32,
     bars: u32,
-    /// A recipe the bars and the level allow.
+    /// Smelting cannot run right now (no pack room for the bar, or recently refused and backed off).
+    smelt_blocked: bool,
+    /// A recipe the bars, level and pack room allow (and Smith is not backed off).
     smithable: bool,
     /// A taken quest's craft goal wants a Blacksmithing recipe the pack and the level allow now.
     quest_smith: bool,
-    /// A taken quest's deliver goal wants more Copper Bars than the pack holds, and ore is in it.
+    /// A taken quest's deliver goal wants more Copper Bars than the pack holds, and ore can smelt.
     quest_smelt: bool,
     /// Worn gear needs mending and the bars and the Blacksmithing level allow it at the Anvil.
     repairable: bool,
@@ -2244,16 +2367,21 @@ struct CraftView {
     herb_in_reach: bool,
 }
 
-/// The next thing for the bot to do, by priority: a pick first (gathering herbs along the quest
-/// path while waiting to afford it), then brewing anywhere once reagents and vials are in hand,
-/// then selling spares, then buying Empty Vials when herbs await brewing, then the stations once
-/// the load is worth the walk (or the hero stands by them), then the nearest vein or herb.
+/// The next thing for the bot to do, by priority: Anvil repairs first (they only consume bars),
+/// then making room at a vendor when the pack is full or a space refusal occurred, then a pick
+/// (gathering herbs along the quest path while waiting to afford it), then brewing anywhere once
+/// reagents and vials are in hand, then selling spares, then buying Empty Vials when herbs await
+/// brewing, then the stations once the load is worth the walk (or the hero stands by them), then
+/// the nearest vein or herb.
 fn choose_step(v: &CraftView) -> CraftStep {
     if v.stations && v.repairable {
         return CraftStep::Repair;
     }
+    if v.vendor && v.spare_count > 0 && (v.free_slots == 0 || v.need_room) {
+        return CraftStep::Sell;
+    }
     if !v.has_pick {
-        if v.pick_vendor && v.money >= v.pick_price {
+        if v.pick_vendor && v.money >= v.pick_price && v.free_slots > 0 {
             return CraftStep::BuyPick;
         }
         if v.pick_vendor && v.spare_count > 0 && v.money + v.spare_value >= v.pick_price {
@@ -2278,7 +2406,7 @@ fn choose_step(v: &CraftView) -> CraftStep {
     if v.stations && v.quest_smith {
         return CraftStep::Smith;
     }
-    if v.stations && v.quest_smelt {
+    if v.stations && v.quest_smelt && !v.smelt_blocked {
         return CraftStep::Smelt;
     }
     if v.vendor
@@ -2303,7 +2431,7 @@ fn choose_step(v: &CraftView) -> CraftStep {
             CRAFT_BATCH
         } || (load > 0 && (v.free_slots <= PACK_TIGHT || (!v.vein_in_reach && !v.herb_in_reach)));
     if v.stations && worth {
-        if v.ore > 0 {
+        if v.ore > 0 && !v.smelt_blocked {
             return CraftStep::Smelt;
         }
         if v.smithable {
@@ -2336,18 +2464,23 @@ fn spendable(inv: &Inventory, quests: &Quests) -> Inventory {
     free
 }
 
-/// The recipe of `skill` a taken quest's craft goal still wants, when `inv`, the level and the
-/// station allow it now: made ahead of the XP-best pick so the goal fills.
+/// The recipe of `skill` a taken quest's craft goal still wants, when `spend` holds its reagents
+/// and `real_inv` has pack room for its output: made ahead of the XP-best pick so the goal fills.
+#[allow(clippy::too_many_arguments)]
 fn quest_recipe<'a>(
     book: &'a RecipeBook,
     quests: &Quests,
     known: &KnownRecipes,
     skills: &Skills,
-    inv: &Inventory,
+    spend: &Inventory,
+    real_inv: &Inventory,
     defs: &[super::data::ItemDef],
     skill: Skill,
 ) -> Option<&'a RecipeDef> {
-    let count_in_inv = |k: &str| book.item_entry(k).map_or(0, |e| craft::pack_count(inv, e));
+    let count_in_inv = |k: &str| {
+        book.item_entry(k)
+            .map_or(0, |e| craft::pack_count(spend, e))
+    };
     quests
         .open_crafts(skills)
         .into_iter()
@@ -2360,38 +2493,74 @@ fn quest_recipe<'a>(
                 skills.level(skill),
                 r.station,
                 count_in_inv,
-                craft::has_pack_room(book, r, inv, defs),
+                craft::has_pack_room(book, r, real_inv, defs),
             )
             .is_ok()
         })
 }
 
-/// The Blacksmithing recipe to smith from `inv`: a quest's, else [`best_smith`] on its bars.
+/// The Blacksmithing recipe to smith from `spend` (checking pack room against `real_inv`): a
+/// quest's, else [`best_smith_fitting`] on its bars.
 fn smith_pick<'a>(
     book: &'a RecipeBook,
     quests: &Quests,
     known: &KnownRecipes,
     skills: &Skills,
-    inv: &Inventory,
+    spend: &Inventory,
+    real_inv: &Inventory,
     defs: &[super::data::ItemDef],
 ) -> Option<&'a RecipeDef> {
-    quest_recipe(book, quests, known, skills, inv, defs, Skill::Blacksmithing).or_else(|| {
-        let bars = book.item_entry("copper_bar").map_or(0, |b| inv.count_of(b));
-        best_smith(book, known, skills.level(Skill::Blacksmithing), bars)
+    quest_recipe(
+        book,
+        quests,
+        known,
+        skills,
+        spend,
+        real_inv,
+        defs,
+        Skill::Blacksmithing,
+    )
+    .or_else(|| {
+        let bars = book
+            .item_entry("copper_bar")
+            .map_or(0, |b| spend.count_of(b));
+        best_smith_fitting(book, known, skills.level(Skill::Blacksmithing), bars, |r| {
+            craft::has_pack_room(book, r, real_inv, defs)
+        })
     })
 }
 
-/// The Alchemy recipe to brew from `inv`: a quest's, else [`best_brew`].
+/// The Alchemy recipe to brew from `spend` (checking pack room against `real_inv`): a quest's,
+/// else [`best_brew_for_pack`].
 fn brew_pick<'a>(
     book: &'a RecipeBook,
     quests: &Quests,
     known: &KnownRecipes,
     skills: &Skills,
-    inv: &Inventory,
+    spend: &Inventory,
+    real_inv: &Inventory,
     defs: &[super::data::ItemDef],
 ) -> Option<&'a RecipeDef> {
-    quest_recipe(book, quests, known, skills, inv, defs, Skill::Alchemy)
-        .or_else(|| best_brew(book, known, skills.level(Skill::Alchemy), inv, defs))
+    quest_recipe(
+        book,
+        quests,
+        known,
+        skills,
+        spend,
+        real_inv,
+        defs,
+        Skill::Alchemy,
+    )
+    .or_else(|| {
+        best_brew_for_pack(
+            book,
+            known,
+            skills.level(Skill::Alchemy),
+            spend,
+            real_inv,
+            defs,
+        )
+    })
 }
 
 /// The Blacksmithing recipe to smith with `bars` at `level`: the best XP per bar among those known,
@@ -2401,6 +2570,17 @@ fn best_smith<'a>(
     known: &KnownRecipes,
     level: u32,
     bars: u32,
+) -> Option<&'a RecipeDef> {
+    best_smith_fitting(book, known, level, bars, |_| true)
+}
+
+/// Like [`best_smith`], keeping only recipes for which `fits` returns `true` (pack room check).
+fn best_smith_fitting<'a>(
+    book: &'a RecipeBook,
+    known: &KnownRecipes,
+    level: u32,
+    bars: u32,
+    fits: impl Fn(&RecipeDef) -> bool,
 ) -> Option<&'a RecipeDef> {
     let per_bar = |r: &RecipeDef| r.xp / bars_needed(r).max(1) as f32;
     book.recipe
@@ -2412,6 +2592,7 @@ fn best_smith<'a>(
                 && r.level <= level
                 && (1..=bars).contains(&bars_needed(r))
                 && r.inputs.iter().all(|i| i.item == "copper_bar")
+                && fits(r)
         })
         .max_by(|a, b| {
             per_bar(a)
@@ -2468,6 +2649,7 @@ fn silverleaf_cost(r: &RecipeDef) -> u32 {
 /// holds [`KEEP_HEAL_POTIONS`], then single-Silverleaf elixirs (e.g. Lion's Strength), then one
 /// backup elixir if none is carried yet, then extra healing potions, and double-Silverleaf elixirs
 /// last so scarce Silverleaf is not spent twice when Peacebloom or Earthroot can pair with it.
+#[cfg(test)]
 fn best_brew<'a>(
     book: &'a RecipeBook,
     known: &KnownRecipes,
@@ -2475,9 +2657,24 @@ fn best_brew<'a>(
     inv: &Inventory,
     defs: &[super::data::ItemDef],
 ) -> Option<&'a RecipeDef> {
-    let need_heal = heal_potions_in_pack(inv) < KEEP_HEAL_POTIONS;
-    let need_any_elixir = elixirs_in_pack(inv) == 0;
-    let count_in_inv = |k: &str| book.item_entry(k).map_or(0, |e| craft::pack_count(inv, e));
+    best_brew_for_pack(book, known, level, inv, inv, defs)
+}
+
+/// Like [`best_brew`], checking reagent counts in `spend` and pack room against `real_inv`.
+fn best_brew_for_pack<'a>(
+    book: &'a RecipeBook,
+    known: &KnownRecipes,
+    level: u32,
+    spend: &Inventory,
+    real_inv: &Inventory,
+    defs: &[super::data::ItemDef],
+) -> Option<&'a RecipeDef> {
+    let need_heal = heal_potions_in_pack(real_inv) < KEEP_HEAL_POTIONS;
+    let need_any_elixir = elixirs_in_pack(real_inv) == 0;
+    let count_in_inv = |k: &str| {
+        book.item_entry(k)
+            .map_or(0, |e| craft::pack_count(spend, e))
+    };
     let tier = |r: &RecipeDef| -> u8 {
         let heal = is_healing_recipe(book, r);
         if need_heal {
@@ -2511,7 +2708,7 @@ fn best_brew<'a>(
                     level,
                     None,
                     count_in_inv,
-                    craft::has_pack_room(book, r, inv, defs),
+                    craft::has_pack_room(book, r, real_inv, defs),
                 )
                 .is_ok()
         })
@@ -2524,8 +2721,14 @@ fn best_brew<'a>(
         })
 }
 
-/// How many station-less Alchemy brews the pack's current herbs can make (ignoring Empty Vials).
-fn brews_from_herbs(book: &RecipeBook, known: &KnownRecipes, level: u32, inv: &Inventory) -> u32 {
+/// How many station-less Alchemy brews the pack's current herbs can make (ignoring Empty Vials),
+/// plus the total reagents (herbs and Empty Vials) those brews consume.
+fn planned_brew_plan(
+    book: &RecipeBook,
+    known: &KnownRecipes,
+    level: u32,
+    inv: &Inventory,
+) -> (u32, std::collections::BTreeMap<u32, u32>) {
     let mut herbs: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
     let mut recipes: Vec<&RecipeDef> = book
         .recipe
@@ -2546,6 +2749,7 @@ fn brews_from_herbs(book: &RecipeBook, known: &KnownRecipes, level: u32, inv: &I
     }
     let mut heal_have = heal_potions_in_pack(inv);
     let mut count = 0;
+    let mut used: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
     loop {
         let need_heal = heal_have < KEEP_HEAL_POTIONS;
         recipes.sort_by(|a, b| {
@@ -2573,6 +2777,9 @@ fn brews_from_herbs(book: &RecipeBook, known: &KnownRecipes, level: u32, inv: &I
             break;
         };
         for input in &r.inputs {
+            if let Some(entry) = book.item_entry(&input.item) {
+                *used.entry(entry).or_default() += input.count;
+            }
             if input.item != "empty_vial" {
                 if let Some(have) = herbs.get_mut(input.item.as_str()) {
                     *have -= input.count;
@@ -2584,7 +2791,12 @@ fn brews_from_herbs(book: &RecipeBook, known: &KnownRecipes, level: u32, inv: &I
         }
         count += 1;
     }
-    count
+    (count, used)
+}
+
+/// How many station-less Alchemy brews the pack's current herbs can make (ignoring Empty Vials).
+fn brews_from_herbs(book: &RecipeBook, known: &KnownRecipes, level: u32, inv: &Inventory) -> u32 {
+    planned_brew_plan(book, known, level, inv).0
 }
 
 /// Item entries the book's Blacksmithing recipes make.
@@ -2596,11 +2808,12 @@ fn crafted_entries(book: &RecipeBook) -> Vec<u32> {
         .collect()
 }
 
-/// The pack's spare items a vendor buys, as `(guid, sell_count, copper)`: grey junk, crafted
-/// blacksmithing pieces beyond the one kept to wear (a kind already worn keeps none), replaced
-/// gear previously worn (now unequipped in the pack), healing potions beyond
-/// [`KEEP_HEAL_POTIONS`], and elixirs beyond [`KEEP_ELIXIRS`] of each kind. `sell_count == 0`
-/// sells the whole stack.
+/// The pack's spare items a vendor buys, as `(guid, sell_count, copper)`: everything
+/// [`sellable_junk`] marks (grey junk, non-potion food/drink, pouches, non-recipe white trade
+/// goods, outclassed white gear), crafted blacksmithing pieces beyond the one kept to wear (a
+/// kind already worn, previously worn, or outclassed by worn gear keeps none), replaced gear
+/// previously worn, healing potions beyond [`KEEP_HEAL_POTIONS`], and elixirs beyond
+/// [`KEEP_ELIXIRS`] of each kind. `sell_count == 0` sells the whole stack.
 fn spare_items(
     inv: &Inventory,
     zone: &Zone,
@@ -2613,6 +2826,7 @@ fn spare_items(
         .filter(|e| crafted.contains(e))
         .collect();
     let worn = kept.clone();
+    let junk: std::collections::HashSet<u64> = sellable_junk(inv, zone).into_iter().collect();
     let catalog = super::consume::book();
     let mut kept_heal = 0u32;
     let mut kept_elixir: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
@@ -2622,7 +2836,11 @@ fn spare_items(
             continue;
         };
         if crafted.contains(&st.entry) {
-            if worn.contains(&st.entry) || !kept.insert(st.entry) {
+            if worn.contains(&st.entry)
+                || worn_ever.contains(&st.entry)
+                || is_outclassed_gear(inv, zone, d)
+                || !kept.insert(st.entry)
+            {
                 out.push((st.guid, 0, d.sell_price.saturating_mul(st.count)));
             }
         } else if let Some(c) = catalog.by_client_item(st.entry) {
@@ -2646,7 +2864,7 @@ fn spare_items(
                 let count = if sell_n == st.count { 0 } else { sell_n as u8 };
                 out.push((st.guid, count, d.sell_price.saturating_mul(sell_n)));
             }
-        } else if d.quality == 0
+        } else if junk.contains(&st.guid)
             || (d.inventory_type != 0
                 && !(d.class == 2 && d.subclass == 14)
                 && worn_ever.contains(&st.entry))
@@ -2657,7 +2875,241 @@ fn spare_items(
     out
 }
 
-/// Whether the quest bot is between steps: nothing fought, looted, said, walked to or rested for.
+/// Inputs to [`make_room_sales`]: pack, zone, quests, skills, repair tables, known recipes and
+/// whether the pack is full or blocked on space.
+struct MakeRoomCx<'a> {
+    inv: &'a Inventory,
+    zone: &'a Zone,
+    quests: &'a Quests,
+    skills: &'a Skills,
+    tables: Option<&'a RepairTables>,
+    known: Option<&'a KnownRecipes>,
+    crafted: &'a [u32],
+    worn_ever: &'a std::collections::HashSet<u32>,
+    /// True when the pack is full or a craft/loot/turn-in was refused for space.
+    urgent: bool,
+}
+
+/// Items to sell at a vendor, as `(guid, sell_count, copper)`: starts with [`spare_items`] (which
+/// reuses [`sellable_junk`]), and when the pack is full or space-blocked (`urgent`) and those
+/// sales still leave fewer than [`MAKE_ROOM_TARGET_FREE`] free slots, adds whole surplus stacks of
+/// trade goods (and, if still 0 free slots, unworn non-tool gear) beyond what open quest
+/// deliveries, open craft quests, Anvil repairs, kept potions/elixirs and planned crafts need.
+/// Never destroys items and never sells tools, quest delivery items, repair bars, or kept potions.
+fn make_room_sales(cx: &MakeRoomCx<'_>) -> Vec<(u64, u8, u32)> {
+    let out = spare_items(cx.inv, cx.zone, cx.crafted, cx.worn_ever);
+    let free_now = free_pack_slots(cx.inv);
+    let projected_free = free_now + out.iter().filter(|&&(_, cnt, _)| cnt == 0).count();
+    if (!cx.urgent && free_now > 0) || projected_free >= MAKE_ROOM_TARGET_FREE {
+        return out;
+    }
+
+    let book = craft::book();
+    let catalog = super::consume::book();
+
+    // Minimum counts per item entry that must stay in the pack: open quest deliveries, open quest
+    // craft objectives, Anvil repair bars, and Copper Ore needed to smelt any bar shortfall.
+    let mut hard_keep: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+    for (entry, count) in cx.quests.deliveries() {
+        *hard_keep.entry(entry).or_default() += count;
+    }
+    for q in cx.quests.active() {
+        for (i, o) in q.objective.iter().enumerate() {
+            if let Objective::Craft { recipe, count, .. } = o {
+                let rem = count.saturating_sub(cx.quests.have(q, i, cx.skills));
+                if rem > 0 {
+                    if let Some(r) = book.recipe(recipe) {
+                        for input in &r.inputs {
+                            if let Some(e) = book.item_entry(&input.item) {
+                                *hard_keep.entry(e).or_default() += input.count * rem;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let rules = super::durability::rules();
+    let repair_quotes = super::durability::quotes(rules, cx.tables, cx.zone, cx.inv);
+    if !repair_quotes.is_empty() {
+        if let Some(bar_entry) = book.item_entry(&rules.bar) {
+            *hard_keep.entry(bar_entry).or_default() +=
+                super::durability::batch_bars(rules, &repair_quotes);
+        }
+    }
+    if let (Some(bar_entry), Some(ore_entry)) =
+        (book.item_entry("copper_bar"), book.item_entry("copper_ore"))
+    {
+        let bars_need = hard_keep.get(&bar_entry).copied().unwrap_or(0);
+        let bars_have = craft::pack_count(cx.inv, bar_entry);
+        if bars_need > bars_have {
+            *hard_keep.entry(ore_entry).or_default() += bars_need - bars_have;
+        }
+    }
+
+    // Reagents needed for optional planned crafts right now (kept in Pass 2, relaxed in Pass 3).
+    let mut planned_keep: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+    if let Some(known) = cx.known {
+        let spend = spendable(cx.inv, cx.quests);
+        let (_, brew_used) =
+            planned_brew_plan(book, known, cx.skills.level(Skill::Alchemy), &spend);
+        for (e, c) in brew_used {
+            *planned_keep.entry(e).or_default() += c;
+        }
+        if let Some(bar_entry) = book.item_entry("copper_bar") {
+            let spend_bars = craft::pack_count(&spend, bar_entry);
+            if let Some(r) = best_smith(
+                book,
+                known,
+                cx.skills.level(Skill::Blacksmithing),
+                spend_bars,
+            ) {
+                *planned_keep.entry(bar_entry).or_default() += bars_needed(r);
+            }
+        }
+        if let Some(ore_entry) = book.item_entry("copper_ore") {
+            let spend_ore = craft::pack_count(&spend, ore_entry);
+            let stack_cap = cx.zone.item(ore_entry).map_or(10, |d| d.stackable.max(1));
+            if spend_ore > 0 {
+                *planned_keep.entry(ore_entry).or_default() += spend_ore.min(stack_cap);
+            }
+        }
+    }
+
+    struct SurplusPicker {
+        out: Vec<(u64, u8, u32)>,
+        sold: std::collections::HashSet<u64>,
+        rem_count: std::collections::BTreeMap<u32, u32>,
+        stack_counts: std::collections::BTreeMap<u32, usize>,
+        projected_free: usize,
+    }
+    impl SurplusPicker {
+        fn try_sell(&mut self, guid: u64, entry: u32, count: u32, price: u32, min_keep: u32) {
+            if self.sold.contains(&guid) {
+                return;
+            }
+            let have = self.rem_count.get(&entry).copied().unwrap_or(0);
+            if have.saturating_sub(count) < min_keep {
+                return;
+            }
+            self.sold.insert(guid);
+            if let Some(r) = self.rem_count.get_mut(&entry) {
+                *r = r.saturating_sub(count);
+            }
+            if let Some(sc) = self.stack_counts.get_mut(&entry) {
+                *sc = sc.saturating_sub(1);
+            }
+            self.out.push((guid, 0, price.saturating_mul(count)));
+            self.projected_free += 1;
+        }
+    }
+
+    let mut picker = SurplusPicker {
+        sold: out.iter().map(|&(g, _, _)| g).collect(),
+        out,
+        rem_count: std::collections::BTreeMap::new(),
+        stack_counts: std::collections::BTreeMap::new(),
+        projected_free,
+    };
+    let mut candidates: Vec<(u64, u32, u32, u32, u32, u32, u32)> = Vec::new();
+    // (guid, entry, count, sell_price, class, subclass, inventory_type)
+    for (_, st) in cx.inv.items().filter(|(slot, _)| *slot >= PACK_FIRST) {
+        if picker.sold.contains(&st.guid) {
+            continue;
+        }
+        *picker.rem_count.entry(st.entry).or_default() += st.count;
+        *picker.stack_counts.entry(st.entry).or_default() += 1;
+        let Some(d) = cx.zone.item(st.entry).filter(|d| d.sell_price > 0) else {
+            continue;
+        };
+        // Never sell tools (Mining Pick) or kept potions/elixirs.
+        if (d.class == 2 && d.subclass == 14) || catalog.by_client_item(st.entry).is_some() {
+            continue;
+        }
+        candidates.push((
+            st.guid,
+            st.entry,
+            st.count,
+            d.sell_price,
+            d.class,
+            d.subclass,
+            d.inventory_type,
+        ));
+    }
+
+    let vial_entry = book.item_entry("empty_vial").unwrap_or(0);
+    let herb_entries: Vec<u32> = ["peacebloom", "silverleaf", "earthroot"]
+        .into_iter()
+        .filter_map(|k| book.item_entry(k))
+        .collect();
+    let is_recipe_item = |entry: u32| book.item_map.values().any(|&e| e == entry);
+
+    // Pass 1: non-recipe trade goods of any quality (e.g. Small Lustrous Pearl).
+    for &(guid, entry, count, price, class, _, _) in &candidates {
+        if picker.projected_free >= MAKE_ROOM_TARGET_FREE {
+            return picker.out;
+        }
+        if class == 7 && !is_recipe_item(entry) {
+            let keep = hard_keep.get(&entry).copied().unwrap_or(0);
+            picker.try_sell(guid, entry, count, price, keep);
+        }
+    }
+
+    // Pass 2: surplus trade-good stacks beyond open quests, repairs, and planned crafts
+    // (duplicate stacks first, then idle Empty Vials, then unpaired herbs, smallest stack first).
+    let mut trade_cands: Vec<(u64, u32, u32, u32)> = candidates
+        .iter()
+        .filter(|c| c.4 == 7)
+        .map(|&(g, e, n, p, ..)| (g, e, n, p))
+        .collect();
+    trade_cands.sort_by_key(|&(_, entry, count, _)| {
+        let dup = picker.stack_counts.get(&entry).copied().unwrap_or(0) <= 1;
+        let not_vial = entry != vial_entry;
+        let not_herb = !herb_entries.contains(&entry);
+        (dup, not_vial, not_herb, count, entry)
+    });
+    for &(guid, entry, count, price) in &trade_cands {
+        if picker.projected_free >= MAKE_ROOM_TARGET_FREE {
+            return picker.out;
+        }
+        let keep = hard_keep.get(&entry).copied().unwrap_or(0)
+            + planned_keep.get(&entry).copied().unwrap_or(0);
+        picker.try_sell(guid, entry, count, price, keep);
+    }
+
+    // Pass 3: still short of room — relax optional planned crafts, strictly keeping open quest
+    // deliveries, open craft quests, and repair bars (vials first, then herbs, then ore/bars).
+    trade_cands.sort_by_key(|&(_, entry, count, _)| {
+        let not_vial = entry != vial_entry;
+        let not_herb = !herb_entries.contains(&entry);
+        (not_vial, not_herb, count, entry)
+    });
+    for &(guid, entry, count, price) in &trade_cands {
+        if picker.projected_free >= MAKE_ROOM_TARGET_FREE {
+            return picker.out;
+        }
+        let keep = hard_keep.get(&entry).copied().unwrap_or(0);
+        picker.try_sell(guid, entry, count, price, keep);
+    }
+
+    // Pass 4: emergency — pack would still have 0 free slots; sell unworn non-tool gear in pack.
+    if picker.projected_free == 0 {
+        for &(guid, entry, count, price, _, _, inv_type) in &candidates {
+            if picker.projected_free >= 1 {
+                break;
+            }
+            if inv_type != 0 {
+                let keep = hard_keep.get(&entry).copied().unwrap_or(0);
+                picker.try_sell(guid, entry, count, price, keep);
+            }
+        }
+    }
+
+    picker.out
+}
+
+/// Whether the quest bot is between steps: nothing fought, looted, said, walked to, waited for or
+/// rested for.
 #[derive(Clone, Copy, Debug, Default)]
 struct Calm {
     attacking: bool,
@@ -2667,6 +3119,7 @@ struct Calm {
     corpse: bool,
     hunted: bool,
     walking: bool,
+    waiting: bool,
     resting: bool,
     hurt: bool,
 }
@@ -2680,6 +3133,7 @@ impl Calm {
             || self.corpse
             || self.hunted
             || self.walking
+            || self.waiting
             || self.resting
             || self.hurt)
     }
@@ -2737,6 +3191,8 @@ struct Errand {
     vials_before: u32,
     /// When the sales were asked for.
     asked_sell: Option<f32>,
+    /// True when this `Sell` errand was triggered by pack pressure (`free <= PACK_TIGHT` or `need_room`).
+    make_room: bool,
 }
 
 /// The craft bot's state.
@@ -2755,6 +3211,15 @@ pub(super) struct CraftBot {
     worn_ever: std::collections::HashSet<u32>,
     /// Veins given up on, until the game second.
     skip: Vec<(Entity, f32)>,
+    /// Pack space was refused during a craft/purchase: make room before retrying.
+    need_room: bool,
+    /// Steps recently refused/failed, backed off until the game second (cleared after a sale).
+    backoff: Vec<(CraftStep, f32)>,
+    /// Until this game second, suppress non-urgent detours in quest mode while a combat quest is
+    /// in transit (reset immediately when quest progress advances).
+    detour_cooldown_until: f32,
+    /// Snapshot of `(done_quests, active_objective_progress)` to detect quest progress.
+    last_quest_progress: (usize, u32),
     /// No station stands in the zone: smelting and smithing are off.
     no_stations: bool,
     resting: bool,
@@ -2774,6 +3239,24 @@ impl CraftBot {
             info!("bot: craft: {what}");
             self.said = what;
         }
+    }
+
+    fn is_backed_off(&self, step: CraftStep, now: f32) -> bool {
+        self.backoff
+            .iter()
+            .any(|(s, until)| *s == step && *until > now)
+    }
+
+    fn set_backoff(&mut self, step: CraftStep, until: f32) {
+        if let Some((_, u)) = self.backoff.iter_mut().find(|(s, _)| *s == step) {
+            *u = (*u).max(until);
+        } else {
+            self.backoff.push((step, until));
+        }
+    }
+
+    fn clear_backoffs(&mut self) {
+        self.backoff.clear();
     }
 }
 
@@ -2908,6 +3391,26 @@ fn autocraft(
         return;
     }
     craft.skip.retain(|(_, until)| *until > game_now);
+    craft.backoff.retain(|(_, until)| *until > game_now);
+    bot.skip_corpses.retain(|(_, until)| *until > game_now);
+
+    let quest_progress = (
+        cx.quests.done_ids().count(),
+        cx.quests
+            .active()
+            .map(|q| {
+                q.objective
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| cx.quests.have(q, i, &cx.skills))
+                    .sum::<u32>()
+            })
+            .sum::<u32>(),
+    );
+    if quest_progress != craft.last_quest_progress {
+        craft.last_quest_progress = quest_progress;
+        craft.detour_cooldown_until = 0.0;
+    }
 
     let hunted = cx
         .creatures
@@ -2922,7 +3425,7 @@ fn autocraft(
         } else if hp_frac < 0.5 {
             Progress::Abort("the hero is hurt")
         } else {
-            run_errand(&mut cx, &mut craft, &mut errand, game_now, me)
+            run_errand(&mut cx, &mut craft, &mut bot, &mut errand, game_now, me)
         };
         match progress {
             Progress::Active => {
@@ -2940,15 +3443,20 @@ fn autocraft(
     let corpse = cx
         .corpses
         .iter()
+        .filter(|(e, _)| !bot.is_corpse_skipped(*e, game_now))
         .any(|(_, tf)| flat(tf.translation - me).length() < BOT_LOOT_RANGE);
     let calm = Calm {
         attacking: cx.target.attacking,
-        talking: cx.talk.0.is_some() || cx.dialog.open.is_some() || cx.dialog.trade.is_some(),
+        talking: cx.talk.0.is_some()
+            || cx.dialog.open.is_some()
+            || cx.dialog.trade.is_some()
+            || cx.shop.is_open(),
         window: cx.looting.is_open(),
         looting: cx.looting.walk_to.is_some(),
         corpse,
         hunted,
         walking: cx.order.0.is_some(),
+        waiting: craft.quest_mode && bot.pull_wait > 0.0,
         resting: if craft.quest_mode {
             bot.resting
         } else {
@@ -2957,7 +3465,7 @@ fn autocraft(
         hurt: hp_frac < if craft.quest_mode { 0.7 } else { 0.5 },
     };
     let step = if calm.idle() {
-        choose_step(&craft_view(&cx, &craft, has_pick, pick, me))
+        choose_step(&craft_view(&cx, &craft, &bot, has_pick, pick, me))
     } else if craft.quest_mode {
         return;
     } else {
@@ -2979,7 +3487,7 @@ fn autocraft(
         }
         CraftStep::Earn | CraftStep::Idle => {}
         _ => {
-            if let Some(errand) = begin_errand(&mut cx, &mut craft, step, game_now, me) {
+            if let Some(errand) = begin_errand(&mut cx, &mut craft, &mut bot, step, game_now, me) {
                 craft.say(format!("{:?}", errand.step));
                 craft.errand = Some(errand);
                 bot.craft_hold = true;
@@ -2989,9 +3497,17 @@ fn autocraft(
 }
 
 /// Everything [`choose_step`] reads, from the world.
-fn craft_view(cx: &CraftCx, craft: &CraftBot, has_pick: bool, pick: u32, me: Vec3) -> CraftView {
+fn craft_view(
+    cx: &CraftCx,
+    craft: &CraftBot,
+    bot: &Bot,
+    has_pick: bool,
+    pick: u32,
+    me: Vec3,
+) -> CraftView {
     let book = craft::book();
     let inv = &cx.belongings.inv;
+    let now = cx.time.elapsed_secs();
     let spend = spendable(inv, &cx.quests);
     let ore = book
         .item_entry("copper_ore")
@@ -3013,7 +3529,19 @@ fn craft_view(cx: &CraftCx, craft: &CraftBot, has_pick: bool, pick: u32, me: Vec
         0
     };
     let vendors = vendors(cx);
-    let spare = spare_items(inv, &cx.zone, &craft.crafted, &craft.worn_ever);
+    let free_slots = free_pack_slots(inv);
+    let need_room = craft.need_room || bot.need_room || free_slots == 0;
+    let spare = make_room_sales(&MakeRoomCx {
+        inv,
+        zone: &cx.zone,
+        quests: &cx.quests,
+        skills: &cx.skills,
+        tables: cx.tables.as_deref(),
+        known: Some(&cx.known),
+        crafted: &craft.crafted,
+        worn_ever: &craft.worn_ever,
+        urgent: need_room,
+    });
     let near = |kind: gather::StationKind| {
         cx.stations.iter().any(|(_, tf, st)| {
             st.kind == kind && flat(tf.translation - me).length() <= STATION_NEAR
@@ -3026,60 +3554,114 @@ fn craft_view(cx: &CraftCx, craft: &CraftBot, has_pick: bool, pick: u32, me: Vec
     };
     let smith_level = cx.skills.level(Skill::Blacksmithing);
     let alch_level = cx.skills.level(Skill::Alchemy);
+    let smelt_has_room = book
+        .recipe("smelt_copper")
+        .is_some_and(|r| craft::has_pack_room(book, r, inv, &cx.zone.0.item));
+    let near_stations = near(gather::StationKind::Forge) || near(gather::StationKind::Anvil);
+    let has_combat_goal = cx.quests.active().any(|q| {
+        q.objective
+            .iter()
+            .enumerate()
+            .any(|(i, o)| !o.foes().is_empty() && cx.quests.have(q, i, &cx.skills) < o.need())
+    });
+    let has_trade_quest = cx.quests.active().any(|q| {
+        q.objective.iter().enumerate().any(|(i, o)| {
+            cx.quests.have(q, i, &cx.skills) < o.need()
+                && match o {
+                    Objective::Deliver { .. } | Objective::Craft { .. } => true,
+                    Objective::Level { skill, .. } => matches!(
+                        skill.as_str(),
+                        "mining" | "blacksmithing" | "herbalism" | "alchemy"
+                    ),
+                    _ => false,
+                }
+        })
+    });
+    let detour_cooling = craft.quest_mode
+        && has_combat_goal
+        && !has_trade_quest
+        && now < craft.detour_cooldown_until;
+    let smelt_blocked = !smelt_has_room || craft.is_backed_off(CraftStep::Smelt, now);
+    let smith_backed_off = craft.is_backed_off(CraftStep::Smith, now);
+    let brew_backed_off = craft.is_backed_off(CraftStep::Brew, now);
+    let sell_allowed = !craft.is_backed_off(CraftStep::Sell, now)
+        && !vendors.is_empty()
+        && (!detour_cooling || need_room || free_slots <= PACK_TIGHT);
+    let ore_for_batch = if detour_cooling && !near_stations {
+        0
+    } else {
+        ore
+    };
+    let bars_for_batch = if detour_cooling && !near_stations {
+        0
+    } else {
+        bars
+    };
     CraftView {
         quest_mode: craft.quest_mode,
         has_pick,
         money: cx.belongings.money,
         pick_price: cx.zone.item(pick).map_or(u32::MAX, |d| d.buy_price),
-        pick_vendor: vendors.iter().any(|v| v.sells_pick),
+        pick_vendor: !craft.is_backed_off(CraftStep::BuyPick, now)
+            && vendors.iter().any(|v| v.sells_pick),
         vials,
         vial_price: cx.zone.item(vial).map_or(u32::MAX, |d| d.buy_price),
-        vial_vendor: vendors.iter().any(|v| v.sells_vial),
+        vial_vendor: !detour_cooling
+            && !craft.is_backed_off(CraftStep::BuyVials, now)
+            && vendors.iter().any(|v| v.sells_vial),
         herbs_for_brews: brews_from_herbs(book, &cx.known, alch_level, &spend),
-        brewable: brew_pick(
-            book,
-            &cx.quests,
-            &cx.known,
-            &cx.skills,
-            &spend,
-            &cx.zone.0.item,
-        )
-        .is_some(),
-        vendor: !vendors.is_empty(),
+        brewable: !brew_backed_off
+            && brew_pick(
+                book,
+                &cx.quests,
+                &cx.known,
+                &cx.skills,
+                &spend,
+                inv,
+                &cx.zone.0.item,
+            )
+            .is_some(),
+        vendor: sell_allowed,
         spare_count: spare.len(),
         spare_value: spare.iter().map(|(_, _, v)| *v).sum(),
-        ore,
-        bars,
-        smithable: smith_pick(
-            book,
-            &cx.quests,
-            &cx.known,
-            &cx.skills,
-            &spend,
-            &cx.zone.0.item,
-        )
-        .is_some(),
-        quest_smith: quest_recipe(
-            book,
-            &cx.quests,
-            &cx.known,
-            &cx.skills,
-            &spend,
-            &cx.zone.0.item,
-            Skill::Blacksmithing,
-        )
-        .is_some(),
-        quest_smelt: owed_bars > inv.count_of(bar_entry) && ore > 0,
-        repairable: super::durability::anvil_ready(
-            super::durability::rules(),
-            cx.tables.as_deref(),
-            &cx.zone,
-            inv,
-            smith_level,
-        ),
-        free_slots: (PACK_FIRST..SLOTS as u8)
-            .filter(|s| inv.get(*s).is_none())
-            .count(),
+        need_room,
+        ore: ore_for_batch,
+        bars: bars_for_batch,
+        smelt_blocked,
+        smithable: !smith_backed_off
+            && (!detour_cooling || near_stations)
+            && smith_pick(
+                book,
+                &cx.quests,
+                &cx.known,
+                &cx.skills,
+                &spend,
+                inv,
+                &cx.zone.0.item,
+            )
+            .is_some(),
+        quest_smith: !smith_backed_off
+            && quest_recipe(
+                book,
+                &cx.quests,
+                &cx.known,
+                &cx.skills,
+                &spend,
+                inv,
+                &cx.zone.0.item,
+                Skill::Blacksmithing,
+            )
+            .is_some(),
+        quest_smelt: !smelt_blocked && owed_bars > inv.count_of(bar_entry) && ore > 0,
+        repairable: !craft.is_backed_off(CraftStep::Repair, now)
+            && super::durability::anvil_ready(
+                super::durability::rules(),
+                cx.tables.as_deref(),
+                &cx.zone,
+                inv,
+                smith_level,
+            ),
+        free_slots,
         stations: !craft.no_stations
             && cx
                 .stations
@@ -3089,38 +3671,14 @@ fn craft_view(cx: &CraftCx, craft: &CraftBot, has_pick: bool, pick: u32, me: Vec
                 .stations
                 .iter()
                 .any(|(_, _, s)| s.kind == gather::StationKind::Anvil),
-        near_stations: near(gather::StationKind::Forge) || near(gather::StationKind::Anvil),
-        vein_in_reach: nearest_node(
-            cx,
-            craft,
-            me,
-            reach,
-            cx.time.elapsed_secs(),
-            Some("mining"),
-            &[],
-        )
-        .is_some(),
-        herb_in_reach: nearest_node(
-            cx,
-            craft,
-            me,
-            reach,
-            cx.time.elapsed_secs(),
-            Some("herbalism"),
-            &[],
-        )
-        .is_some()
+        near_stations,
+        vein_in_reach: !detour_cooling
+            && nearest_node(cx, craft, me, reach, now, Some("mining"), &[]).is_some(),
+        herb_in_reach: (!detour_cooling
+            && nearest_node(cx, craft, me, reach, now, Some("herbalism"), &[]).is_some())
             || (!owed.is_empty()
-                && nearest_node(
-                    cx,
-                    craft,
-                    me,
-                    OWED_REACH,
-                    cx.time.elapsed_secs(),
-                    Some("herbalism"),
-                    &owed,
-                )
-                .is_some()),
+                && nearest_node(cx, craft, me, OWED_REACH, now, Some("herbalism"), &owed)
+                    .is_some()),
     }
 }
 
@@ -3224,6 +3782,7 @@ fn nearest_node(
 fn begin_errand(
     cx: &mut CraftCx,
     craft: &mut CraftBot,
+    bot: &mut Bot,
     step: CraftStep,
     now: f32,
     me: Vec3,
@@ -3238,6 +3797,7 @@ fn begin_errand(
         asked_buy: false,
         vials_before: 0,
         asked_sell: None,
+        make_room: false,
     };
     match step {
         CraftStep::Brew => {}
@@ -3298,6 +3858,10 @@ fn begin_errand(
                     .item_entry("empty_vial")
                     .map_or(0, |e| craft::pack_count(&cx.belongings.inv, e));
             }
+            if step == CraftStep::Sell {
+                let free = free_pack_slots(&cx.belongings.inv);
+                errand.make_room = free <= PACK_TIGHT || craft.need_room || bot.need_room;
+            }
         }
         CraftStep::Earn | CraftStep::Idle => return None,
     }
@@ -3322,17 +3886,51 @@ fn end_errand(cx: &mut CraftCx, craft: &mut CraftBot, bot: &mut Bot, gave_up: Op
     ) {
         cx.panel.close();
     }
+    let now = cx.time.elapsed_secs();
     if let Some(why) = gave_up {
+        let interrupted = matches!(
+            why,
+            "something chases the hero" | "the hero is hurt" | "the hero is dead"
+        );
         if errand.step == CraftStep::Gather {
             if let Some(e) = errand.target {
-                let dur = if matches!(why, "something chases the hero" | "the hero is hurt") {
+                let dur = if interrupted {
                     SKIP_AGGRO_S
                 } else {
                     SKIP_VEIN_S
                 };
-                craft.skip.push((e, cx.time.elapsed_secs() + dur));
+                craft.skip.push((e, now + dur));
+            }
+        } else if !interrupted {
+            let dur = if errand.step == CraftStep::Sell {
+                SELL_ABORT_BACKOFF_S
+            } else {
+                CRAFT_REFUSE_BACKOFF_S
+            };
+            craft.set_backoff(errand.step, now + dur);
+        }
+    } else if matches!(
+        errand.step,
+        CraftStep::Sell | CraftStep::BuyPick | CraftStep::BuyVials
+    ) {
+        if errand.step == CraftStep::Sell {
+            bot.vendor_sell_trips += 1;
+            if errand.make_room {
+                bot.make_room_trips += 1;
+                info!(
+                    "bot: craft: make-room trip #{} completed",
+                    bot.make_room_trips
+                );
             }
         }
+        craft.need_room = false;
+        bot.note_room_made();
+        craft.clear_backoffs();
+        if craft.quest_mode {
+            craft.detour_cooldown_until = now + DETOUR_COOLDOWN_S;
+        }
+    } else if craft.quest_mode && errand.step == CraftStep::Smith {
+        craft.detour_cooldown_until = now + DETOUR_COOLDOWN_S;
     }
     craft.say(match gave_up {
         None => format!("{:?} done", errand.step),
@@ -3344,6 +3942,7 @@ fn end_errand(cx: &mut CraftCx, craft: &mut CraftBot, bot: &mut Bot, gave_up: Op
 fn run_errand(
     cx: &mut CraftCx,
     craft: &mut CraftBot,
+    bot: &mut Bot,
     e: &mut Errand,
     now: f32,
     me: Vec3,
@@ -3361,6 +3960,7 @@ fn run_errand(
                 &cx.known,
                 &cx.skills,
                 &spend,
+                &cx.belongings.inv,
                 &cx.zone.0.item,
             ) else {
                 return Progress::Done;
@@ -3377,6 +3977,11 @@ fn run_errand(
                 &mut cx.craft_events,
             );
             if !crafted {
+                if free_pack_slots(&cx.belongings.inv) == 0
+                    || !craft::has_pack_room(book, recipe, &cx.belongings.inv, &cx.zone.0.item)
+                {
+                    craft.need_room = true;
+                }
                 return Progress::Abort("the brew was refused");
             }
             craft.report.potions_brewed += recipe.output.count;
@@ -3470,6 +4075,7 @@ fn run_errand(
                     &cx.known,
                     &cx.skills,
                     &spend,
+                    &cx.belongings.inv,
                     &cx.zone.0.item,
                 )
             };
@@ -3485,6 +4091,10 @@ fn run_errand(
             if needs == 0 {
                 return Progress::Done;
             }
+            if !craft::has_pack_room(book, recipe, &cx.belongings.inv, &cx.zone.0.item) {
+                craft.need_room = true;
+                return Progress::Abort("pack is full");
+            }
             let crafted = craft::craft_recipe(
                 recipe,
                 Some(kind),
@@ -3497,6 +4107,11 @@ fn run_errand(
                 &mut cx.craft_events,
             );
             if !crafted {
+                if free_pack_slots(&cx.belongings.inv) == 0
+                    || !craft::has_pack_room(book, recipe, &cx.belongings.inv, &cx.zone.0.item)
+                {
+                    craft.need_room = true;
+                }
                 return Progress::Abort("the craft was refused");
             }
             if e.step == CraftStep::Smelt {
@@ -3555,6 +4170,9 @@ fn run_errand(
                     if e.asked_buy {
                         // Wait for the purchase to land.
                         return if now - e.sent > 8.0 {
+                            if free_pack_slots(&cx.belongings.inv) == 0 {
+                                craft.need_room = true;
+                            }
                             Progress::Abort("the purchase never landed")
                         } else {
                             Progress::Active
@@ -3597,6 +4215,9 @@ fn run_errand(
                     }
                     if e.asked_buy {
                         return if now - e.sent > 8.0 {
+                            if free_pack_slots(&cx.belongings.inv) == 0 {
+                                craft.need_room = true;
+                            }
                             Progress::Abort("the vial purchase never landed")
                         } else {
                             Progress::Active
@@ -3605,15 +4226,23 @@ fn run_errand(
                     return Progress::Abort("not enough copper for empty vials");
                 }
             }
-            // Sell the spares once, and call it done when they have gone from the pack.
+            // Sell the spares (and surplus when making room) once, then wait for the vendor reply.
             match e.asked_sell {
                 None => {
-                    for (item_guid, count, _) in spare_items(
-                        &cx.belongings.inv,
-                        &cx.zone,
-                        &craft.crafted,
-                        &craft.worn_ever,
-                    ) {
+                    let urgent = free_pack_slots(&cx.belongings.inv) <= PACK_TIGHT
+                        || craft.need_room
+                        || bot.need_room;
+                    for (item_guid, count, _) in make_room_sales(&MakeRoomCx {
+                        inv: &cx.belongings.inv,
+                        zone: &cx.zone,
+                        quests: &cx.quests,
+                        skills: &cx.skills,
+                        tables: cx.tables.as_deref(),
+                        known: Some(&cx.known),
+                        crafted: &craft.crafted,
+                        worn_ever: &craft.worn_ever,
+                        urgent,
+                    }) {
                         cx.sales.0.push(ClientCommand::SellItem {
                             vendor: guid,
                             item_guid,
@@ -3657,6 +4286,7 @@ fn fend_for_itself(
     if cx.looting.walk_to.is_some() {
         return;
     }
+    check_loot_leftover(bot, &cx.corpses, game_now);
     let chasers: Vec<(Entity, f32)> = cx
         .creatures
         .iter()
@@ -3699,10 +4329,12 @@ fn fend_for_itself(
     let corpse = cx
         .corpses
         .iter()
+        .filter(|(e, _)| !bot.is_corpse_skipped(*e, game_now))
         .map(|(e, tf)| (e, flat(tf.translation - me).length()))
         .filter(|(_, d)| *d < BOT_LOOT_RANGE)
         .min_by(|a, b| a.1.total_cmp(&b.1));
     if let Some((e, _)) = corpse {
+        bot.loot_target = Some(e);
         cx.looting.go(e, false);
         return;
     }
@@ -5015,6 +5647,18 @@ inventory_type = 5
 stackable = 1
 
 [[item]]
+entry = 7166
+name = "Copper Dagger"
+class = 2
+subclass = 15
+display = 1
+quality = 1
+sell_price = 194
+required_level = 6
+inventory_type = 13
+stackable = 1
+
+[[item]]
 entry = 2840
 name = "Copper Bar"
 class = 7
@@ -5353,6 +5997,7 @@ stackable = 5
                 &known,
                 &skills,
                 &spendable(&inv, &q),
+                &inv,
                 &zone.0.item
             )
             .map(|r| r.key.as_str()),
@@ -5366,6 +6011,7 @@ stackable = 5
             &known,
             &skills,
             &spendable(&inv, &q),
+            &inv,
             &zone.0.item
         )
         .is_none());
@@ -5377,11 +6023,11 @@ stackable = 5
         herbs.add(&zone.0.item, 3371, 5).unwrap();
         let spend = spendable(&herbs, &q);
         assert_eq!(spend.count_of(2447) + spend.count_of(765), 0);
-        assert!(brew_pick(book, &q, &known, &skills, &spend, &zone.0.item).is_none());
+        assert!(brew_pick(book, &q, &known, &skills, &spend, &herbs, &zone.0.item).is_none());
         herbs.add(&zone.0.item, 2447, 1).unwrap();
         herbs.add(&zone.0.item, 765, 1).unwrap();
         let spend = spendable(&herbs, &q);
-        assert!(brew_pick(book, &q, &known, &skills, &spend, &zone.0.item).is_some());
+        assert!(brew_pick(book, &q, &known, &skills, &spend, &herbs, &zone.0.item).is_some());
     }
 
     #[test]
@@ -5417,7 +6063,7 @@ stackable = 5
         inv.add(&zone.0.item, 2840, 1).unwrap();
         // One bar: the dagger takes two, so the bracers are the pick.
         let key = |inv: &Inventory| {
-            smith_pick(book, &q, &known, &skills, inv, &zone.0.item).map(|r| r.key.clone())
+            smith_pick(book, &q, &known, &skills, inv, inv, &zone.0.item).map(|r| r.key.clone())
         };
         assert_eq!(key(&inv).as_deref(), Some("flimsy_chain_bracers"));
         assert!(quest_recipe(
@@ -5425,6 +6071,7 @@ stackable = 5
             &q,
             &known,
             &skills,
+            &inv,
             &inv,
             &zone.0.item,
             Skill::Blacksmithing
@@ -5441,6 +6088,7 @@ stackable = 5
             &unknown,
             &skills,
             &inv,
+            &inv,
             &zone.0.item,
             Skill::Blacksmithing
         )
@@ -5453,6 +6101,7 @@ stackable = 5
             &q,
             &known,
             &skills,
+            &inv,
             &inv,
             &zone.0.item,
             Skill::Blacksmithing
@@ -5470,7 +6119,8 @@ stackable = 5
             Some("elixir_of_lions_strength")
         );
         assert_eq!(
-            brew_pick(book, &q, &known, &skills, &herbs, &zone.0.item).map(|r| r.key.as_str()),
+            brew_pick(book, &q, &known, &skills, &herbs, &herbs, &zone.0.item)
+                .map(|r| r.key.as_str()),
             Some("minor_healing_potion")
         );
     }
@@ -5573,6 +6223,10 @@ stackable = 5
             },
             Calm {
                 walking: true,
+                ..default()
+            },
+            Calm {
+                waiting: true,
                 ..default()
             },
             Calm {
@@ -5936,5 +6590,249 @@ stackable = 5
         let spot = calm_spot(Vec2::new(2.0, 0.0), &t).expect("a calm spot");
         assert!(t[0].depth(spot) <= 0.0);
         assert!(calm_spot(Vec2::new(30.0, 0.0), &t).is_none());
+    }
+
+    #[test]
+    fn full_pack_or_space_refusal_chooses_make_room_instead_of_crafting() {
+        // Full 16-slot pack with ore waiting to smelt, a quest smelt/smith and a brew ready:
+        // making room at a vendor comes before crafting so the bot never loops on a full bag.
+        let mut v = CraftView {
+            free_slots: 0,
+            ore: 8,
+            bars: 4,
+            smelt_blocked: true,
+            quest_smelt: true,
+            quest_smith: true,
+            smithable: true,
+            brewable: true,
+            spare_count: 2,
+            spare_value: 20,
+            ..base_view()
+        };
+        assert_eq!(choose_step(&v), CraftStep::Sell);
+
+        // Even with 1 free slot, a space refusal (need_room) sends the bot to make room first.
+        v.free_slots = 1;
+        v.need_room = true;
+        assert_eq!(choose_step(&v), CraftStep::Sell);
+
+        // With nothing sellable and smelt blocked (backed off / no room), it yields Idle instead
+        // of looping on Smelt every frame.
+        let blocked = CraftView {
+            free_slots: 0,
+            ore: 8,
+            smelt_blocked: true,
+            quest_smelt: true,
+            spare_count: 0,
+            ..base_view()
+        };
+        assert_eq!(choose_step(&blocked), CraftStep::Idle);
+
+        // Even before buying the Mining Pick, a full pack sells to make room instead of trying
+        // to buy into 0 free slots.
+        let pick_full = CraftView {
+            has_pick: false,
+            money: 100,
+            free_slots: 0,
+            spare_count: 1,
+            spare_value: 10,
+            ..base_view()
+        };
+        assert_eq!(choose_step(&pick_full), CraftStep::Sell);
+    }
+
+    #[test]
+    fn make_room_sells_surplus_trade_goods_while_keeping_quest_deliveries_and_potions() {
+        let toml = r#"
+name = "Northshire Valley"
+map = 0
+start = [-8949.95, -132.49, 83.53]
+
+[[item]]
+entry = 2901
+name = "Mining Pick"
+class = 2
+subclass = 14
+display = 1
+quality = 1
+sell_price = 16
+inventory_type = 13
+stackable = 1
+
+[[item]]
+entry = 2770
+name = "Copper Ore"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+sell_price = 5
+inventory_type = 0
+stackable = 10
+
+[[item]]
+entry = 2840
+name = "Copper Bar"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+sell_price = 10
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 2447
+name = "Peacebloom"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+sell_price = 10
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 765
+name = "Silverleaf"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+sell_price = 10
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 2449
+name = "Earthroot"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+sell_price = 20
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 3371
+name = "Empty Vial"
+class = 7
+subclass = 0
+display = 1
+quality = 1
+sell_price = 1
+inventory_type = 0
+stackable = 20
+
+[[item]]
+entry = 118
+name = "Minor Healing Potion"
+class = 0
+subclass = 0
+display = 1
+quality = 1
+sell_price = 5
+inventory_type = 0
+stackable = 5
+
+[[item]]
+entry = 2454
+name = "Elixir of Lion's Strength"
+class = 0
+subclass = 0
+display = 1
+quality = 1
+sell_price = 20
+inventory_type = 0
+stackable = 5
+
+[[item]]
+entry = 10421
+name = "Rough Copper Vest"
+class = 4
+subclass = 3
+display = 1
+quality = 1
+sell_price = 32
+inventory_type = 5
+stackable = 1
+"#;
+        let zone = Zone(toml::from_str::<crate::data::ZoneFile>(toml).expect("test zone parses"));
+        let book = craft::book();
+        let known = KnownRecipes::seeded(book);
+        let mut skills = Skills::from_save(&super::super::save::SaveFile::default());
+        // Active deliver quest: `bars` (needs 4 Copper Bars).
+        let q = quests_at("bars", &mut skills);
+
+        // Fill all 16 backpack slots with NO grey junk: pick, 2 stacks of ore, 4 bars (deliver),
+        // unpaired Peacebloom & Earthroot (no Silverleaf), Empty Vials, kept potions, and 8 vests
+        // (1 kept, 7 duplicates -> wait: use 1 vest and fill remaining with extra ore stacks so
+        // Tier 1 spares alone are empty!).
+        let mut inv = Inventory::default();
+        inv.add(&zone.0.item, 2901, 1).unwrap(); // 1: Mining Pick (tool)
+        inv.add(&zone.0.item, 2840, 4).unwrap(); // 2: Copper Bar x4 (deliver quest!)
+        inv.add(&zone.0.item, 118, 2).unwrap(); // 3: Minor Healing Potion x2 (kept)
+        inv.add(&zone.0.item, 2454, 1).unwrap(); // 4: Elixir of Lion's Strength x1 (kept)
+        inv.add(&zone.0.item, 2447, 5).unwrap(); // 5: Peacebloom x5 (unpaired, no Silverleaf)
+        inv.add(&zone.0.item, 2449, 4).unwrap(); // 6: Earthroot x4 (unpaired)
+        inv.add(&zone.0.item, 3371, 5).unwrap(); // 7: Empty Vial x5 (idle, 0 brews)
+        inv.add(&zone.0.item, 10421, 1).unwrap(); // 8: Rough Copper Vest (1 unworn kept)
+                                                  // 8 stacks of Copper Ore (80 total) -> pack is 16/16 full.
+        for _ in 0..8 {
+            inv.add(&zone.0.item, 2770, 10).unwrap();
+        }
+        assert_eq!(free_pack_slots(&inv), 0);
+
+        let crafted = crafted_entries(book);
+        let no_worn = std::collections::HashSet::new();
+        // Normal spares alone find nothing (no grey junk, no duplicate vests, potions at keep cap).
+        assert!(spare_items(&inv, &zone, &crafted, &no_worn).is_empty());
+
+        // Urgent make-room sells surplus trade goods to reach MAKE_ROOM_TARGET_FREE (2) slots,
+        // never selling the Mining Pick, the 4 Copper Bars owed to the quest, or the kept potions.
+        let sales = make_room_sales(&MakeRoomCx {
+            inv: &inv,
+            zone: &zone,
+            quests: &q,
+            skills: &skills,
+            tables: None,
+            known: Some(&known),
+            crafted: &crafted,
+            worn_ever: &no_worn,
+            urgent: true,
+        });
+        assert_eq!(
+            sales.iter().filter(|&&(_, cnt, _)| cnt == 0).count(),
+            MAKE_ROOM_TARGET_FREE
+        );
+        let sold_entries: Vec<u32> = sales
+            .iter()
+            .filter_map(|&(g, _, _)| {
+                inv.items()
+                    .find(|(_, st)| st.guid == g)
+                    .map(|(_, st)| st.entry)
+            })
+            .collect();
+        assert!(!sold_entries.contains(&2901), "must keep Mining Pick");
+        assert!(
+            !sold_entries.contains(&2840),
+            "must keep deliver Copper Bars"
+        );
+        assert!(!sold_entries.contains(&118), "must keep healing potions");
+        assert!(!sold_entries.contains(&2454), "must keep elixir");
+
+        // Also check real-inventory pack room check: when 6 bars sit in a full pack and `bars`
+        // holds 4 back (2 spendable), smithing a 2-bar vest leaves 4 bars in the real pack and
+        // has no slot for the vest, so `smith_pick` must return None instead of attempting it.
+        let mut full_bars = inv.clone();
+        full_bars.add(&zone.0.item, 2840, 2).unwrap(); // now 6 Copper Bars in same slot, still 0 free
+        assert_eq!(free_pack_slots(&full_bars), 0);
+        let spend = spendable(&full_bars, &q);
+        assert_eq!(spend.count_of(2840), 2);
+        assert!(
+            smith_pick(book, &q, &known, &skills, &spend, &full_bars, &zone.0.item).is_none(),
+            "smith_pick must check room against the real pack, not the shrunk spendable clone"
+        );
     }
 }
