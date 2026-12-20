@@ -64,10 +64,12 @@ single-spawn creatures, with optional `[[tier_override]]` by name), applied over
 VMaNGOS baseline when each creature spawns.
 
 On top of the tiers, `[[creature_override]]` rows tune one creature entry as an **elite**: `tier`,
-`hp_mult`, `damage_mult` and `attack_speed_mult` (over the tier and level rows), `drop` (items it
-always drops, once each, on top of its loot table), `when_quest` (the override applies once that
+`hp_mult`, `damage_mult` and `attack_speed_mult` (over the tier and level rows), `drops` (items it
+drops on top of its loot table, each rolled on its own at its `chance`: `{ item, chance }`, the chance
+in (0, 1] and 1 when left out), `when_quest` (the override applies once that
 quest is taken, in the log or handed in; a creature already standing whole picks it up at once and
-again after every respawn) and `[[creature_override.phase]]` rows. A phase fires once a fight when
+again after every respawn; an entry may have one row per quest, and the first listed whose quest is
+taken wins, so the later quest's row comes first) and `[[creature_override.phase]]` rows. A phase fires once a fight when
 its `below_hp` share of maximum health is passed: it can `say` a line in the chronicle, `call`
 `{ entry, count }` fighters from beside it (ordinary spawns of that creature, already on the hero,
 with no respawn row, sent away if the chase ends) and speed its swings with `attack_speed_mult`
@@ -77,10 +79,18 @@ Creatures have no armor in the fight, so there is no `armor_mult`.
 
 The one elite is **Garrick Padfoot at the capstone** (quest 28): `bounty_padfoot` turns on a Garrick
 with 6.4x the Boss tier's HP (about 8,900) and 0.95x its damage. Below 50% he calls two Defias
-Thugs, below 25% he swings 1.3x as fast, and he always drops a Jeweled Dagger, a vanilla uncommon
-dagger (required level 5) that `scripts/zones.psd1`'s `items` exports for him (another drop is
-an item named there, a re-export, then a change to `drop`). In quest 11 he is still the
-plain Boss. The bot cuts the called thugs down first, then goes back to him. In
+Thugs, below 25% he swings 1.3x as fast, and he drops three vanilla uncommons on top of his loot
+table, each rolled on its own: a Jeweled Dagger (80%, required level 5), and a Burnt Leather Vest
+and Burnt Leather Breeches (30% each), the two pieces of [Padfoot's Burnt Leathers](#item-sets).
+`scripts/zones.psd1`'s `items` exports them for him (another drop is an item named there, a
+re-export, then a row in `drops`). The rolls use the game's seeded `Rng`, so `HEARTHMOOR_SEED` runs
+are alike; each kill logs `hearthmoor: elite drop: <item> fell from Garrick Padfoot`. In quest 11
+(`padfoot`) he is still the plain Boss, stats and swing exactly the tier's, with a second, drops-only
+row (`when_quest = "padfoot"`): a 15% Jeweled Dagger. It is no elite (no phases, no `elite fight` in
+the log; `hearthmoor: Garrick Padfoot carries drops: ...` says it is on), and listed after the
+elite's row, so a Garrick standing whole when `bounty_padfoot` is taken becomes the elite at once,
+with the elite's own 80% dagger and set pieces instead. The bot cuts the called thugs down first,
+then goes back to him. In
 `HEARTHMOOR_AUTOQUEST` + `HEARTHMOOR_AUTOCRAFT` runs the fight is logged as
 `hearthmoor: elite fight: ... after <s>s; hero low <pct>%; called <n>; enraged <bool>`.
 
@@ -125,7 +135,7 @@ teaches one thing:
 | 8 | Thunder in the Ranks | Llane | Fighting crowds | Ensign Cloak |
 | 9 | The Echo Ridge Kobolds | McBride | — | Outfitter Belt |
 | 10 | Brigands in the Vineyard | McBride | Tougher foes | Layered Tunic |
-| 11 | The Man Behind the Mask | McBride | A boss: Garrick Padfoot | Pikeman Shield |
+| 11 | The Man Behind the Mask | McBride | A boss: Garrick Padfoot (plain Boss stats; 15% chance of a Jeweled Dagger) | Pikeman Shield |
 | 12 | Bars for the Armorer | Godric Rothgar | Smelting: hand in 4 Copper Bars (needs `scrap`) | Blacksmithing XP, Elixir of Minor Defense |
 | 13 | A Blade for the Watch | Godric → Deputy Willem | Smithing: craft a Copper Dagger | Blacksmithing XP, Elixir of Lion's Strength |
 | 14 | Herbs for Merissa | Merissa Stilwell | Herbalism: hand in 3 Peacebloom and 2 Silverleaf (needs `pelts`) | Herbalism XP |
@@ -142,7 +152,7 @@ teaches one thing:
 | 25 | Stolen Abbey Supplies | Brother Danil | Recover Abbey Supply Crates (10) | Attack, Strength & Defence XP |
 | 26 | Iron Defence | Llane Beshere | Reach Defence 18 | Tarnished Chain Vest |
 | 27 | Shadows at the Shack | Deputy Willem | Slay Defias Thugs (16) | Attack, Strength & Defence XP |
-| 28 | Bounty on Garrick Padfoot | Deputy Willem | Capstone: Garrick's Head, from an elite Garrick Padfoot (about 8,900 HP; calls two Defias Thugs below 50% HP and enrages below 25%; drops a Jeweled Dagger) | Small Lustrous Pearl |
+| 28 | Bounty on Garrick Padfoot | Deputy Willem | Capstone: Garrick's Head, from an elite Garrick Padfoot (about 8,900 HP; calls two Defias Thugs below 50% HP and enrages below 25%; drops a Jeweled Dagger at 80%, and the Burnt Leather Vest and Breeches at 30% each) | Small Lustrous Pearl |
 
 Quests 17-28 are the rest of vanilla Northshire, ending on the bounty on Garrick Padfoot.
 
@@ -190,6 +200,40 @@ per level (capped at 60%).
 session. A save from before items gets the starting kit and the items of the quests it had done.
 McBride and Llane stand indoors in the database. The content moves them outdoors
 (`npc_place`), because the camera cannot see under the abbey roof.
+
+### Item sets
+
+A set is gear worth more worn together, and it is Hearthmoor's own: data in `content/sets.toml`,
+not a row of the client's `ItemSet.dbc`. A `[[set]]` names its pieces (`item_template` entries) and
+its `[[set.bonus]]` rows say what `pieces` worn do for a **kit**, so the same pieces help a Warrior
+and a Rogue in their own way. A bonus is on while that many pieces are worn *and whole*: a piece at
+0 durability gives nothing, as broken armor never does, and it is on again once the piece is
+repaired. It follows the kit when the hero swaps (the other kit's row takes over). The effects are
+two kinds, and neither can fire anything by itself: `cost_cut` (a pressed ability costs less of its
+kit's resource) and `damage_vs` (a pressed ability hits a target with an effect harder). Abilities
+still fire only when pressed. The bonus text is made from the effects.
+
+| Set | Pieces | Warrior (2 pieces) | Rogue (2 pieces) |
+| --- | --- | --- | --- |
+| Padfoot's Burnt Leathers | Burnt Leather Vest, Burnt Leather Breeches (Garrick's drops) | Heroic Strike costs 3 less rage and deals 10% more damage to a Dazed target | Sinister Strike costs 5 less energy |
+
+Where it shows. The stock item tooltip's set block needs an `ItemSet.dbc` row and a spell per bonus,
+which a Hearthmoor-only set has not, so the set is text at the foot of each piece's tooltip
+(`sets::describe`, in the item's description): the set's name and how many pieces are worn, each
+piece (`(worn)`, `(broken)`), and the bonus of the kit that is active, green when on and grey when
+not. The hero's item query answer is rebuilt from what is worn and the kit, and answered again to
+the client whenever either changes, so a tooltip is never stale. Equipping the second piece writes
+`Set bonus active: <set> (2 pieces): <bonus>.` in the chronicle (and `Set bonus lost: ...` when a
+piece comes off or breaks; a kit swap alone is silent about the old kit). Each cast the bonus
+touches logs `hearthmoor: set bonus: Heroic Strike costs 25 rage (base 28)` and
+`... hit x1.10 harder, <damage> damage (x1.65 in all)`.
+
+The quest bot wears a set piece from its pack when it beats what is worn in the slot or completes
+the set (the other pieces are worn or carried), rechecked whenever the pack changes (one click at a
+time, five tries at most); any other new piece it wears once, as before. Burnt Leather pieces bind
+when equipped, so the stock bag asks first, and the bot clicks Okay on that question as a player
+would. A reward worn over a set piece takes the set off for a moment: the bot puts the piece back. The rules are checked by the tests (`sets.rs`) and, against the
+zone file, at start-up (`item sets:` warnings).
 
 ### Using items
 
@@ -345,6 +389,8 @@ The armorer is unchanged.
 - `HEARTHMOOR_GIVE=<key>:<count>[,...]` gives items into the backpack once the world is up (for
   example `HEARTHMOOR_GIVE=minor_healing_potion:2,elixir_of_lions_strength:1`).
 - `HEARTHMOOR_OPEN=1` opens the bags and the character window ten seconds in.
+- `HEARTHMOOR_TIP=1` pictures the stock tooltips of the worn chest and legs (`tip_chest.png`,
+  `tip_legs.png` in `HEARTHMOOR_SHOTS`) a few seconds after an item set bonus comes on.
 - `HEARTHMOOR_KIT=warrior|rogue` (default `warrior`) sets the hero's kit once the world is up, through
   the Skills panel's own swap (`HeroState::switch_kit`); the log says `hearthmoor: hero kit <id>`.
   With `HEARTHMOOR_AUTOQUEST` the bot plays whichever kit it has from the abilities' data alone (a

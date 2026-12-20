@@ -41,6 +41,8 @@
 //! - `HEARTHMOOR_OPEN=1` opens the stock bags and character window ten seconds in.
 //! - `HEARTHMOOR_GIVE=<key>:<count>[,...]` adds items to the hero's backpack once the world is up
 //!   (for example `minor_healing_potion:2,elixir_of_lions_strength:1`).
+//! - `HEARTHMOOR_TIP=1` pictures the stock tooltips of the worn chest and legs (`tip_chest`,
+//!   `tip_legs`, in `HEARTHMOOR_SHOTS`) a few seconds after an item set bonus comes on.
 //! - `HEARTHMOOR_KIT=warrior|rogue` (default `warrior`) sets the hero's kit once the world is up,
 //!   through the Skills panel's own swap (`HeroState::switch_kit`). The quest bot plays the kit's
 //!   abilities from their data and swaps out of combat to another kit only while an open `use`
@@ -155,6 +157,9 @@ pub(super) fn plugin(app: &mut App) {
     }
     if env_on("HEARTHMOOR_OPEN") {
         app.add_systems(Update, open_windows);
+    }
+    if env_on("HEARTHMOOR_TIP") {
+        app.add_systems(Update, show_set_tip);
     }
     if let Ok(spec) = std::env::var("HEARTHMOOR_GIVE") {
         let items = parse_give(&spec);
@@ -1109,6 +1114,52 @@ fn open_windows(
             .push("OpenAllBags() ToggleCharacter(\"PaperDollFrame\")".into());
     }
 }
+/// `HEARTHMOOR_TIP=1`: a few seconds after a set bonus comes on, shows the stock tooltip of the
+/// worn chest, then legs, centred on the screen, and pictures each.
+fn show_set_tip(
+    real: Res<Time<Real>>,
+    state: Res<HeroState>,
+    mut calls: ResMut<super::stockui::StockCalls>,
+    mut shots: ResMut<Shots>,
+    mut since: Local<Option<f32>>,
+    mut step: Local<u8>,
+) {
+    if state.set_bonus.is_empty() {
+        return;
+    }
+    let now = real.elapsed_secs();
+    let t0 = *since.get_or_insert(now);
+    let show = |slot: u8| {
+        format!(
+            "GameTooltip:SetOwner(UIParent, \"ANCHOR_NONE\") GameTooltip:ClearAllPoints() \
+             GameTooltip:SetPoint(\"CENTER\", UIParent, \"CENTER\", 0, 0) \
+             GameTooltip:SetInventoryItem(\"player\", {slot}) GameTooltip:Show()"
+        )
+    };
+    match *step {
+        0 if now >= t0 + 2.0 => {
+            calls.0.push(show(5));
+            shots.ask(now, 1.0, "tip_chest");
+            *step = 1;
+        }
+        1 if now >= t0 + 5.0 => {
+            calls.0.push(format!("GameTooltip:Hide() {}", show(7)));
+            shots.ask(now, 1.0, "tip_legs");
+            *step = 2;
+        }
+        2 if now >= t0 + 8.0 => {
+            calls.0.push("GameTooltip:Hide()".into());
+            *step = 3;
+        }
+        _ => {}
+    }
+}
+
+/// Clicks Okay on the stock "binds when equipped" question, as a player would.
+const CONFIRM_BIND: &str = "for i = 1, 4 do local f = getglobal(\"StaticPopup\" .. i) \
+    if f and f:IsShown() and (f.which == \"AUTOEQUIP_BIND\" or f.which == \"EQUIP_BIND\") then \
+    StaticPopup_OnClick(f, 1) end end";
+
 /// The bot wears what it is given, as a player would: each new piece in the pack is right-clicked
 /// through the stock bag's own call, and the bags and character window are pictured open. A piece
 /// once worn is not put back on when a newer one sends it to the pack.
@@ -1122,7 +1173,9 @@ fn wear_rewards(
     mut seen: Local<u32>,
     mut wait: Local<Option<(f32, u32)>>,
     mut known: Local<std::collections::HashSet<u32>>,
+    mut tried: Local<std::collections::HashMap<u32, (u8, f32)>>,
     mut later: Local<Vec<(f32, String)>>,
+    mut held: Local<bool>,
 ) {
     let now = real.elapsed_secs();
     // The clicks wait for the client to have the new item in its bag, as a player's would.
@@ -1133,7 +1186,8 @@ fn wear_rewards(
         }
         !due
     });
-    if *seen == b.rev {
+    // A piece held back by the spacing below is looked at again, bag change or none.
+    if *seen == b.rev && !*held {
         // Close the windows a little after they were pictured.
         if let Some((t, rev)) = *wait {
             if now >= t {
@@ -1147,12 +1201,15 @@ fn wear_rewards(
         return;
     }
     *seen = b.rev;
+    *held = false;
     known.extend(
         b.inv
             .items()
             .filter(|(slot, _)| *slot < super::inventory::EQUIP_END)
             .map(|(_, s)| s.entry),
     );
+    // A piece that took is no failure: only tries that left it in the pack count.
+    tried.retain(|entry, _| !b.inv.equipped().any(|(_, s)| s.entry == *entry));
     let wearable: Vec<u8> = b
         .inv
         .items()
@@ -1164,7 +1221,22 @@ fn wear_rewards(
                         && !(d.class == 2 && d.subclass == 14)
                         && super::inventory::meets_requirement(d, &skills).is_ok()
                 })
-                && known.insert(s.entry)
+                // A set piece is worn when it beats what is on or completes the set, whenever
+                // that becomes so (its partner may drop later); anything else once, as it came.
+                && match super::sets::bot_wants(super::sets::book(), s.entry, &b.inv, &zone) {
+                    // One click at a time (a second before the first lands would put the old
+                    // piece back on), and five tries at most, should the stock bag keep refusing.
+                    Some(wants) => {
+                        let (n, last) = tried.entry(s.entry).or_insert((0, f32::MIN));
+                        let go = wants && *n < 5 && now - *last >= 6.0;
+                        *held |= wants && *n < 5 && !go;
+                        if go {
+                            (*n, *last) = (*n + 1, now);
+                        }
+                        go
+                    }
+                    None => known.insert(s.entry),
+                }
         })
         .map(|(slot, _)| slot)
         .collect();
@@ -1179,6 +1251,14 @@ fn wear_rewards(
         let n = slot - super::inventory::PACK_FIRST + 1;
         info!("bot: wearing the piece in backpack slot {n}");
         later.push((now + 1.2, format!("UseContainerItem(0, {n})")));
+        // Binds when equipped: the stock bag asks first, and the bot answers Okay as a player would.
+        if b.inv
+            .get(slot)
+            .and_then(|st| zone.item(st.entry))
+            .is_some_and(|d| d.bonding == 2)
+        {
+            later.push((now + 1.8, CONFIRM_BIND.to_string()));
+        }
     }
     shots.ask(now, 2.2, &format!("worn_r{}", b.rev));
     *wait = Some((now + 3.0, b.rev));

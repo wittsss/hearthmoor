@@ -33,6 +33,7 @@ mod quests;
 mod realm;
 mod rng;
 mod save;
+mod sets;
 mod settings;
 mod skills;
 mod sounds;
@@ -80,6 +81,9 @@ impl Plugin for HearthmoorPlugin {
         }
         for problem in creatures::problems(&zone, &book) {
             warn!("hearthmoor: creature tuning: {problem}");
+        }
+        for problem in sets::problems(&zone) {
+            warn!("hearthmoor: item sets: {problem}");
         }
         let zone_items = data::Zone(zone.0.clone());
         let name = save.name.clone().unwrap_or_else(|| "Recruit".into());
@@ -189,6 +193,7 @@ impl Plugin for HearthmoorPlugin {
                 combat::sync_unlocks,
                 combat::hero_attacks,
                 (
+                    sets::sync_bonuses,
                     combat::cast_abilities,
                     combat::tick_effects,
                     creatures::phases,

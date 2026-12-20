@@ -175,6 +175,8 @@ pub(super) struct HeroState {
     pub(super) effects: Effects,
     /// The action bar, in slot order.
     pub(super) abilities: Vec<Ability>,
+    /// The item set bonuses on for this kit with what is worn ([`super::sets::sync_bonuses`]).
+    pub(super) set_bonus: super::sets::Active<'static>,
     /// Every point of damage the hero has dealt (swings, abilities and its bleeds, capped at the
     /// foe's health left), for the balance probe's damage per minute.
     pub(super) damage_done: f64,
@@ -196,6 +198,7 @@ impl Default for HeroState {
                 .into_iter()
                 .map(Ability::new)
                 .collect(),
+            set_bonus: super::sets::Active::default(),
             damage_done: 0.0,
         }
     }
@@ -249,12 +252,17 @@ impl HeroState {
         self.dealt(damage, true);
     }
 
+    /// What `def` costs the hero now: its own cost, less what a worn set takes off.
+    pub(super) fn cost_of(&self, def: &AbilityDef) -> f32 {
+        self.set_bonus.cost(def)
+    }
+
     /// Whether slot `i`'s button glows: it is ready, affordable, and what it pays off is there.
     pub(super) fn glows(&self, i: usize, target: Option<&Effects>) -> bool {
         self.abilities.get(i).is_some_and(|a| {
             a.unlocked
                 && a.left == 0.0
-                && self.resource >= a.def.cost
+                && self.resource >= self.cost_of(a.def)
                 && a.def.payoff(&self.effects, target)
         })
     }
@@ -610,7 +618,8 @@ pub(super) fn cast_abilities(
             state.abilities[i].refuse(&mut chronicle, why);
             continue;
         }
-        if state.resource < def.cost {
+        let cost = state.cost_of(def);
+        if state.resource < cost {
             let why = format!("{}: not enough {}.", def.name, state.kit.resource.name());
             state.abilities[i].refuse(&mut chronicle, why);
             continue;
@@ -645,8 +654,17 @@ pub(super) fn cast_abilities(
             continue;
         }
         state.abilities[i].left = def.cooldown;
-        state.resource = (state.resource - def.cost).max(0.0);
+        state.resource = (state.resource - cost).max(0.0);
         state.calm_t = 0.0;
+        if cost != def.cost {
+            info!(
+                "hearthmoor: set bonus: {} costs {} {} (base {})",
+                def.name,
+                cost,
+                state.kit.resource.name(),
+                def.cost
+            );
+        }
         fx.cast(hero_e, def.spell, hits);
         let swing = swing_damage(skills.level(Skill::Strength), weapon);
         let level = skills.levels();
@@ -665,10 +683,13 @@ pub(super) fn cast_abilities(
             }
             connected += 1;
             // The bonus reads the target as it stands, before this ability sets anything on it.
-            let mult = def.damage_mult(afflictions.on(e));
-            if mult > 1.0 {
+            let base_mult = def.damage_mult(afflictions.on(e));
+            if base_mult > 1.0 {
                 bonus = true;
             }
+            // A worn set may make it hit harder still.
+            let set_mult = state.set_bonus.damage_mult(def, afflictions.on(e));
+            let mult = base_mult * set_mult;
             let result = def.land(afflictions.on(e), swing, level);
             for effect in &result.applied {
                 fx.word(e, effect.name().to_string(), units::COLOR_EFFECT);
@@ -677,6 +698,12 @@ pub(super) fn cast_abilities(
                 Some(base) => {
                     let (dmg, crit) =
                         roll(&mut rng, base * mult * state.effects.damage_dealt_mult());
+                    if set_mult != 1.0 {
+                        info!(
+                            "hearthmoor: set bonus: {} hit x{set_mult:.2} harder, {dmg:.0} damage (x{mult:.2} in all)",
+                            def.name
+                        );
+                    }
                     fx.damage(e, dmg, crit);
                     flash(&mut commands, e, time.elapsed_secs());
                     dealt += dmg.min(c.hp);
