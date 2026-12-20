@@ -93,7 +93,7 @@ plain Boss. The bot cuts the called thugs down first, then goes back to him. In
 Abilities do not level; they unlock at a skill level, and some also need a trainer quest. They are
 data in `content/abilities.toml` (cooldown, resource cost, hit, effects), and each builds on an
 earlier one's effect. Warrior abilities spend Rage (built from white swings, bleeds and damage
-taken; spenders do not refund Rage); Rogue abilities spend regenerating Energy (15/s). Both
+taken; spenders do not refund Rage); Rogue abilities spend regenerating Energy (16.5/s). Both
 Heroic Strike and Sinister Strike are gated behind Llane's trainer quest so both kits start equal:
 
 | Key | Warrior / Rogue | Unlock | Does |

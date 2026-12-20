@@ -955,7 +955,7 @@ mod tests {
     /// The plan gate: rogue damage per minute within 15% of the warrior's. Held at the elite
     /// Garrick capstone's levels, in a fight long enough that the resource, not the opening
     /// burst, sets the pace (a bot run: the warrior took 58 s to fell Garrick, the rogue 119 s
-    /// when Sinister Strike cost 40 Energy against a 11.5/s regen).
+    /// when Sinister Strike cost 40 Energy against an 11.5/s regen).
     #[test]
     fn warrior_and_rogue_sustained_dpm_within_15_percent_at_the_capstone() {
         for (secs, resting) in [(60.0, true), (60.0, false), (120.0, false)] {

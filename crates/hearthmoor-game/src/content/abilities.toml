@@ -93,7 +93,7 @@ max = 100.0
 gain_dealt = 0.0
 gain_taken = 0.0
 decay = 0.0
-regen = 15.0
+regen = 16.5
 
 # Quick strike: builds Sundered stacks, and hits harder into Dazed or Bleeding foes.
 [[ability]]
