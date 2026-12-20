@@ -89,26 +89,31 @@ its name and a bar that fills over `windup_s`. No swings land while it fills. Wh
 blow lands: **if the foe is Dazed at that moment it stumbles**, the blow does `stumble_mult` of its
 damage and the hero gets an Opening (so a Warrior can answer with Revenge, which Dazes again);
 otherwise it lands whole. A bandage is the same bar in green: the foe stops swinging, heals `heal`
-evenly over `over_s`, and damage does not stop it, but **a Bleeding foe cannot bandage**: a bandage
-that begins on a Bleeding foe, or one a bleed is laid on while it binds, soaks through (`fail_say`)
-and the row is spent either way. Both are once per row per fight; they wait on each other (a bandage
+evenly over `over_s`, and damage does not stop it. It begins by tearing off the old wrapping,
+which **clears any Bleeding on the foe**, and **a bleed laid on it while it binds** soaks the
+bandage through (`fail_say`); the row is spent either way, so a bleed pressed ahead of time is
+wasted and the bleed that counts is the one pressed during the bar. Both are once per row per fight; they wait on each other (a bandage
 begins when no blow is winding, and no wind-up begins while a bandage binds), and all of it resets
 when the foe is whole again at home.
 
 The one elite is **Garrick Padfoot at the capstone** (quest 28): `bounty_padfoot` turns on a Garrick
-with 10.5x the Boss tier's HP (about 14,650) and 1.05x its damage, and a fight that takes thought
-(the numbers are `content/creatures.toml`'s; the fight lasts about 70 to 110 game seconds for a
-hero that answers it):
+with 10.5x the Boss tier's HP (about 14,650) and 0.95x its damage, and a fight that takes thought
+(the numbers are `content/creatures.toml`'s; the fight lasts about 65 to 75 game seconds for a
+hero that answers it, and 75 to 100 for one that mashes):
 
 - **A heavy strike about every 15 s** (the first 10 s in). Garrick says "draws back his blade!", the
-  bar under the target frame fills for 2 s, and the blow lands at 3x a swing. If he is **Dazed** as
-  it lands he stumbles, "his blow gone wide": half damage, and the hero gets an Opening. Thunder
-  Clap, Gouge or Revenge answers it, and Revenge answers the stumble.
-- **A bandage at 50% and at 25% health.** He stops swinging and heals 15% of his maximum over 3 s;
-  damage does not stop him, **Bleeding does** (Rend, Rupture): a bandage that begins on a Bleeding
-  Garrick, or one a bleed is laid on while he binds, "soaks through". Keeping Rend or Rupture on him
-  through those two marks costs a few points of Rage or Energy; without it he heals about 30% of
-  his health back (about 4,400 HP, over 6 s).
+  bar under the target frame fills for 2 s, and the blow lands at 10x a swing (about 55 to 60 HP,
+  15% of a capstone hero's health). If he is **Dazed** as it lands he stumbles, "his blow gone
+  wide": half of that, and the hero gets an Opening. Thunder Clap, Gouge or Revenge answers it,
+  and Revenge answers the stumble.
+- **A bandage at 50% and at 25% health.** He stops swinging and heals 20% of his maximum (about
+  2,900 HP) over 3 s. Damage does not stop him; **a fresh bleed does** (Rend, Rupture). He tears
+  off the old wrapping as he starts, so a bleed already on him is cleared and does not count: the
+  Rend or Rupture has to be pressed *while he binds* (the green bar is the cue, three seconds), and
+  one that is on cooldown or unaffordable at that moment lets him heal. So the bleed is held back
+  (off cooldown, its Rage or Energy kept) as the mark nears, and that costs the damage it would
+  have done. A hero that does so is rewarded; one that presses Rend on cooldown finds it
+  just used.
 - **The adds and the enrage stay.** Below 50% he calls two Defias Thugs, below 25% he swings 1.3x as
   fast, and the fighters he calls come first.
 
@@ -187,7 +192,7 @@ teaches one thing:
 | 25 | Stolen Abbey Supplies | Brother Danil | Recover Abbey Supply Crates (10) | Attack, Strength & Defence XP |
 | 26 | Iron Defence | Llane Beshere | Reach Defence 18 | Tarnished Chain Vest |
 | 27 | Shadows at the Shack | Deputy Willem | Slay Defias Thugs (16) | Attack, Strength & Defence XP |
-| 28 | Bounty on Garrick Padfoot | Deputy Willem | Capstone: Garrick's Head, from an elite Garrick Padfoot (about 14,650 HP; a telegraphed heavy strike every 15 s that a Dazed Garrick stumbles through; a bandage at 50% and 25% that a bleed spoils; calls two Defias Thugs below 50% HP and enrages below 25%; drops a Jeweled Dagger at 80%, and the Burnt Leather Vest and Breeches at 30% each) | Small Lustrous Pearl |
+| 28 | Bounty on Garrick Padfoot | Deputy Willem | Capstone: Garrick's Head, from an elite Garrick Padfoot (about 14,650 HP; a telegraphed heavy strike every 15 s that a Dazed Garrick stumbles through; a bandage at 50% and 25% that a bleed laid on while he binds spoils; calls two Defias Thugs below 50% HP and enrages below 25%; drops a Jeweled Dagger at 80%, and the Burnt Leather Vest and Breeches at 30% each) | Small Lustrous Pearl |
 
 Quests 17-28 are the rest of vanilla Northshire, ending on the bounty on Garrick Padfoot.
 
@@ -392,8 +397,8 @@ The armorer is unchanged.
   character window before and after. Fighters an elite foe calls to its side are cut down first.
   Against an elite foe's mechanics it plays them like a player who watches the bar: it Dazes a
   heavy strike's wind-up (holding its Daze and the resource for it as the next one nears, and not
-  minding whom an area Daze wakes), keeps a bleed on as a bandage would start and lays one on a
-  bandage under way, and cuts down the fighters the foe calls first.
+  minding whom an area Daze wakes), holds its bleed (off cooldown, its cost saved) as a bandage
+  nears, stays on him through the mark and lays the bleed on the bandage as he binds, and cuts down the fighters the foe calls first.
 - `HEARTHMOOR_NAIVE=1` plays the same bot without that, for measuring what the mechanics ask (never
   for a real run): against an elite foe with mechanics it mashes every ability that is ready and
   affordable in slot order, holds nothing back, and never turns on the fighters the foe calls.

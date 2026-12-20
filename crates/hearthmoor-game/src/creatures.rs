@@ -2026,8 +2026,8 @@ mod tests {
         let t = tuning_from("");
         let s = t.creature_override[0].strike.as_ref().unwrap();
         assert!(
-            (4.0..=6.0).contains(&s.damage_mult),
-            "a firm blow is about five swings, not {}",
+            s.damage_mult >= 4.0,
+            "a firm blow is a real chunk (several swings), not {}",
             s.damage_mult
         );
         assert_eq!(s.stumble_mult, 0.5, "a stumble is half of it");
