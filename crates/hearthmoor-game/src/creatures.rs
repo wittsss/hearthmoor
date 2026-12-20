@@ -1147,7 +1147,10 @@ pub(super) fn phases(
                 } else {
                     "fell"
                 };
-                info!("{}", fight.summary(&c.name, what));
+                // A foe that only stood a moment (a leash, a hero risen beside it) is not a fight.
+                if fight.t >= 5.0 || !c.alive() || state.dead() {
+                    info!("{}", fight.summary(&c.name, what));
+                }
                 *fight = EliteFight::default();
             }
         }
@@ -1544,11 +1547,35 @@ mod tests {
             phase("below_hp = 0.5\nsay = \"x\"")
         );
         assert!(bad(&twice).contains("used twice"));
-        let strike = |body: &str| {
-            format!(
-                "{base}[creature_override.strike]\nevery_s = 15\nwindup_s = 2\ndamage_mult = 3\n\
-                 stumble_mult = 0.5\nsay = \"a\"\nstumble_say = \"b\"\n{body}\n"
-            )
+        // A table of `defaults` with the one `key = value` of `over` replacing or adding to them.
+        let table = |defaults: &[(&str, &str)], over: &str| {
+            let (key, value) = over.split_once(" = ").unwrap_or(("", ""));
+            let mut rows: Vec<(String, String)> = defaults
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect();
+            match rows.iter_mut().find(|(k, _)| k == key) {
+                Some(row) => row.1 = value.into(),
+                None if !key.is_empty() => rows.push((key.into(), value.into())),
+                None => {}
+            }
+            rows.iter()
+                .map(|(k, v)| format!("{k} = {v}\n"))
+                .collect::<String>()
+        };
+        let strike = |over: &str| {
+            let rows = table(
+                &[
+                    ("every_s", "15"),
+                    ("windup_s", "2"),
+                    ("damage_mult", "3"),
+                    ("stumble_mult", "0.5"),
+                    ("say", "\"a\""),
+                    ("stumble_say", "\"b\""),
+                ],
+                over,
+            );
+            format!("{base}[creature_override.strike]\n{rows}")
         };
         assert_eq!(bad(&strike("")), "");
         assert!(bad(&strike("first_s = 0")).contains("first_s 0"));
@@ -1557,14 +1584,20 @@ mod tests {
         assert!(bad(&strike("damage_mult = 0")).contains("damage_mult 0"));
         assert!(bad(&strike("stumble_mult = 1.5")).contains("stumble_mult 1.5"));
         assert!(bad(&strike("say = \" \"")).contains("needs a say"));
-        let bandage = |body: &str| {
-            format!(
-                "{base}[[creature_override.bandage]]\nbelow_hp = 0.5\nheal = 0.15\nover_s = 3\n\
-                 say = \"a\"\nfail_say = \"b\"\n{body}\n"
-            )
+        let bandage = |over: &str| {
+            let rows = table(
+                &[
+                    ("below_hp", "0.5"),
+                    ("heal", "0.15"),
+                    ("over_s", "3"),
+                    ("say", "\"a\""),
+                    ("fail_say", "\"b\""),
+                ],
+                over,
+            );
+            format!("{base}[[creature_override.bandage]]\n{rows}")
         };
         assert_eq!(bad(&bandage("")), "");
-        assert!(bad(&bandage("")).is_empty());
         assert!(bad(&bandage("heal = 0")).contains("heal 0"));
         assert!(bad(&bandage("heal = 1.5")).contains("heal 1.5"));
         assert!(bad(&bandage("over_s = 0")).contains("over_s 0"));
@@ -1868,7 +1901,7 @@ mod tests {
     ) {
         let ov = c.elite_override().expect("an elite");
         let mut store = ObjectStore::default();
-        let dt = 0.05;
+        let dt: f32 = 0.05;
         let mut left = secs;
         while left > 1e-4 {
             let d = dt.min(left);

@@ -24,6 +24,15 @@
 //!   With the quest bot it takes a detour only in the gaps between the quest bot's own steps.
 //!   Milestones (`Mining 5`, `Blacksmithing 10`, `Herbalism 5`, `Alchemy 5`, ...) are logged with
 //!   the ore, herbs, bars, pieces and potions so far, and ride the balance CSV (below).
+//!   Against an elite foe's mechanics (a heavy blow that winds up, a bandage) it answers them like
+//!   a player who watches the bar: it Dazes a wind-up (keeping its Daze and the resource for it as
+//!   the next one nears, and not caring whom a Thunder Clap wakes), keeps a bleed on as a bandage
+//!   would start and spoils one under way, and cuts down the fighters the foe calls first.
+//!   `HEARTHMOOR_NAIVE=1` is the same bot played without that, for measuring what the mechanics ask:
+//!   against such a foe it mashes every ability that is ready and affordable in slot order and
+//!   never turns on its called fighters; `HEARTHMOOR_NAIVE=2` mashes but still cuts the called
+//!   fighters down first. A picture is taken of the first wind-up and the first bandage when
+//!   `HEARTHMOOR_SHOTS` is set (`windup.png`, `bandage.png`).
 //! - `HEARTHMOOR_TOUR=1` stands the hero beside each quest person in turn, logs whether they stand
 //!   indoors, and takes a picture of each, then quits.
 //! - `HEARTHMOOR_SPEED=<x>` runs game time `x` times as fast (0.1 to 16); the virtual clock's
@@ -1950,6 +1959,14 @@ fn autoquest(
             .and_then(|e| creatures.get(e).ok())
             .filter(|(_, _, c)| c.alive())
             .and_then(|(_, _, c)| foe_cx(c));
+        // A picture of the first wind-up and the first bandage, with the bar showing.
+        if let Some(f) = foe {
+            if f.winding {
+                shots.ask(now, 0.5, "windup");
+            } else if f.bandaging {
+                shots.ask(now, 0.5, "bandage");
+            }
+        }
         let plan = match foe {
             Some(_) if naive() => naive_plan(&state, in_reach),
             Some(foe) => {
@@ -1978,7 +1995,7 @@ fn autoquest(
                 in_reach,
                 target.attacking || hunted,
                 near_within,
-                &idle_within,
+                idle_within,
                 crowd,
                 Hold::default(),
             ),
@@ -5906,7 +5923,7 @@ mod tests {
         plan_ability(state, Some(fx), true, true, |_| 1, |_| 0, None)
     }
 
-    fn foe(winding: bool, strike_in: Option<f32>, share: f32, below: Option<f32>) -> FoeCx {
+    fn watch(winding: bool, strike_in: Option<f32>, share: f32, below: Option<f32>) -> FoeCx {
         FoeCx {
             winding,
             bandaging: false,
@@ -5941,7 +5958,7 @@ mod tests {
             } else {
                 "gouge"
             };
-            let winding = foe(true, Some(0.0), 0.9, Some(0.5));
+            let winding = watch(true, Some(0.0), 0.9, Some(0.5));
             // A blow winding up on a foe that is not Dazed: Daze it, ahead of the rotation.
             assert_eq!(key(mechanics_pick(&kit, None, &winding)), Some(dazer));
             // Already Dazed: nothing to add, and the Daze is kept back, not pressed again.
@@ -5950,7 +5967,7 @@ mod tests {
             assert_eq!(mechanics_pick(&kit, Some(&dazed), &winding), None);
             assert_ne!(held_for(&kit, Some(&dazed), &winding).slots, 0);
             // No blow in sight: nothing forced.
-            let calm = foe(false, Some(6.0), 0.9, Some(0.5));
+            let calm = watch(false, Some(6.0), 0.9, Some(0.5));
             assert_eq!(mechanics_pick(&kit, None, &calm), None);
             // The next wind-up begins before the Daze would be ready again: it is kept for it.
             let cd = kit
@@ -5960,39 +5977,39 @@ mod tests {
                 .unwrap()
                 .def
                 .cooldown;
-            let near = foe(false, Some(cd - 1.0), 0.9, Some(0.5));
+            let near = watch(false, Some(cd - 1.0), 0.9, Some(0.5));
             let held = held_for(&kit, None, &near);
             let slot = kit
                 .abilities
                 .iter()
                 .position(|a| a.def.key == dazer)
                 .unwrap();
-            assert_eq!(held, 1 << slot, "{} held for the wind-up", dazer);
+            assert_eq!(held.slots, 1 << slot, "{} held for the wind-up", dazer);
             assert_eq!(
-                wanted_ability(&kit, None, true, false, |_| 1, |_| 0, None, held)
+                wanted_ability(&kit, None, true, false, |_| 1, |_| 0, None, held.slots)
                     .map(|i| kit.abilities[i].def.key.as_str())
                     .filter(|k| *k == dazer),
                 None
             );
             // Far from the next one, the Daze is the rotation's to use.
-            let far = foe(false, Some(cd + 5.0), 0.9, Some(0.5));
+            let far = watch(false, Some(cd + 5.0), 0.9, Some(0.5));
             assert_eq!(held_for(&kit, None, &far), Hold::default());
             // A foe with no heavy blow holds nothing.
             assert_eq!(
-                held_for(&kit, None, &foe(false, None, 0.9, None)),
+                held_for(&kit, None, &watch(false, None, 0.9, None)),
                 Hold::default()
             );
             // Within a few seconds of a wind-up it saves what the Daze costs, and no sooner.
             let cost = kit.abilities[slot].def.cost;
             assert_eq!(
-                held_for(&kit, None, &foe(false, Some(2.0), 0.9, None)).reserve,
+                held_for(&kit, None, &watch(false, Some(2.0), 0.9, None)).reserve,
                 cost
             );
             assert_eq!(
                 held_for(
                     &kit,
                     None,
-                    &foe(false, Some(RESERVE_LEAD_S + 1.0), 0.9, None)
+                    &watch(false, Some(RESERVE_LEAD_S + 1.0), 0.9, None)
                 )
                 .reserve,
                 0.0
@@ -6001,7 +6018,7 @@ mod tests {
             let mut long = Effects::default();
             long.apply(Effect::Dazed, 0.0);
             assert_eq!(
-                held_for(&kit, Some(&long), &foe(false, Some(1.0), 0.9, None)).reserve,
+                held_for(&kit, Some(&long), &watch(false, Some(1.0), 0.9, None)).reserve,
                 0.0
             );
         }
@@ -6019,11 +6036,11 @@ mod tests {
             };
             // Health still well above the mark: no bleed for it yet.
             assert_eq!(
-                mechanics_pick(&kit, None, &foe(false, None, 0.7, Some(0.5))),
+                mechanics_pick(&kit, None, &watch(false, None, 0.7, Some(0.5))),
                 None
             );
             // Within the lead of the mark: a bleed goes on, unless one is up with time to spare.
-            let close = foe(false, None, 0.5 + BLEED_LEAD / 2.0, Some(0.5));
+            let close = watch(false, None, 0.5 + BLEED_LEAD / 2.0, Some(0.5));
             assert_eq!(key(mechanics_pick(&kit, None, &close)), Some(bleeder));
             let mut bleeding = Effects::default();
             bleeding.apply(Effect::Bleeding, 40.0);
@@ -6036,11 +6053,11 @@ mod tests {
             );
             // Past the mark with no bandage begun (all spent): nothing to do.
             assert_eq!(
-                mechanics_pick(&kit, None, &foe(false, None, 0.4, None)),
+                mechanics_pick(&kit, None, &watch(false, None, 0.4, None)),
                 None
             );
             // A bandage under way on a foe that is not bleeding: spoil it now.
-            let mut binding = foe(false, None, 0.52, Some(0.25));
+            let mut binding = watch(false, None, 0.52, Some(0.25));
             binding.bandaging = true;
             assert_eq!(key(mechanics_pick(&kit, None, &binding)), Some(bleeder));
             assert_eq!(mechanics_pick(&kit, Some(&bleeding), &binding), None);
