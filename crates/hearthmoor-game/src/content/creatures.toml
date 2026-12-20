@@ -50,6 +50,14 @@ damage = 1.22
 #           left out): `drops = [{ item = 1917, chance = 0.8 }, { item = 2961, chance = 0.3 }]`
 #   [[creature_override.phase]]  below_hp (share of max HP, once per fight), then any of
 #                                say, call = { entry, count }, attack_speed_mult (an enrage)
+#   [creature_override.strike]   a telegraphed heavy blow: every_s between one landing and the next
+#                                wind-up, first_s before the first, windup_s of wind-up (the target
+#                                frame shows a bar and `say` is told), damage_mult times a swing;
+#                                Dazed as it lands the foe stumbles: stumble_mult of that, say
+#                                `stumble_say`, and the hero gets an Opening
+#   [[creature_override.bandage]]  below_hp (share of max HP, once per row per fight): the foe
+#                                stops swinging and heals `heal` (share of max HP) over `over_s`;
+#                                damage does not stop it, a bleed does (fail_say)
 #
 # Garrick Padfoot, back at the vineyard shack with his crew for `bounty_padfoot`: the capstone is
 # an elite fight. The earlier `padfoot` quest meets him as the plain boss. His own drops are
@@ -60,13 +68,37 @@ damage = 1.22
 entry = 103
 when_quest = "bounty_padfoot"
 tier = "boss"
-hp_mult = 6.4
-damage_mult = 0.95
+hp_mult = 10.5
+damage_mult = 1.05
 drops = [
     { item = 1917, chance = 0.8 }, # Jeweled Dagger
     { item = 2961, chance = 0.3 }, # Burnt Leather Vest
     { item = 2962, chance = 0.3 }, # Burnt Leather Breeches
 ]
+
+[creature_override.strike]
+name = "Heavy strike"
+every_s = 15.0
+first_s = 10.0
+windup_s = 2.0
+damage_mult = 3.0
+stumble_mult = 0.5
+say = "Garrick Padfoot draws back his blade!"
+stumble_say = "Garrick Padfoot stumbles, his blow gone wide!"
+
+[[creature_override.bandage]]
+below_hp = 0.5
+heal = 0.15
+over_s = 3.0
+say = "Garrick Padfoot stops to bandage his wounds."
+fail_say = "Garrick Padfoot's bandage soaks through!"
+
+[[creature_override.bandage]]
+below_hp = 0.25
+heal = 0.15
+over_s = 3.0
+say = "Garrick Padfoot binds his wounds once more."
+fail_say = "Garrick Padfoot's bandage soaks through!"
 
 [[creature_override.phase]]
 below_hp = 0.5

@@ -805,10 +805,16 @@ pub(super) fn creature_attacks(
             continue;
         }
         c.swing_t = (c.swing_t - dt).max(0.0);
-        let gap = flat(tf.translation - me.translation).length() - c.radius;
-        if gap > MELEE_REACH || c.swing_t > 0.0 {
+        // Winding up a heavy blow or binding a wound, it swings no ordinary blows.
+        if c.busy() {
             continue;
         }
+        let gap = flat(tf.translation - me.translation).length() - c.radius;
+        // A heavy blow that has wound up lands the moment it is in reach, ahead of the swing timer.
+        if gap > MELEE_REACH || (c.swing_t > 0.0 && !c.strike_waits()) {
+            continue;
+        }
+        let heavy = c.take_strike();
         c.swing_t = c.attack_s;
         state.calm_t = 0.0;
         benilla_app::host::index_local(&mut commands, c_guid.0, e);
@@ -816,11 +822,17 @@ pub(super) fn creature_attacks(
         if blocked {
             fx.avoid(hero_e, "Block");
         } else {
-            let (raw, crit) = roll(&mut rng, c.damage);
+            let (raw, crit) = roll(&mut rng, c.damage * heavy.unwrap_or(1.0));
             let dmg = (raw
                 * (1.0 - mitigation(defence, armor, c.level))
                 * state.effects.damage_taken_mult())
             .max(1.0);
+            if let Some(mult) = heavy {
+                info!(
+                    "hearthmoor: {} heavy strike (x{mult:.2} a swing) hits for {dmg:.0}",
+                    c.name
+                );
+            }
             state.hp -= dmg;
             fx.melee_swing(e, c_guid.0, hero_e, hero_guid.0, dmg, crit);
             // Over the link the number waits for the impact ([`land_swings`]).

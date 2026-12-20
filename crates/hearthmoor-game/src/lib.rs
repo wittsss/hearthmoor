@@ -229,6 +229,7 @@ impl Plugin for HearthmoorPlugin {
                 ui::refresh_bar,
                 consume::refresh_hud,
                 ui::refresh_target,
+                ui::refresh_cast,
                 ui::refresh_chronicle,
                 dialog::draw_dialog,
                 dialog::draw_tracker,

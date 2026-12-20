@@ -21,6 +21,9 @@ pub(super) const DIM: u32 = 0x9A8F80;
 pub(super) const BAR_BG: u32 = 0x0B0806;
 const HEALTH: u32 = 0x3FB04A;
 const ENEMY_HEALTH: u32 = 0xC8382E;
+/// A foe's heavy blow winding up, and its bandage being bound.
+const CAST_BLOW: u32 = 0xE8841C;
+const CAST_BANDAGE: u32 = 0x6FBF73;
 /// An ability button whose payoff is ready: a bright edge over a warm fill.
 const GLOW: u32 = 0xFFE680;
 const GLOW_FILL: u32 = 0x4A3510;
@@ -186,6 +189,13 @@ pub(super) struct TargetName;
 pub(super) struct TargetFill;
 #[derive(Component)]
 pub(super) struct TargetHp;
+/// The bar under the target frame that shows a foe's heavy blow winding up or its bandage.
+#[derive(Component)]
+pub(super) struct CastRoot;
+#[derive(Component)]
+pub(super) struct CastName;
+#[derive(Component)]
+pub(super) struct CastFill;
 #[derive(Component)]
 pub(super) struct ChronicleLine(usize);
 
@@ -476,6 +486,28 @@ pub(super) fn setup(
             (text(f, "", 16.0, GOLD), TargetName),
             bar(12.0, ENEMY_HEALTH, TargetFill),
             (text(f, "", 12.0, TEXT), TargetHp),
+        ],
+    ));
+
+    // A foe's wind-up or bandage, just under the target frame: seen whoever is targeted.
+    commands.spawn((
+        panel(Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(96.0),
+            left: Val::Percent(50.0),
+            margin: UiRect::left(Val::Px(-150.0)),
+            width: Val::Px(300.0),
+            padding: UiRect::all(Val::Px(8.0)),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(4.0),
+            display: Display::None,
+            ..default()
+        }),
+        GlobalZIndex(300),
+        CastRoot,
+        children![
+            (text(f, "", 15.0, GOLD), CastName),
+            bar(12.0, CAST_BLOW, CastFill),
         ],
     ));
 
@@ -1102,6 +1134,47 @@ pub(super) fn refresh_target(
     }
     for mut n in &mut fill {
         n.width = Val::Percent((c.hp / c.max_hp.max(1.0)).clamp(0.0, 1.0) * 100.0);
+    }
+}
+
+/// Shows what a foe is doing that the hero can answer: the wind-up of a heavy blow (Daze it to make
+/// it stumble) or a bandage being bound (a bleed spoils it). Whoever is targeted, the foe whose
+/// act is furthest along is shown.
+#[allow(clippy::type_complexity)] // one Bevy system's disjoint UI queries
+pub(super) fn refresh_cast(
+    creatures: Query<&Creature>,
+    mut root: Query<&mut Node, (With<CastRoot>, Without<CastFill>)>,
+    mut name: Query<&mut Text, With<CastName>>,
+    mut fill: Query<(&mut Node, &mut BackgroundColor), (With<CastFill>, Without<CastRoot>)>,
+) {
+    let act = creatures
+        .iter()
+        .filter(|c| c.alive())
+        .filter_map(|c| c.act().map(|a| (c, a)))
+        .max_by(|a, b| a.1.frac.total_cmp(&b.1.frac));
+    for mut n in &mut root {
+        let want = if act.is_some() {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if n.display != want {
+            n.display = want;
+        }
+    }
+    let Some((c, a)) = act else { return };
+    for mut t in &mut name {
+        let label = format!("{}: {}", c.name, a.label);
+        if t.0 != label {
+            t.0 = label;
+        }
+    }
+    for (mut n, mut bg) in &mut fill {
+        n.width = Val::Percent(a.frac * 100.0);
+        let color = rgb(if a.blow { CAST_BLOW } else { CAST_BANDAGE });
+        if bg.0 != color {
+            bg.0 = color;
+        }
     }
 }
 
