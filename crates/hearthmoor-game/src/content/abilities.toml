@@ -93,7 +93,7 @@ max = 100.0
 gain_dealt = 0.0
 gain_taken = 0.0
 decay = 0.0
-regen = 11.5
+regen = 16.5
 
 # Quick strike: builds Sundered stacks, and hits harder into Dazed or Bleeding foes.
 [[ability]]
@@ -105,7 +105,7 @@ slot = 1
 unlock = { skill = "attack", level = 1 }
 cooldown = 0.5
 cost = 40.0
-hit = { swing = 0.8, per_level = 1.8, level_skill = "attack" }
+hit = { swing = 1.1, per_level = 2.6, level_skill = "attack" }
 applies = [{ effect = "sundered" }]
 bonus_vs = [{ effect = "dazed", mult = 1.25 }, { effect = "bleeding", mult = 1.15 }]
 
@@ -119,7 +119,7 @@ slot = 2
 unlock = { skill = "strength", level = 5 }
 cooldown = 10.0
 cost = 20.0
-hit = { flat = 6.0, per_level = 2.0, level_skill = "strength" }
+hit = { flat = 9.0, per_level = 3.0, level_skill = "strength" }
 applies = [{ effect = "dazed" }]
 
 # Tears a deep wound: no blow of its own, but 12 s of bleeding scaling with Attack.
@@ -131,8 +131,8 @@ spell = 1943
 slot = 3
 unlock = { skill = "attack", level = 10 }
 cooldown = 12.0
-cost = 25.0
-applies = [{ effect = "bleeding", power = { swing = 1.25, per_level = 3.2, level_skill = "attack" } }]
+cost = 22.0
+applies = [{ effect = "bleeding", power = { swing = 1.8, per_level = 6.5, level_skill = "attack" } }]
 
 # Heavy finisher: scales with every Sundered stack (spending them) and punishes Bleeding or Dazed foes.
 [[ability]]
@@ -143,10 +143,10 @@ spell = 2098
 slot = 4
 unlock = { skill = "defence", level = 10 }
 cooldown = 6.0
-cost = 35.0
-hit = { swing = 1.35, per_level = 3.5, level_skill = "defence" }
+cost = 30.0
+hit = { swing = 2.6, per_level = 5.5, level_skill = "defence" }
 bonus_vs = [
-    { effect = "sundered", per_stack = 0.15 },
+    { effect = "sundered", per_stack = 0.35 },
     { effect = "bleeding", mult = 1.25 },
     { effect = "dazed", mult = 1.2 },
 ]
