@@ -63,6 +63,27 @@ by level and tier (`normal` and `boss`, where `boss` covers VMaNGOS `rank > 0` o
 single-spawn creatures, with optional `[[tier_override]]` by name), applied over the exported
 VMaNGOS baseline when each creature spawns.
 
+On top of the tiers, `[[creature_override]]` rows tune one creature entry as an **elite**: `tier`,
+`hp_mult`, `damage_mult` and `attack_speed_mult` (over the tier and level rows), `drop` (items it
+always drops, once each, on top of its loot table), `when_quest` (the override applies once that
+quest is taken, in the log or handed in; a creature already standing whole picks it up at once and
+again after every respawn) and `[[creature_override.phase]]` rows. A phase fires once a fight when
+its `below_hp` share of maximum health is passed: it can `say` a line in the chronicle, `call`
+`{ entry, count }` fighters from beside it (ordinary spawns of that creature, already on the hero,
+with no respawn row, sent away if the chase ends) and speed its swings with `attack_speed_mult`
+(an enrage). Phases and the swing rate reset when it is whole again at home. The rows are checked
+against the zone file and the quests at start-up (`creature tuning:` warnings) and by the tests.
+Creatures have no armor in the fight, so there is no `armor_mult`.
+
+The one elite is **Garrick Padfoot at the capstone** (quest 28): `bounty_padfoot` turns on a Garrick
+with 6.4x the Boss tier's HP (about 8,900) and 0.95x its damage. Below 50% he calls two Defias
+Thugs, below 25% he swings 1.3x as fast, and he always drops a Copper Chain Vest, the one uncommon
+weapon or armor piece the zone file holds (swap it for a better one by naming an item in
+`scripts/zones.psd1`'s `items` and re-exporting, then changing `drop`). In quest 11 he is still the
+plain Boss. The bot cuts the called thugs down first, then goes back to him. In
+`HEARTHMOOR_AUTOQUEST` + `HEARTHMOOR_AUTOCRAFT` runs the fight is logged as
+`hearthmoor: elite fight: ... after <s>s; hero low <pct>%; called <n>; enraged <bool>`.
+
 | Skill | Trained by | Does |
 | --- | --- | --- |
 | Attack | Accurate style (the default) | Unlocks and scales Heroic Strike and Rend |
@@ -121,7 +142,7 @@ teaches one thing:
 | 25 | Stolen Abbey Supplies | Brother Danil | Recover Abbey Supply Crates (10) | Attack, Strength & Defence XP |
 | 26 | Iron Defence | Llane Beshere | Reach Defence 18 | Tarnished Chain Vest |
 | 27 | Shadows at the Shack | Deputy Willem | Slay Defias Thugs (16) | Attack, Strength & Defence XP |
-| 28 | Bounty on Garrick Padfoot | Deputy Willem | Capstone: Garrick's Head (Garrick Padfoot) | Small Lustrous Pearl |
+| 28 | Bounty on Garrick Padfoot | Deputy Willem | Capstone: Garrick's Head, from an elite Garrick Padfoot (about 8,900 HP; calls two Defias Thugs below 50% HP and enrages below 25%; drops a Copper Chain Vest) | Small Lustrous Pearl |
 
 Quests 17-28 are the rest of vanilla Northshire, ending on the bounty on Garrick Padfoot.
 
@@ -289,7 +310,7 @@ The armorer is unchanged.
 
 - `HEARTHMOOR_AUTOQUEST=1` plays the whole chain: it talks, accepts, fights what each objective
   asks, rests when hurt and hands quests in. It wears each reward, and pictures the bags and the
-  character window before and after.
+  character window before and after. Fighters an elite foe calls to its side are cut down first.
 - `HEARTHMOOR_EXIT_WHEN_DONE=1` quits when the chain is done.
 - `HEARTHMOOR_AUTOCRAFT=1` plays the trades, with `HEARTHMOOR_AUTOQUEST=1` or alone. It buys a
   Mining Pick from a vendor once the purse allows (alone, it first fights and loots the copper, and

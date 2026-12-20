@@ -1732,6 +1732,31 @@ fn autoquest(
     if talk.0.is_some() || dialog.trade.is_some() {
         return;
     }
+    // Fighters an elite foe called to its side (a spawned add) are cut down first: each falls in
+    // a few seconds, and left alone they would pile onto the hero while it works at the elite.
+    let on_add = target
+        .entity
+        .and_then(|e| creatures.get(e).ok())
+        .is_some_and(|(_, _, c)| c.add && c.alive());
+    if !on_add {
+        let add = creatures
+            .iter()
+            .filter(|(_, _, c)| c.add && c.alive() && c.mode == Mode::Chase)
+            .map(|(e, tf, _)| (e, flat(tf.translation - me.translation).length()))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((e, d)) = add {
+            if let Ok((_, _, c)) = creatures.get(e) {
+                bot.say(format!(
+                    "cuts down {} {} called to the fight, {d:.0} yd",
+                    c.name, c.level
+                ));
+            }
+            bot.route = None;
+            target.engage(e);
+            order.0 = None;
+            return;
+        }
+    }
     let fighting = target
         .entity
         .filter(|_| target.attacking)

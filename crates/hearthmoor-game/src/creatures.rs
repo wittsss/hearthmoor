@@ -817,11 +817,17 @@ pub(super) fn phases(
             fight.t += dt;
             let pct = (state.hp / state.max_hp.max(1.0) * 100.0).clamp(0.0, 100.0);
             fight.hero_low_pct = fight.hero_low_pct.min(pct);
-            if !c.alive() || c.mode != Mode::Chase {
+            if !c.alive() || c.mode != Mode::Chase || state.dead() {
                 info!(
                     "hearthmoor: elite fight: {} {} after {:.1}s; hero low {:.0}%; called {}; enraged {}",
                     c.name,
-                    if c.alive() { "reset" } else { "fell" },
+                    if state.dead() {
+                        "was lost, the hero fell,"
+                    } else if c.alive() {
+                        "reset"
+                    } else {
+                        "fell"
+                    },
                     fight.t,
                     fight.hero_low_pct,
                     fight.called,
@@ -833,7 +839,7 @@ pub(super) fn phases(
         if !c.alive() || c.mode != Mode::Chase {
             continue;
         }
-        if fight.entity.is_none() {
+        if fight.entity.is_none() && !state.dead() {
             *fight = EliteFight {
                 entity: Some(e),
                 hero_low_pct: 100.0,
@@ -1159,5 +1165,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_phase_fires_once_and_calls_its_help_into_the_fight() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<HeroState>()
+            .insert_resource(test_zone())
+            .init_resource::<Rng>()
+            .init_resource::<Respawns>()
+            .init_resource::<crate::ui::Chronicle>()
+            .add_systems(Update, phases);
+        let mut boss = Creature::test_dummy(Mode::Chase);
+        (boss.elite, boss.max_hp, boss.hp) = (Some(0), 1000.0, 600.0);
+        let boss = app.world_mut().spawn((Transform::default(), boss)).id();
+        let adds = |app: &mut App| {
+            let w = app.world_mut();
+            w.query::<&Creature>().iter(w).filter(|c| c.add).count()
+        };
+
+        // Above the first phase's share: nothing is called.
+        app.update();
+        assert_eq!(adds(&mut app), 0);
+
+        // Below it: the call comes once, as fighters already on the hero, with no respawn row.
+        app.world_mut().get_mut::<Creature>(boss).unwrap().hp = 400.0;
+        app.update();
+        app.update();
+        assert_eq!(adds(&mut app), 2);
+        let w = app.world_mut();
+        for c in w.query::<&Creature>().iter(w).filter(|c| c.add) {
+            assert_eq!(
+                (c.mode, c.entry, c.name.as_str()),
+                (Mode::Chase, 38, "Defias Thug")
+            );
+        }
+        let c = w.get::<Creature>(boss).unwrap();
+        assert_eq!(c.fired.count_ones(), 1, "only the first phase is reached");
+
+        // The enrage phase quickens the swing and calls no one.
+        let before = c.attack_s;
+        w.get_mut::<Creature>(boss).unwrap().hp = 200.0;
+        app.update();
+        assert_eq!(adds(&mut app), 2);
+        let c = app.world().get::<Creature>(boss).unwrap();
+        assert!(c.attack_s < before, "{} vs {before}", c.attack_s);
     }
 }
