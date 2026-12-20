@@ -41,6 +41,8 @@
 //! - `HEARTHMOOR_OPEN=1` opens the stock bags and character window ten seconds in.
 //! - `HEARTHMOOR_GIVE=<key>:<count>[,...]` adds items to the hero's backpack once the world is up
 //!   (for example `minor_healing_potion:2,elixir_of_lions_strength:1`).
+//! - `HEARTHMOOR_TIP=1` pictures the stock tooltips of the worn chest and legs (`tip_chest`,
+//!   `tip_legs`, in `HEARTHMOOR_SHOTS`) a few seconds after an item set bonus comes on.
 //! - `HEARTHMOOR_KIT=warrior|rogue` (default `warrior`) sets the hero's kit once the world is up,
 //!   through the Skills panel's own swap (`HeroState::switch_kit`). The quest bot plays the kit's
 //!   abilities from their data and swaps out of combat to another kit only while an open `use`
@@ -155,6 +157,9 @@ pub(super) fn plugin(app: &mut App) {
     }
     if env_on("HEARTHMOOR_OPEN") {
         app.add_systems(Update, open_windows);
+    }
+    if env_on("HEARTHMOOR_TIP") {
+        app.add_systems(Update, show_set_tip);
     }
     if let Ok(spec) = std::env::var("HEARTHMOOR_GIVE") {
         let items = parse_give(&spec);
@@ -1109,6 +1114,47 @@ fn open_windows(
             .push("OpenAllBags() ToggleCharacter(\"PaperDollFrame\")".into());
     }
 }
+/// `HEARTHMOOR_TIP=1`: a few seconds after a set bonus comes on, shows the stock tooltip of the
+/// worn chest, then legs, centred on the screen, and pictures each.
+fn show_set_tip(
+    real: Res<Time<Real>>,
+    state: Res<HeroState>,
+    mut calls: ResMut<super::stockui::StockCalls>,
+    mut shots: ResMut<Shots>,
+    mut since: Local<Option<f32>>,
+    mut step: Local<u8>,
+) {
+    if state.set_bonus.is_empty() {
+        return;
+    }
+    let now = real.elapsed_secs();
+    let t0 = *since.get_or_insert(now);
+    let show = |slot: u8| {
+        format!(
+            "GameTooltip:SetOwner(UIParent, \"ANCHOR_NONE\") GameTooltip:ClearAllPoints() \
+             GameTooltip:SetPoint(\"CENTER\", UIParent, \"CENTER\", 0, 0) \
+             GameTooltip:SetInventoryItem(\"player\", {slot}) GameTooltip:Show()"
+        )
+    };
+    match *step {
+        0 if now >= t0 + 2.0 => {
+            calls.0.push(show(5));
+            shots.ask(now, 1.0, "tip_chest");
+            *step = 1;
+        }
+        1 if now >= t0 + 5.0 => {
+            calls.0.push(format!("GameTooltip:Hide() {}", show(7)));
+            shots.ask(now, 1.0, "tip_legs");
+            *step = 2;
+        }
+        2 if now >= t0 + 8.0 => {
+            calls.0.push("GameTooltip:Hide()".into());
+            *step = 3;
+        }
+        _ => {}
+    }
+}
+
 /// The bot wears what it is given, as a player would: each new piece in the pack is right-clicked
 /// through the stock bag's own call, and the bags and character window are pictured open. A piece
 /// once worn is not put back on when a newer one sends it to the pack.
@@ -1164,7 +1210,12 @@ fn wear_rewards(
                         && !(d.class == 2 && d.subclass == 14)
                         && super::inventory::meets_requirement(d, &skills).is_ok()
                 })
-                && known.insert(s.entry)
+                // A set piece is worn when it beats what is on or completes the set, whenever
+                // that becomes so (its partner may drop later); anything else once, as it came.
+                && match super::sets::bot_wants(super::sets::book(), s.entry, &b.inv, &zone) {
+                    Some(wants) => wants,
+                    None => known.insert(s.entry),
+                }
         })
         .map(|(slot, _)| slot)
         .collect();

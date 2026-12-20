@@ -89,12 +89,23 @@ struct Override {
     /// Multiplies how often it swings (1.3: a swing every 1/1.3 of the usual wait).
     #[serde(default = "unit")]
     attack_speed_mult: f32,
-    /// `item_template` entries that always drop, once each, on top of its loot table.
+    /// Items it drops on top of its loot table, each rolled on its own against its `chance`.
     #[serde(default)]
-    drop: Vec<u32>,
+    drops: Vec<Drop>,
     /// What happens as its health falls, each once per fight.
     #[serde(default)]
     phase: Vec<Phase>,
+}
+
+/// One of an elite foe's own drops: an `item_template` entry and the chance it falls, rolled once
+/// per kill and independent of every other drop.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Drop {
+    pub(super) item: u32,
+    /// In (0, 1]; 1 always drops.
+    #[serde(default = "unit")]
+    pub(super) chance: f32,
 }
 
 /// A step of an elite fight: when health falls below `below_hp` (a share of its maximum) the foe
@@ -238,9 +249,18 @@ impl CreatureTuning {
                     out.push(format!("{at}: {what} {v} is not in (0, 20]"));
                 }
             }
-            for item in &o.drop {
-                if zone.item(*item).is_none() {
-                    out.push(format!("{at}: drop item {item} is in no zone file"));
+            for (j, d) in o.drops.iter().enumerate() {
+                if zone.item(d.item).is_none() {
+                    out.push(format!("{at}: drop item {} is in no zone file", d.item));
+                }
+                if !(d.chance > 0.0 && d.chance <= 1.0) {
+                    out.push(format!(
+                        "{at}: drop item {} chance {} is not in (0, 1]",
+                        d.item, d.chance
+                    ));
+                }
+                if o.drops[..j].iter().any(|p| p.item == d.item) {
+                    out.push(format!("{at}: drop item {} is listed twice", d.item));
                 }
             }
             if o.phase.len() > MAX_PHASES {
@@ -430,11 +450,21 @@ impl Creature {
     }
 }
 
-/// The items an elite foe always drops, from its override.
-pub(super) fn guaranteed_drops(c: &Creature) -> &'static [u32] {
+/// The items an elite foe drops on top of its table, with their chances, from its override.
+pub(super) fn elite_drops(c: &Creature) -> &'static [Drop] {
     c.elite
         .and_then(|i| tuning().creature_override.get(i))
-        .map_or(&[], |o| o.drop.as_slice())
+        .map_or(&[], |o| o.drops.as_slice())
+}
+
+/// The items the override for `entry` drops, for the tests that tie it to the item sets.
+#[cfg(test)]
+pub(super) fn elite_drop_items(entry: u32) -> Option<Vec<u32>> {
+    tuning()
+        .creature_override
+        .iter()
+        .find(|o| o.entry == entry)
+        .map(|o| o.drops.iter().map(|d| d.item).collect())
 }
 
 /// Corpses waiting to come back: their spawn row and seconds left.
@@ -1018,16 +1048,17 @@ mod tests {
         assert!(book.quest("bounty_padfoot").is_some());
         // Against a zone that holds Garrick, the thug and the drop, nothing is wrong.
         assert_eq!(
-            t.problems(&test_zone_with_drop(&o.drop), &book),
+            t.problems(&test_zone_with_drop(&o.drops), &book),
             Vec::<String>::new()
         );
     }
 
     /// `test_zone` with the shipped drop's items in it.
-    fn test_zone_with_drop(drop: &[u32]) -> Zone {
+    fn test_zone_with_drop(drops: &[Drop]) -> Zone {
         let mut zone = test_zone();
         let template = zone.0.item[0].clone();
-        for &entry in drop {
+        for d in drops {
+            let entry = d.item;
             if zone.item(entry).is_none() {
                 zone.0.item.push(crate::data::ItemDef {
                     entry,
@@ -1053,7 +1084,17 @@ mod tests {
         assert!(bad(&format!("{base}hp_mult = 0\n")).contains("hp_mult"));
         assert!(bad(&format!("{base}damage_mult = -1\n")).contains("damage_mult"));
         assert!(bad(&format!("{base}attack_speed_mult = 99\n")).contains("attack_speed_mult"));
-        assert!(bad(&format!("{base}drop = [77]\n")).contains("drop item 77"));
+        assert!(bad(&format!("{base}drops = [{{ item = 77 }}]\n")).contains("drop item 77"));
+        let drop = |item: u32, chance: &str| {
+            format!("{base}drops = [{{ item = {item}, chance = {chance} }}]\n")
+        };
+        assert_eq!(bad(&drop(1, "0.8")), "");
+        assert!(bad(&drop(1, "0")).contains("chance 0 is not in (0, 1]"));
+        assert!(bad(&drop(1, "1.5")).contains("chance 1.5 is not in (0, 1]"));
+        assert!(bad(&format!(
+            "{base}drops = [{{ item = 1 }}, {{ item = 1, chance = 0.5 }}]\n"
+        ))
+        .contains("listed twice"));
         assert!(bad(&format!("{base}{base}")).contains("second override"));
         let phase = |body: &str| format!("{base}[[creature_override.phase]]\n{body}\n");
         assert!(bad(&phase("below_hp = 1.5\nsay = \"x\"")).contains("below_hp 1.5"));
@@ -1140,9 +1181,9 @@ mod tests {
         c.reset_fight();
         assert_eq!(c.fired, 0);
         assert_eq!(c.attack_s, 2.0 / ov.attack_speed_mult);
-        // Its guaranteed drop is the override's, and a plain creature has none.
-        assert_eq!(guaranteed_drops(&c), ov.drop.as_slice());
-        assert!(guaranteed_drops(&Creature::test_dummy(Mode::Idle)).is_empty());
+        // Its drops are the override's, and a plain creature has none.
+        assert_eq!(elite_drops(&c), ov.drops.as_slice());
+        assert!(elite_drops(&Creature::test_dummy(Mode::Idle)).is_empty());
     }
     /// The exported zone file holds what the shipped overrides name, and the drop is an uncommon
     /// weapon or armor piece. A clone without the exported data skips this.
@@ -1155,8 +1196,8 @@ mod tests {
         let t: CreatureTuning = toml::from_str(TUNING_DATA).expect("creatures.toml parses");
         assert_eq!(t.problems(&zone, &Book::northshire()), Vec::<String>::new());
         for o in &t.creature_override {
-            for &entry in &o.drop {
-                let item = zone.item(entry).expect("checked above");
+            for d in &o.drops {
+                let item = zone.item(d.item).expect("checked above");
                 assert_eq!(item.quality, 2, "{} is not uncommon", item.name);
                 assert!(
                     matches!(item.class, 2 | 4),

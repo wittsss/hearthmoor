@@ -79,6 +79,20 @@ pub(super) fn roll(zone: &Zone, creature: u32, rng: &mut Rng) -> Loot {
     loot
 }
 
+/// Rolls an elite foe's own drops: each one on its own against its chance, and only an item the
+/// zone file describes (the client could not show the rest). Returns the items that fell.
+pub(super) fn roll_elite_drops(
+    zone: &Zone,
+    drops: &[super::creatures::Drop],
+    rng: &mut Rng,
+) -> Vec<u32> {
+    drops
+        .iter()
+        .filter(|d| zone.item(d.item).is_some() && rng.unit() < d.chance)
+        .map(|d| d.item)
+        .collect()
+}
+
 /// "1g 2s 3c", as vanilla writes money, with only the coins there are.
 pub(super) fn coins(copper: u32) -> String {
     let (g, s, c) = (copper / 10_000, copper / 100 % 100, copper % 100);
@@ -142,11 +156,14 @@ pub(super) fn roll_deaths(
             continue;
         }
         let mut loot = roll(&zone, c.entry, &mut rng);
-        // An elite foe's own drops come on top of its table, always, when the zone file has them.
-        for &entry in super::creatures::guaranteed_drops(c) {
-            if zone.item(entry).is_some() {
-                loot.items.push(Some((entry, 1)));
-            }
+        // An elite foe's own drops come on top of its table, each at its own chance.
+        for entry in roll_elite_drops(&zone, super::creatures::elite_drops(c), &mut rng) {
+            info!(
+                "hearthmoor: elite drop: {} fell from {}",
+                zone.item(entry).map_or("an item", |d| d.name.as_str()),
+                zone.creature(c.entry).map_or("a foe", |d| d.name.as_str())
+            );
+            loot.items.push(Some((entry, 1)));
         }
         let mut ent = commands.entity(e);
         ent.insert(Rolled);
@@ -495,5 +512,87 @@ items = [99999]
         assert!((500..700).contains(&candles), "{candles} candles");
         assert!((4500..5500).contains(&money), "{money} copper");
         assert!(roll(&zone, 1, &mut rng).is_empty());
+    }
+
+    /// A zone with Garrick's three drops in it.
+    fn elite_zone() -> Zone {
+        let item = |entry: u32, name: &str| {
+            format!(
+                "[[item]]\nentry = {entry}\nname = \"{name}\"\nclass = 4\nsubclass = 2\n\
+                 display = 1\nquality = 2\ninventory_type = 5\n\n"
+            )
+        };
+        let text = format!(
+            "name = \"T\"\nmap = 0\nstart = [0.0, 0.0, 0.0]\n\n{}{}{}",
+            item(1917, "Jeweled Dagger"),
+            item(2961, "Burnt Leather Vest"),
+            item(2962, "Burnt Leather Breeches"),
+        );
+        Zone(toml::from_str(&text).expect("zone parses"))
+    }
+
+    fn garricks_drops() -> Vec<crate::creatures::Drop> {
+        let d = |item, chance| crate::creatures::Drop { item, chance };
+        vec![d(1917, 0.8), d(2961, 0.3), d(2962, 0.3)]
+    }
+
+    #[test]
+    fn an_elites_drops_fall_at_their_own_chances_each_on_its_own() {
+        let (zone, drops) = (elite_zone(), garricks_drops());
+        let mut rng = Rng::seeded(42);
+        const KILLS: u32 = 20_000;
+        let (mut dagger, mut vest, mut breeches, mut both, mut none) = (0, 0, 0, 0, 0);
+        for _ in 0..KILLS {
+            let fell = roll_elite_drops(&zone, &drops, &mut rng);
+            let has = |e| fell.contains(&e);
+            dagger += u32::from(has(1917));
+            vest += u32::from(has(2961));
+            breeches += u32::from(has(2962));
+            both += u32::from(has(2961) && has(2962));
+            none += u32::from(fell.is_empty());
+        }
+        let share = |n: u32| f64::from(n) / f64::from(KILLS);
+        assert!(
+            (share(dagger) - 0.8).abs() < 0.01,
+            "dagger {}",
+            share(dagger)
+        );
+        assert!((share(vest) - 0.3).abs() < 0.01, "vest {}", share(vest));
+        assert!(
+            (share(breeches) - 0.3).abs() < 0.01,
+            "breeches {}",
+            share(breeches)
+        );
+        // Rolled apart: both pieces fall 0.3 x 0.3 of the time, not 0.3.
+        assert!((share(both) - 0.09).abs() < 0.01, "both {}", share(both));
+        assert!(
+            (share(none) - 0.2 * 0.7 * 0.7).abs() < 0.01,
+            "none {}",
+            share(none)
+        );
+    }
+
+    #[test]
+    fn the_same_seed_drops_the_same_things_and_an_unknown_item_never_does() {
+        let (zone, drops) = (elite_zone(), garricks_drops());
+        let run = |seed| {
+            let mut rng = Rng::seeded(seed);
+            (0..200)
+                .map(|_| roll_elite_drops(&zone, &drops, &mut rng))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(7), run(7));
+        assert_ne!(run(7), run(8));
+        let lost = [crate::creatures::Drop {
+            item: 99_999,
+            chance: 1.0,
+        }];
+        assert!(roll_elite_drops(&zone, &lost, &mut Rng::seeded(1)).is_empty());
+        // A chance of 1 always falls.
+        let sure = [crate::creatures::Drop {
+            item: 1917,
+            chance: 1.0,
+        }];
+        assert!((0..500).all(|i| roll_elite_drops(&zone, &sure, &mut Rng::seeded(i)) == [1917]));
     }
 }

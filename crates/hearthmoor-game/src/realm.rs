@@ -569,11 +569,7 @@ pub(super) fn serve(
             ClientCommand::ItemQuery { entry, .. } => {
                 send(SessionEvent::ItemTemplate {
                     entry: *entry,
-                    info: zone.item(*entry).map(|d| {
-                        let mut info = d.info();
-                        super::consume::enrich_item_info(*entry, &mut info);
-                        Box::new(info)
-                    }),
+                    info: super::sets::item_info(*entry, &zone, &b.inv, &hero.kit.id).map(Box::new),
                 });
                 continue;
             }
