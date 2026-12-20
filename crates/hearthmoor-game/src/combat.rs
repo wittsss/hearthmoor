@@ -832,11 +832,14 @@ pub(super) fn reap(
         c.dead_t += dt;
         let stay = if loot { LOOT_CORPSE_S } else { CORPSE_S };
         if c.dead_t >= stay {
-            // The respawn counts from when an unlooted corpse would have gone.
-            let waited = c.dead_t - CORPSE_S;
-            respawns
-                .pending
-                .push((c.spawn, (c.respawn_s - waited).max(1.0)));
+            // The respawn counts from when an unlooted corpse would have gone; a foe called to a
+            // fight has no spawn row and does not come back.
+            if !c.add {
+                let waited = c.dead_t - CORPSE_S;
+                respawns
+                    .pending
+                    .push((c.spawn, (c.respawn_s - waited).max(1.0)));
+            }
             benilla_app::host::forget_local(&mut commands, guid.0, e);
             commands.entity(e).despawn();
             if target.entity == Some(e) {

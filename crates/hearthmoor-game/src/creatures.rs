@@ -11,10 +11,11 @@ use super::combat::{HeroState, MELEE_REACH};
 use super::data::{CreatureDef, Zone};
 use super::effects::Afflictions;
 use super::hero::{Hero, RUN_SPEED};
+use super::quests::{Book, Quests};
 use super::rng::Rng;
 use super::units::{self, face, flat, wow_to_bevy, UnitSpec};
-use benilla_app::host::ObjectStore;
 use benilla_app::host::{move_flags, MovementState};
+use benilla_app::host::{Guid, ObjectStore};
 
 const TUNING_DATA: &str = include_str!("content/creatures.toml");
 
@@ -65,6 +66,66 @@ struct TierOverride {
     tier: CreatureTier,
 }
 
+/// One creature's own tuning, on top of its tier and level rows: an elite foe. It applies to every
+/// spawn of `entry` while `when_quest` is taken (or always, with none), and a creature already
+/// standing at full health picks it up the moment it turns on ([`elite_sync`]).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Override {
+    /// The `creature_template` entry it applies to; at most one override per entry.
+    entry: u32,
+    /// The quest that turns it on, once taken (in the log or handed in).
+    #[serde(default)]
+    when_quest: Option<String>,
+    /// Replaces the tier the creature would have.
+    #[serde(default)]
+    tier: Option<CreatureTier>,
+    /// Multiplies the HP the tier and level rows give.
+    #[serde(default = "unit")]
+    hp_mult: f32,
+    /// Multiplies the damage of each swing.
+    #[serde(default = "unit")]
+    damage_mult: f32,
+    /// Multiplies how often it swings (1.3: a swing every 1/1.3 of the usual wait).
+    #[serde(default = "unit")]
+    attack_speed_mult: f32,
+    /// `item_template` entries that always drop, once each, on top of its loot table.
+    #[serde(default)]
+    drop: Vec<u32>,
+    /// What happens as its health falls, each once per fight.
+    #[serde(default)]
+    phase: Vec<Phase>,
+}
+
+/// A step of an elite fight: when health falls below `below_hp` (a share of its maximum) the foe
+/// speaks, calls help and/or swings faster, once, until it is whole again at home.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Phase {
+    below_hp: f32,
+    /// Told in the chronicle.
+    #[serde(default)]
+    say: Option<String>,
+    /// Fighters that join from beside it.
+    #[serde(default)]
+    call: Option<Call>,
+    /// Multiplies its swing rate from here on (an enrage).
+    #[serde(default = "unit")]
+    attack_speed_mult: f32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Call {
+    /// The `creature_template` entry that arrives, as an ordinary spawn of it would be.
+    entry: u32,
+    count: u32,
+}
+
+fn unit() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreatureTuning {
@@ -74,7 +135,14 @@ struct CreatureTuning {
     level: Vec<LevelMult>,
     #[serde(default)]
     tier_override: Vec<TierOverride>,
+    #[serde(default)]
+    creature_override: Vec<Override>,
 }
+
+/// The most phases an override may have: they are fired from a bit mask.
+const MAX_PHASES: usize = 32;
+/// The most fighters a phase may call.
+const MAX_CALL: u32 = 8;
 
 impl CreatureTuning {
     fn tier_for(&self, def: &CreatureDef, spawn_count: usize) -> CreatureTier {
@@ -107,16 +175,112 @@ impl CreatureTuning {
     }
 
     fn scale(&self, def: &CreatureDef, spawn_count: usize, level: u8) -> (f32, f32) {
+        self.scale_with(def, spawn_count, level, None)
+    }
+
+    /// HP and swing damage at `level`, with the elite override `ov` over the tier and level rows.
+    fn scale_with(
+        &self,
+        def: &CreatureDef,
+        spawn_count: usize,
+        level: u8,
+        ov: Option<&Override>,
+    ) -> (f32, f32) {
         let (base_hp, base_dmg) = def.stats_at(level);
-        let tier = match self.tier_for(def, spawn_count) {
+        let tier = match ov
+            .and_then(|o| o.tier)
+            .unwrap_or_else(|| self.tier_for(def, spawn_count))
+        {
             CreatureTier::Normal => self.tier.normal,
             CreatureTier::Boss => self.tier.boss,
         };
         let lvl = self.level_mult(level);
-        let hp = (base_hp * lvl.hp * tier.hp).round().max(1.0);
-        let dmg = (base_dmg * lvl.damage * tier.damage).max(1.0);
+        let (hp_mult, dmg_mult) = ov.map_or((1.0, 1.0), |o| (o.hp_mult, o.damage_mult));
+        let hp = (base_hp * lvl.hp * tier.hp * hp_mult).round().max(1.0);
+        let dmg = (base_dmg * lvl.damage * tier.damage * dmg_mult).max(1.0);
         (hp, dmg)
     }
+
+    /// The override that applies to `entry` now: the one for it whose quest is taken (or has none).
+    fn active_override(&self, entry: u32, quests: &Quests) -> Option<usize> {
+        self.creature_override.iter().position(|o| {
+            o.entry == entry && o.when_quest.as_deref().is_none_or(|q| quests.is_taken(q))
+        })
+    }
+
+    /// What is wrong with the overrides: a number that cannot be right, or a name no zone file or
+    /// quest defines. Empty when the content is sound.
+    fn problems(&self, zone: &Zone, book: &Book) -> Vec<String> {
+        let mut out = Vec::new();
+        let positive = |v: f32| v.is_finite() && v > 0.0 && v <= 20.0;
+        for (i, o) in self.creature_override.iter().enumerate() {
+            let at = format!("creature_override {} (entry {})", i + 1, o.entry);
+            if self.creature_override[..i]
+                .iter()
+                .any(|p| p.entry == o.entry)
+            {
+                out.push(format!("{at}: a second override for the same creature"));
+            }
+            if zone.creature(o.entry).is_none() {
+                out.push(format!("{at}: creature {} is in no zone file", o.entry));
+            }
+            if let Some(q) = &o.when_quest {
+                if book.quest(q).is_none() {
+                    out.push(format!("{at}: no quest `{q}`"));
+                }
+            }
+            for (what, v) in [
+                ("hp_mult", o.hp_mult),
+                ("damage_mult", o.damage_mult),
+                ("attack_speed_mult", o.attack_speed_mult),
+            ] {
+                if !positive(v) {
+                    out.push(format!("{at}: {what} {v} is not in (0, 20]"));
+                }
+            }
+            for item in &o.drop {
+                if zone.item(*item).is_none() {
+                    out.push(format!("{at}: drop item {item} is in no zone file"));
+                }
+            }
+            if o.phase.len() > MAX_PHASES {
+                out.push(format!("{at}: more than {MAX_PHASES} phases"));
+            }
+            for (j, p) in o.phase.iter().enumerate() {
+                let at = format!("{at}, phase {}", j + 1);
+                if !(p.below_hp > 0.0 && p.below_hp < 1.0) {
+                    out.push(format!("{at}: below_hp {} is not in (0, 1)", p.below_hp));
+                }
+                if !positive(p.attack_speed_mult) {
+                    out.push(format!(
+                        "{at}: attack_speed_mult {} is not in (0, 20]",
+                        p.attack_speed_mult
+                    ));
+                }
+                if p.say.is_none() && p.call.is_none() && p.attack_speed_mult == 1.0 {
+                    out.push(format!("{at}: it does nothing"));
+                }
+                if o.phase[..j].iter().any(|q| q.below_hp == p.below_hp) {
+                    out.push(format!("{at}: below_hp {} is used twice", p.below_hp));
+                }
+                if let Some(c) = &p.call {
+                    if c.count == 0 || c.count > MAX_CALL {
+                        out.push(format!("{at}: calls {} (1..={MAX_CALL})", c.count));
+                    }
+                    if zone.creature(c.entry).is_none() {
+                        out.push(format!("{at}: calls creature {}, in no zone file", c.entry));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// What is wrong with the elite overrides against the loaded zone and the quest content, for the
+/// startup log.
+pub(super) fn problems(zone: &Zone, book: &Book) -> Vec<String> {
+    tuning().problems(zone, book)
 }
 
 fn tuning() -> &'static CreatureTuning {
@@ -174,6 +338,8 @@ pub(super) struct Creature {
     /// One swing's damage.
     pub(super) damage: f32,
     pub(super) attack_s: f32,
+    /// The wait between swings the database gives, before an elite override speeds it.
+    base_attack_s: f32,
     /// Seconds until the next swing may land.
     pub(super) swing_t: f32,
     pub(super) home: Vec3,
@@ -190,6 +356,12 @@ pub(super) struct Creature {
     pub(super) respawn_s: f32,
     /// Its spot was checked against the terrain (`think`).
     grounded: bool,
+    /// Its elite override, an index into the tuning's `creature_override`.
+    elite: Option<usize>,
+    /// The elite phases fired this fight, one bit each.
+    fired: u32,
+    /// Called to a fight by another creature: no spawn row, no respawn, gone when the chase ends.
+    pub(super) add: bool,
 }
 
 impl Creature {
@@ -206,6 +378,27 @@ impl Creature {
         }
     }
 
+    /// The wait between swings now: the database's, over the override's rate and every enrage the
+    /// fight has reached.
+    fn refresh_swing(&mut self) {
+        let mut rate = 1.0;
+        if let Some(o) = self.elite.and_then(|i| tuning().creature_override.get(i)) {
+            rate = o.attack_speed_mult;
+            for (j, p) in o.phase.iter().enumerate() {
+                if self.fired & (1 << j) != 0 {
+                    rate *= p.attack_speed_mult;
+                }
+            }
+        }
+        self.attack_s = self.base_attack_s / rate;
+    }
+
+    /// Whole again at home: the fight's phases are to be fought afresh.
+    fn reset_fight(&mut self) {
+        self.fired = 0;
+        self.refresh_swing();
+    }
+
     #[cfg(test)]
     pub(super) fn test_dummy(mode: Mode) -> Self {
         Self {
@@ -217,6 +410,7 @@ impl Creature {
             max_hp: 42.0,
             damage: 5.0,
             attack_s: 2.0,
+            base_attack_s: 2.0,
             swing_t: 0.0,
             home: Vec3::ZERO,
             wander: 0.0,
@@ -229,8 +423,18 @@ impl Creature {
             dead_t: 0.0,
             respawn_s: 30.0,
             grounded: true,
+            elite: None,
+            fired: 0,
+            add: false,
         }
     }
+}
+
+/// The items an elite foe always drops, from its override.
+pub(super) fn guaranteed_drops(c: &Creature) -> &'static [u32] {
+    c.elite
+        .and_then(|i| tuning().creature_override.get(i))
+        .map_or(&[], |o| o.drop.as_slice())
 }
 
 /// Corpses waiting to come back: their spawn row and seconds left.
@@ -254,16 +458,52 @@ fn spawn_creature(
     let Some(def) = zone.creature(spawn.entry) else {
         return;
     };
-    let Some(&display) = rng.pick(&def.displays) else {
-        return;
-    };
+    let home = wow_to_bevy(spawn.pos);
+    spawn_body(
+        commands,
+        zone,
+        rng,
+        respawns,
+        def,
+        Body {
+            row: index,
+            serial_id: spawn.id,
+            home,
+            facing: spawn.facing,
+            wander: spawn.wander,
+            respawn_s: spawn.respawn_s as f32,
+            add: false,
+        },
+    );
+}
+
+/// Where and how one body of a creature entry stands.
+struct Body {
+    /// Its row in the zone's spawn list (meaningless for an add).
+    row: usize,
+    serial_id: u32,
+    home: Vec3,
+    facing: f32,
+    wander: f32,
+    respawn_s: f32,
+    add: bool,
+}
+
+fn spawn_body(
+    commands: &mut Commands,
+    zone: &Zone,
+    rng: &mut Rng,
+    respawns: &mut Respawns,
+    def: &CreatureDef,
+    body: Body,
+) -> Option<Entity> {
+    let &display = rng.pick(&def.displays)?;
     let span = f32::from(def.level_max.saturating_sub(def.level_min)) + 1.0;
     let level = def.level_min + (rng.unit() * span).floor().min(span - 1.0) as u8;
-    let (hp, damage) = tuning().scale(def, zone.spawn_count(spawn.entry), level);
+    let (hp, damage) = tuning().scale(def, zone.spawn_count(def.entry), level);
     let scale = if def.scale > 0.0 { def.scale } else { 1.0 };
     respawns.generation += 1;
-    let serial = (respawns.generation << 32) | u64::from(spawn.id);
-    let home = wow_to_bevy(spawn.pos);
+    let serial = (respawns.generation << 32) | u64::from(body.serial_id);
     let e = units::spawn_unit(
         commands,
         &UnitSpec {
@@ -278,32 +518,39 @@ fn spawn_creature(
             health: hp as u32,
             npc_flags: 0,
         },
-        home,
+        body.home,
         // WoW's orientation is the Bevy yaw: facing (cos o, sin o) maps to yaw o.
-        spawn.facing,
+        body.facing,
     );
+    let attack_s = def.attack_ms as f32 / 1000.0;
     commands.entity(e).insert(Creature {
-        spawn: index,
-        entry: spawn.entry,
+        spawn: body.row,
+        entry: def.entry,
         name: def.name.clone(),
         level,
         hp,
         max_hp: hp,
         damage,
-        attack_s: def.attack_ms as f32 / 1000.0,
-        swing_t: 0.0,
-        home,
-        wander: spawn.wander,
+        attack_s,
+        base_attack_s: attack_s,
+        // Called to a fight, it is already in it, a beat from its first swing.
+        swing_t: if body.add { 0.6 } else { 0.0 },
+        home: body.home,
+        wander: body.wander,
         radius: 0.6 + 0.4 * scale,
         walk: def.speed_walk.max(0.2),
         run: def.speed_run.max(0.2),
-        mode: Mode::Idle,
+        mode: if body.add { Mode::Chase } else { Mode::Idle },
         goal: None,
         idle_t: rng.range(0.5, 6.0),
         dead_t: 0.0,
-        respawn_s: (spawn.respawn_s as f32).min(RESPAWN_CAP_S),
+        respawn_s: body.respawn_s.min(RESPAWN_CAP_S),
         grounded: false,
+        elite: None,
+        fired: 0,
+        add: body.add,
     });
+    Some(e)
 }
 
 /// Fills the zone once, the first frame the world is in.
@@ -470,6 +717,7 @@ pub(super) fn think(
                         // Home again, whole again.
                         c.mode = Mode::Idle;
                         c.hp = c.max_hp;
+                        c.reset_fight();
                         units::set_health(&mut store, c.hp, c.max_hp);
                     }
                     Mode::Idle => c.goal = None,
@@ -493,6 +741,168 @@ pub(super) fn think(
         }
         if tf.translation != new_pos {
             tf.translation = new_pos;
+        }
+    }
+}
+
+/// Puts an elite override on a creature that is standing whole when its quest is taken: the
+/// stats it spawned with are re-scaled and its health refilled, so Garrick Padfoot is the elite
+/// from the moment `bounty_padfoot` is accepted, and again after every respawn.
+pub(super) fn elite_sync(
+    quests: Res<Quests>,
+    zone: Res<Zone>,
+    mut creatures: Query<(&mut Creature, &mut ObjectStore)>,
+) {
+    let t = tuning();
+    if t.creature_override.is_empty() {
+        return;
+    }
+    for (mut c, mut store) in &mut creatures {
+        if c.elite.is_some() || !c.alive() || c.add || c.hp < c.max_hp {
+            continue;
+        }
+        let Some(i) = t.active_override(c.entry, &quests) else {
+            continue;
+        };
+        let Some(def) = zone.creature(c.entry) else {
+            continue;
+        };
+        let ov = &t.creature_override[i];
+        let (hp, damage) = t.scale_with(def, zone.spawn_count(c.entry), c.level, Some(ov));
+        c.elite = Some(i);
+        c.hp = hp;
+        c.max_hp = hp;
+        c.damage = damage;
+        c.reset_fight();
+        units::set_health(&mut store, hp, hp);
+        info!(
+            "hearthmoor: elite {}: {hp:.0} hp, {damage:.1} a swing every {:.2}s",
+            c.name, c.attack_s
+        );
+    }
+}
+
+/// One elite fight, measured for the log: when it began and how low the hero's health fell.
+#[derive(Default)]
+pub(super) struct EliteFight {
+    entity: Option<Entity>,
+    t: f32,
+    hero_low_pct: f32,
+    called: u32,
+    enraged: bool,
+}
+
+/// The elite phases: below each phase's health the foe speaks, calls its help and swings faster,
+/// once a fight. Logs the fight's length and the hero's lowest health when it ends.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn phases(
+    time: Res<Time>,
+    state: Res<HeroState>,
+    zone: Res<Zone>,
+    mut fight: Local<EliteFight>,
+    mut commands: Commands,
+    mut rng: ResMut<Rng>,
+    mut respawns: ResMut<Respawns>,
+    mut chronicle: ResMut<super::ui::Chronicle>,
+    mut creatures: Query<(Entity, &Transform, &mut Creature)>,
+) {
+    let dt = time.delta_secs();
+    let t = tuning();
+    let mut calls: Vec<(Vec3, u32, u32)> = Vec::new();
+    for (e, tf, mut c) in &mut creatures {
+        let Some(ov) = c.elite.and_then(|i| t.creature_override.get(i)) else {
+            continue;
+        };
+        if fight.entity == Some(e) {
+            fight.t += dt;
+            let pct = (state.hp / state.max_hp.max(1.0) * 100.0).clamp(0.0, 100.0);
+            fight.hero_low_pct = fight.hero_low_pct.min(pct);
+            if !c.alive() || c.mode != Mode::Chase {
+                info!(
+                    "hearthmoor: elite fight: {} {} after {:.1}s; hero low {:.0}%; called {}; enraged {}",
+                    c.name,
+                    if c.alive() { "reset" } else { "fell" },
+                    fight.t,
+                    fight.hero_low_pct,
+                    fight.called,
+                    fight.enraged
+                );
+                *fight = EliteFight::default();
+            }
+        }
+        if !c.alive() || c.mode != Mode::Chase {
+            continue;
+        }
+        if fight.entity.is_none() {
+            *fight = EliteFight {
+                entity: Some(e),
+                hero_low_pct: 100.0,
+                ..default()
+            };
+        }
+        let share = c.hp / c.max_hp.max(1.0);
+        for (j, p) in ov.phase.iter().enumerate().take(MAX_PHASES) {
+            if c.fired & (1 << j) != 0 || share >= p.below_hp {
+                continue;
+            }
+            c.fired |= 1 << j;
+            if p.attack_speed_mult != 1.0 {
+                fight.enraged = true;
+            }
+            c.refresh_swing();
+            if let Some(say) = &p.say {
+                chronicle.say(say.clone(), 0xFF6A5A);
+            }
+            if let Some(call) = &p.call {
+                calls.push((tf.translation, call.entry, call.count));
+                fight.called += call.count;
+            }
+            info!(
+                "hearthmoor: elite {} below {:.0}% ({:.0}/{:.0}): calls {}, swing every {:.2}s",
+                c.name,
+                p.below_hp * 100.0,
+                c.hp,
+                c.max_hp,
+                p.call.as_ref().map_or(0, |c| c.count),
+                c.attack_s
+            );
+        }
+    }
+    for (at, entry, count) in calls {
+        let Some(def) = zone.creature(entry) else {
+            continue;
+        };
+        for _ in 0..count {
+            // Beside the caller, a few yards off, on the ground it stands on.
+            let a = rng.range(0.0, std::f32::consts::TAU);
+            let r = rng.range(2.5, 4.5);
+            let home = at + Vec3::new(a.cos() * r, 0.0, a.sin() * r);
+            spawn_body(
+                &mut commands,
+                &zone,
+                &mut rng,
+                &mut respawns,
+                def,
+                Body {
+                    row: usize::MAX,
+                    serial_id: 0xADD,
+                    home,
+                    facing: a + std::f32::consts::PI,
+                    wander: 0.0,
+                    respawn_s: 0.0,
+                    add: true,
+                },
+            );
+        }
+    }
+}
+
+/// An add that is no longer fighting (the hero fell or fled) is sent away: it has no home to keep.
+pub(super) fn tidy_adds(mut commands: Commands, adds: Query<(Entity, &Guid, &Creature)>) {
+    for (e, guid, c) in &adds {
+        if c.add && c.alive() && c.mode != Mode::Chase {
+            benilla_app::host::forget_local(&mut commands, guid.0, e);
+            commands.entity(e).despawn();
         }
     }
 }
@@ -558,5 +968,196 @@ mod tests {
             boss_dmg > 10.0 && boss_dmg < thug_dmg,
             "boss dmg {boss_dmg} vs {thug_dmg}"
         );
+    }
+    /// A zone of the shape the override tests need: creatures 103 and 38, items 1 (green armor) and
+    /// 2 (white junk).
+    fn test_zone() -> Zone {
+        let creature = |entry: u32, name: &str| {
+            format!(
+                "[[creature]]\nentry = {entry}\nname = \"{name}\"\nlevel_min = 4\nlevel_max = 4\n\
+                 displays = [1]\nscale = 0\nattack_ms = 2000\nhealth = [100]\ndamage = [10.0]\n\
+                 speed_walk = 1\nspeed_run = 1\n\n"
+            )
+        };
+        let item = |entry: u32, quality: u32| {
+            format!(
+                "[[item]]\nentry = {entry}\nname = \"I{entry}\"\nclass = 4\nsubclass = 3\n\
+                 display = 1\nquality = {quality}\ninventory_type = 5\n\n"
+            )
+        };
+        let text = format!(
+            "name = \"T\"\nmap = 0\nstart = [0.0, 0.0, 0.0]\n\n{}{}{}{}",
+            creature(103, "Garrick Padfoot"),
+            creature(38, "Defias Thug"),
+            item(1, 2),
+            item(2, 1)
+        );
+        Zone(toml::from_str(&text).expect("test zone parses"))
+    }
+
+    fn tuning_from(extra: &str) -> CreatureTuning {
+        toml::from_str(&format!("{TUNING_DATA}\n{extra}")).expect("tuning parses")
+    }
+
+    #[test]
+    fn the_shipped_overrides_parse_and_validate() {
+        let t: CreatureTuning = toml::from_str(TUNING_DATA).expect("creatures.toml parses");
+        let o = &t.creature_override[0];
+        assert_eq!(
+            (o.entry, o.when_quest.as_deref()),
+            (103, Some("bounty_padfoot"))
+        );
+        assert_eq!(o.phase.len(), 2);
+        let book = Book::northshire();
+        assert!(book.quest("bounty_padfoot").is_some());
+        // Against a zone that holds Garrick, the thug and the drop, nothing is wrong.
+        assert_eq!(
+            t.problems(&test_zone_with_drop(&o.drop), &book),
+            Vec::<String>::new()
+        );
+    }
+
+    /// `test_zone` with the shipped drop's items in it.
+    fn test_zone_with_drop(drop: &[u32]) -> Zone {
+        let mut zone = test_zone();
+        let template = zone.0.item[0].clone();
+        for &entry in drop {
+            if zone.item(entry).is_none() {
+                zone.0.item.push(crate::data::ItemDef {
+                    entry,
+                    ..template.clone()
+                });
+            }
+        }
+        zone
+    }
+
+    #[test]
+    fn an_override_with_nonsense_is_reported() {
+        let book = Book::northshire();
+        let zone = test_zone();
+        let bad = |extra: &str| {
+            let t: CreatureTuning = toml::from_str(extra).expect("parses");
+            t.problems(&zone, &book).join("\n")
+        };
+        let base = "[[creature_override]]\nentry = 103\n";
+        assert_eq!(bad(base), "");
+        assert!(bad("[[creature_override]]\nentry = 999\n").contains("999 is in no zone file"));
+        assert!(bad(&format!("{base}when_quest = \"nope\"\n")).contains("no quest `nope`"));
+        assert!(bad(&format!("{base}hp_mult = 0\n")).contains("hp_mult"));
+        assert!(bad(&format!("{base}damage_mult = -1\n")).contains("damage_mult"));
+        assert!(bad(&format!("{base}attack_speed_mult = 99\n")).contains("attack_speed_mult"));
+        assert!(bad(&format!("{base}drop = [77]\n")).contains("drop item 77"));
+        assert!(bad(&format!("{base}{base}")).contains("second override"));
+        let phase = |body: &str| format!("{base}[[creature_override.phase]]\n{body}\n");
+        assert!(bad(&phase("below_hp = 1.5\nsay = \"x\"")).contains("below_hp 1.5"));
+        assert!(bad(&phase("below_hp = 0.5")).contains("does nothing"));
+        assert!(
+            bad(&phase("below_hp = 0.5\ncall = { entry = 38, count = 0 }")).contains("calls 0")
+        );
+        assert!(
+            bad(&phase("below_hp = 0.5\ncall = { entry = 38, count = 99 }")).contains("calls 99")
+        );
+        assert!(
+            bad(&phase("below_hp = 0.5\ncall = { entry = 5, count = 1 }")).contains("creature 5")
+        );
+        let twice = format!(
+            "{}[[creature_override.phase]]\nbelow_hp = 0.5\nsay = \"y\"\n",
+            phase("below_hp = 0.5\nsay = \"x\"")
+        );
+        assert!(bad(&twice).contains("used twice"));
+        // An unknown key is a parse error, not silently ignored.
+        assert!(toml::from_str::<CreatureTuning>(&format!("{base}hp_mutl = 2\n")).is_err());
+    }
+
+    #[test]
+    fn the_elite_is_tougher_than_the_boss_and_only_while_its_quest_is_taken() {
+        let zone = test_zone();
+        let t = tuning_from("");
+        let def = zone.creature(103).unwrap();
+        let (boss_hp, boss_dmg) = t.scale(def, 1, 5);
+        let ov = &t.creature_override[0];
+        let (hp, dmg) = t.scale_with(def, 1, 5, Some(ov));
+        assert!(
+            (hp / boss_hp - ov.hp_mult).abs() < 0.01,
+            "{hp} vs {boss_hp}"
+        );
+        assert!(
+            (dmg / boss_dmg - ov.damage_mult).abs() < 1e-3,
+            "{dmg} vs {boss_dmg}"
+        );
+
+        let mut save = crate::save::SaveFile::default();
+        let quests = Quests::new(Book::northshire(), &save);
+        assert_eq!(t.active_override(103, &quests), None, "not taken yet");
+        for done in [false, true] {
+            save.quests.insert(
+                "bounty_padfoot".into(),
+                crate::save::QuestSave {
+                    done,
+                    progress: vec![0],
+                },
+            );
+            let quests = Quests::new(Book::northshire(), &save);
+            assert_eq!(
+                t.active_override(103, &quests),
+                Some(0),
+                "taken (done {done})"
+            );
+            assert_eq!(
+                t.active_override(38, &quests),
+                None,
+                "no override for thugs"
+            );
+        }
+    }
+
+    #[test]
+    fn phases_fire_once_and_an_enrage_quickens_the_swing() {
+        let t = tuning_from("");
+        let ov = &t.creature_override[0];
+        let enrage = ov
+            .phase
+            .iter()
+            .position(|p| p.attack_speed_mult > 1.0)
+            .unwrap();
+        let mut c = Creature::test_dummy(Mode::Chase);
+        c.base_attack_s = 2.0;
+        c.attack_s = 2.0;
+        c.elite = Some(0);
+        c.refresh_swing();
+        assert_eq!(c.attack_s, 2.0 / ov.attack_speed_mult);
+        c.fired |= 1 << enrage;
+        c.refresh_swing();
+        let want = 2.0 / (ov.attack_speed_mult * ov.phase[enrage].attack_speed_mult);
+        assert!((c.attack_s - want).abs() < 1e-6, "{} vs {want}", c.attack_s);
+        c.reset_fight();
+        assert_eq!(c.fired, 0);
+        assert_eq!(c.attack_s, 2.0 / ov.attack_speed_mult);
+        // Its guaranteed drop is the override's, and a plain creature has none.
+        assert_eq!(guaranteed_drops(&c), ov.drop.as_slice());
+        assert!(guaranteed_drops(&Creature::test_dummy(Mode::Idle)).is_empty());
+    }
+    /// The exported zone file holds what the shipped overrides name, and the drop is an uncommon
+    /// weapon or armor piece. A clone without the exported data skips this.
+    #[test]
+    fn the_exported_zone_satisfies_the_overrides() {
+        let Ok(file) = crate::data::ZoneFile::load() else {
+            return;
+        };
+        let zone = Zone(file);
+        let t: CreatureTuning = toml::from_str(TUNING_DATA).expect("creatures.toml parses");
+        assert_eq!(t.problems(&zone, &Book::northshire()), Vec::<String>::new());
+        for o in &t.creature_override {
+            for &entry in &o.drop {
+                let item = zone.item(entry).expect("checked above");
+                assert_eq!(item.quality, 2, "{} is not uncommon", item.name);
+                assert!(
+                    matches!(item.class, 2 | 4),
+                    "{} is not a weapon or armor",
+                    item.name
+                );
+            }
+        }
     }
 }

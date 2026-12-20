@@ -78,6 +78,9 @@ impl Plugin for HearthmoorPlugin {
         for missing in zone.unknown_references(&book) {
             warn!("hearthmoor: quest content: {missing}");
         }
+        for problem in creatures::problems(&zone, &book) {
+            warn!("hearthmoor: creature tuning: {problem}");
+        }
         let zone_items = data::Zone(zone.0.clone());
         let name = save.name.clone().unwrap_or_else(|| "Recruit".into());
         let belongings = save::belongings(&save, &book, &zone_items);
@@ -175,12 +178,22 @@ impl Plugin for HearthmoorPlugin {
                 )
                     .chain(),
                 (creatures::respawn, gather::respawn_nodes).chain(),
-                creatures::think,
+                (
+                    creatures::think,
+                    creatures::elite_sync,
+                    creatures::tidy_adds,
+                )
+                    .chain(),
                 (npcs::settle, gather::settle_objects).chain(),
                 npcs::reach_talk,
                 combat::sync_unlocks,
                 combat::hero_attacks,
-                (combat::cast_abilities, combat::tick_effects).chain(),
+                (
+                    combat::cast_abilities,
+                    combat::tick_effects,
+                    creatures::phases,
+                )
+                    .chain(),
                 combat::creature_attacks,
                 loot::roll_deaths,
                 loot::serve_loot,
