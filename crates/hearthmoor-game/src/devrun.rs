@@ -2139,8 +2139,7 @@ fn autoquest(
             .is_some_and(|(e, c)| {
                 c.alive()
                     && (c.is_bandaging()
-                        || c
-                            .next_bandage_below()
+                        || c.next_bandage_below()
                             .is_some_and(|mark| c.hp / c.max_hp.max(1.0) < mark))
                     && !afflictions
                         .get(e)

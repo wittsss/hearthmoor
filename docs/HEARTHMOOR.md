@@ -97,17 +97,17 @@ begins when no blow is winding, and no wind-up begins while a bandage binds), an
 when the foe is whole again at home.
 
 The one elite is **Garrick Padfoot at the capstone** (quest 28): `bounty_padfoot` turns on a Garrick
-with 10.5x the Boss tier's HP (about 14,650) and 0.95x its damage, and a fight that takes thought
-(the numbers are `content/creatures.toml`'s; the fight lasts about 65 to 75 game seconds for a
-hero that answers it, and 75 to 100 for one that mashes):
+with 10x the Boss tier's HP (about 13,950) and 0.8x its damage, and a fight that takes thought
+(the numbers are `content/creatures.toml`'s; the fight lasts about 65 to 80 game seconds for a
+Warrior that answers it, 80 to 115 for a Rogue, and 25 to 40 more for a hero that mashes):
 
 - **A heavy strike about every 15 s** (the first 10 s in). Garrick says "draws back his blade!", the
-  bar under the target frame fills for 2 s, and the blow lands at 10x a swing (about 55 to 60 HP,
-  15% of a capstone hero's health). If he is **Dazed** as it lands he stumbles, "his blow gone
+  bar under the target frame fills for 2 s, and the blow lands at 8x a swing (about 32 to 40 HP,
+  a tenth of a capstone hero's health). If he is **Dazed** as it lands he stumbles, "his blow gone
   wide": half of that, and the hero gets an Opening. Thunder Clap, Gouge or Revenge answers it,
   and Revenge answers the stumble.
-- **A bandage at 50% and at 25% health.** He stops swinging and heals 20% of his maximum (about
-  2,900 HP) over 3 s. Damage does not stop him; **a fresh bleed does** (Rend, Rupture). He tears
+- **A bandage at 50% and at 25% health.** He stops swinging and heals 25% of his maximum (about
+  3,500 HP) over 3 s. Damage does not stop him; **a fresh bleed does** (Rend, Rupture). He tears
   off the old wrapping as he starts, so a bleed already on him is cleared and does not count: the
   Rend or Rupture has to be pressed *while he binds* (the green bar is the cue, three seconds), and
   one that is on cooldown or unaffordable at that moment lets him heal. So the bleed is held back
@@ -192,7 +192,7 @@ teaches one thing:
 | 25 | Stolen Abbey Supplies | Brother Danil | Recover Abbey Supply Crates (10) | Attack, Strength & Defence XP |
 | 26 | Iron Defence | Llane Beshere | Reach Defence 18 | Tarnished Chain Vest |
 | 27 | Shadows at the Shack | Deputy Willem | Slay Defias Thugs (16) | Attack, Strength & Defence XP |
-| 28 | Bounty on Garrick Padfoot | Deputy Willem | Capstone: Garrick's Head, from an elite Garrick Padfoot (about 14,650 HP; a telegraphed heavy strike every 15 s that a Dazed Garrick stumbles through; a bandage at 50% and 25% that a bleed laid on while he binds spoils; calls two Defias Thugs below 50% HP and enrages below 25%; drops a Jeweled Dagger at 80%, and the Burnt Leather Vest and Breeches at 30% each) | Small Lustrous Pearl |
+| 28 | Bounty on Garrick Padfoot | Deputy Willem | Capstone: Garrick's Head, from an elite Garrick Padfoot (about 13,950 HP; a telegraphed heavy strike every 15 s that a Dazed Garrick stumbles through; a bandage at 50% and 25% that a bleed laid on while he binds spoils; calls two Defias Thugs below 50% HP and enrages below 25%; drops a Jeweled Dagger at 80%, and the Burnt Leather Vest and Breeches at 30% each) | Small Lustrous Pearl |
 
 Quests 17-28 are the rest of vanilla Northshire, ending on the bounty on Garrick Padfoot.
 
