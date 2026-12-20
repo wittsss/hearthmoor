@@ -77,9 +77,9 @@ Creatures have no armor in the fight, so there is no `armor_mult`.
 
 The one elite is **Garrick Padfoot at the capstone** (quest 28): `bounty_padfoot` turns on a Garrick
 with 6.4x the Boss tier's HP (about 8,900) and 0.95x its damage. Below 50% he calls two Defias
-Thugs, below 25% he swings 1.3x as fast, and he always drops a Copper Chain Vest, the one uncommon
-weapon or armor piece the zone file holds (swap it for a better one by naming an item in
-`scripts/zones.psd1`'s `items` and re-exporting, then changing `drop`). In quest 11 he is still the
+Thugs, below 25% he swings 1.3x as fast, and he always drops a Jeweled Dagger, a vanilla uncommon
+dagger (required level 5) that `scripts/zones.psd1`'s `items` exports for him (another drop is
+an item named there, a re-export, then a change to `drop`). In quest 11 he is still the
 plain Boss. The bot cuts the called thugs down first, then goes back to him. In
 `HEARTHMOOR_AUTOQUEST` + `HEARTHMOOR_AUTOCRAFT` runs the fight is logged as
 `hearthmoor: elite fight: ... after <s>s; hero low <pct>%; called <n>; enraged <bool>`.
@@ -142,7 +142,7 @@ teaches one thing:
 | 25 | Stolen Abbey Supplies | Brother Danil | Recover Abbey Supply Crates (10) | Attack, Strength & Defence XP |
 | 26 | Iron Defence | Llane Beshere | Reach Defence 18 | Tarnished Chain Vest |
 | 27 | Shadows at the Shack | Deputy Willem | Slay Defias Thugs (16) | Attack, Strength & Defence XP |
-| 28 | Bounty on Garrick Padfoot | Deputy Willem | Capstone: Garrick's Head, from an elite Garrick Padfoot (about 8,900 HP; calls two Defias Thugs below 50% HP and enrages below 25%; drops a Copper Chain Vest) | Small Lustrous Pearl |
+| 28 | Bounty on Garrick Padfoot | Deputy Willem | Capstone: Garrick's Head, from an elite Garrick Padfoot (about 8,900 HP; calls two Defias Thugs below 50% HP and enrages below 25%; drops a Jeweled Dagger) | Small Lustrous Pearl |
 
 Quests 17-28 are the rest of vanilla Northshire, ending on the bounty on Garrick Padfoot.
 

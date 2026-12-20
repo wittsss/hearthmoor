@@ -50,15 +50,15 @@ damage = 1.22
 #                                say, call = { entry, count }, attack_speed_mult (an enrage)
 #
 # Garrick Padfoot, back at the vineyard shack with his crew for `bounty_padfoot`: the capstone is
-# an elite fight. The earlier `padfoot` quest meets him as the plain boss. The drop is the zone
-# file's one uncommon weapon or armor piece, the Copper Chain Vest.
+# an elite fight. The earlier `padfoot` quest meets him as the plain boss. He drops a Jeweled
+# Dagger, a vanilla uncommon (required level 5) exported for him through `scripts/zones.psd1`.
 [[creature_override]]
 entry = 103
 when_quest = "bounty_padfoot"
 tier = "boss"
 hp_mult = 6.4
 damage_mult = 0.95
-drop = [3471]
+drop = [1917]
 
 [[creature_override.phase]]
 below_hp = 0.5

@@ -42,8 +42,8 @@
         vendors = @(78, 152, 190, 1213)
         start = @(-8949.95, -132.49, 83.53)
         # Items the hero starts with or earns: a human warrior's starting kit (playercreateinfo_item),
-        # then Northshire's own quest rewards.
-        items = @(25, 38, 39, 40, 2362, 6070, 11192, 80, 1161, 6076, 3070, 2186, 60, 6078)
+        # then Northshire's own quest rewards and the elite Garrick's drop (1917, Jeweled Dagger).
+        items = @(25, 38, 39, 40, 2362, 6070, 11192, 80, 1161, 6076, 3070, 2186, 60, 6078, 1917)
         # Game objects exported by entry: Copper Vein; the herbs Silverleaf, Peacebloom, Earthroot.
         objects = @(1731, 1617, 1618, 1619)
         # Also every spell-focus object (gameobject_template type 8) spawned within the zone radius
