@@ -100,7 +100,7 @@ struct Override {
     /// A telegraphed heavy blow every so often, which a Dazed foe stumbles through.
     #[serde(default)]
     strike: Option<Strike>,
-    /// Stops to bandage as its health falls, once per row per fight, unless it is Bleeding.
+    /// Stops to bandage as its health falls, once per row per fight; a bleed laid on it while it binds spoils it.
     #[serde(default)]
     bandage: Vec<Bandage>,
 }
@@ -150,8 +150,9 @@ fn default_strike_name() -> String {
 }
 
 /// One bandage: below `below_hp` of its maximum the foe stops swinging and binds its wounds,
-/// healing `heal` of its maximum over `over_s`. Damage does not interrupt it; a foe that is
-/// Bleeding cannot bandage (as it starts, or while it does) and the bandage soaks through.
+/// healing `heal` of its maximum over `over_s`. Damage does not interrupt it. It tears off the old
+/// wrapping as it starts, which clears any bleed on it; a bleed laid on it while it binds soaks the
+/// bandage through.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Bandage {
@@ -1116,7 +1117,7 @@ pub(super) fn phases(
     time: Res<Time>,
     mut state: ResMut<HeroState>,
     zone: Res<Zone>,
-    afflictions: Res<Afflictions>,
+    mut afflictions: ResMut<Afflictions>,
     mut fight: Local<EliteFight>,
     mut commands: Commands,
     mut rng: ResMut<Rng>,
@@ -1168,7 +1169,7 @@ pub(super) fn phases(
             ov,
             &mut c,
             &mut store,
-            afflictions.get(e),
+            afflictions.get_mut(e),
             &mut state,
             &mut fight,
             &mut chronicle,
@@ -1236,20 +1237,21 @@ pub(super) fn phases(
 ///
 /// A wind-up runs `windup_s`; when it ends the blow is *due* (`Creature::strike_due`) and
 /// `combat::creature_attacks` lands it that frame. A Dazed foe at that moment stumbles: the due
-/// blow is weaker and the hero gets an Opening. A bandage heals evenly over its time and fails the
-/// moment the foe is Bleeding, whenever that is; damage never interrupts it.
+/// blow is weaker and the hero gets an Opening. A bandage begins by clearing any bleed on the foe
+/// (the old wrapping), heals evenly over its time and fails the moment a bleed is laid on it while
+/// it binds; damage never interrupts it.
 #[allow(clippy::too_many_arguments)]
 fn mechanics(
     ov: &'static Override,
     c: &mut Creature,
     store: &mut ObjectStore,
-    fx: Option<&Effects>,
+    fx: Option<&mut Effects>,
     state: &mut HeroState,
     fight: &mut EliteFight,
     chronicle: &mut super::ui::Chronicle,
     dt: f32,
 ) {
-    let bleeding = fx.is_some_and(|f| f.has(Effect::Bleeding));
+    let bleeding = fx.as_ref().is_some_and(|f| f.has(Effect::Bleeding));
     // A bandage under way: bound to the end, or soaked through by a bleed.
     if let Some(mut b) = c.bandaging {
         let row = &ov.bandage[b.row];
@@ -1289,7 +1291,7 @@ fn mechanics(
         }
         c.windup = None;
         c.strike_t = s.every_s;
-        let dazed = fx.is_some_and(|f| f.has(Effect::Dazed));
+        let dazed = fx.as_ref().is_some_and(|f| f.has(Effect::Dazed));
         c.strike_due = Some(dazed);
         if dazed {
             fight.windups_dazed += 1;
@@ -1321,24 +1323,25 @@ fn mechanics(
         .max_by(|a, b| a.1.below_hp.total_cmp(&b.1.below_hp))
     {
         c.bandaged |= 1 << j;
+        // He tears off the old wrapping first: whatever bled him is gone, and only a bleed laid on
+        // while he binds soaks the new one through.
         if bleeding {
-            fight.bandages_failed += 1;
-            chronicle.say(row.fail_say.clone(), 0xFF6A5A);
-            info!(
-                "hearthmoor: elite {} bandage failed (bleeding) at {:.0}/{:.0}",
-                c.name, c.hp, c.max_hp
-            );
-        } else {
-            c.bandaging = Some(Bandaging {
-                row: j,
-                left: row.over_s,
-            });
-            chronicle.say(row.say.clone(), 0xFF6A5A);
-            info!(
-                "hearthmoor: elite {} stops to bandage at {:.0}/{:.0}",
-                c.name, c.hp, c.max_hp
-            );
+            if let Some(f) = fx {
+                f.remove(Effect::Bleeding);
+            }
         }
+        c.bandaging = Some(Bandaging {
+            row: j,
+            left: row.over_s,
+        });
+        chronicle.say(row.say.clone(), 0xFF6A5A);
+        info!(
+            "hearthmoor: elite {} stops to bandage at {:.0}/{:.0}{}",
+            c.name,
+            c.hp,
+            c.max_hp,
+            if bleeding { " (old wrapping off)" } else { "" }
+        );
         return;
     }
     // Otherwise the next heavy strike's clock runs, and its wind-up begins when it is out.
@@ -1893,7 +1896,7 @@ mod tests {
 
     fn step(
         c: &mut Creature,
-        fx: Option<&Effects>,
+        mut fx: Option<&mut Effects>,
         state: &mut HeroState,
         fight: &mut EliteFight,
         chronicle: &mut crate::ui::Chronicle,
@@ -1905,7 +1908,16 @@ mod tests {
         let mut left = secs;
         while left > 1e-4 {
             let d = dt.min(left);
-            mechanics(ov, c, &mut store, fx, state, fight, chronicle, d);
+            mechanics(
+                ov,
+                c,
+                &mut store,
+                fx.as_deref_mut(),
+                state,
+                fight,
+                chronicle,
+                d,
+            );
             left -= d;
         }
     }
@@ -1924,14 +1936,14 @@ mod tests {
         for dazed in [false, true] {
             let mut c = garrick();
             let mut fight = EliteFight::default();
-            let fx = with(Effect::Dazed, 0.0);
-            let fx = dazed.then_some(&fx);
+            let mut daze = with(Effect::Dazed, 0.0);
+            let mut fx = dazed.then_some(&mut daze);
             assert_eq!(c.strike_in(), Some(s.first_s.unwrap()));
             assert_eq!(c.act(), None, "nothing to see before it winds up");
             // Just short of the first wind-up: nothing yet.
             step(
                 &mut c,
-                fx,
+                fx.as_deref_mut(),
                 &mut state,
                 &mut fight,
                 &mut chronicle,
@@ -1939,7 +1951,14 @@ mod tests {
             );
             assert!(!c.busy() && !c.strike_waits());
             // It begins: told, shown on the bar, and no ordinary swings meanwhile.
-            step(&mut c, fx, &mut state, &mut fight, &mut chronicle, 0.6);
+            step(
+                &mut c,
+                fx.as_deref_mut(),
+                &mut state,
+                &mut fight,
+                &mut chronicle,
+                0.6,
+            );
             assert!(c.busy() && c.strike_in() == Some(0.0));
             assert!(chronicle
                 .said()
@@ -1953,7 +1972,7 @@ mod tests {
             );
             step(
                 &mut c,
-                fx,
+                fx.as_deref_mut(),
                 &mut state,
                 &mut fight,
                 &mut chronicle,
@@ -1963,7 +1982,7 @@ mod tests {
             // It is out: the blow is due, firm or stumbling, and its clock restarts.
             step(
                 &mut c,
-                fx,
+                fx.as_deref_mut(),
                 &mut state,
                 &mut fight,
                 &mut chronicle,
@@ -1990,7 +2009,7 @@ mod tests {
             // And it comes round again after every_s.
             step(
                 &mut c,
-                fx,
+                fx.as_deref_mut(),
                 &mut state,
                 &mut fight,
                 &mut chronicle,
@@ -2003,14 +2022,20 @@ mod tests {
     }
 
     #[test]
-    fn a_stumble_hurts_less_than_a_firm_blow_and_a_firm_one_hurts_more_than_a_swing() {
+    fn a_firm_heavy_strike_is_a_real_chunk_and_a_stumble_is_half_of_it() {
         let t = tuning_from("");
         let s = t.creature_override[0].strike.as_ref().unwrap();
         assert!(
-            s.damage_mult * s.stumble_mult < 1.0 + 0.6,
-            "a stumble is about a swing or less"
+            s.damage_mult >= 4.0,
+            "a firm blow is a real chunk (several swings), not {}",
+            s.damage_mult
         );
-        assert!(s.damage_mult > 2.0, "a firm blow is a heavy one");
+        assert_eq!(s.stumble_mult, 0.5, "a stumble is half of it");
+        let mut c = garrick();
+        c.strike_due = Some(false);
+        assert_eq!(c.take_strike(), Some(s.damage_mult));
+        c.strike_due = Some(true);
+        assert_eq!(c.take_strike(), Some(s.damage_mult * 0.5));
     }
 
     #[test]
@@ -2062,14 +2087,44 @@ mod tests {
         assert_eq!((fight.bandages_healed, fight.bandages_failed), (1, 0));
         assert!(c.swing_t >= 0.6, "it takes a beat to swing again");
 
-        // Bleeding as it would start: it soaks through at once, and the row is spent.
-        let bleed = with(Effect::Bleeding, 50.0);
+        // Bleeding as it would start: he tears off the old wrapping, which clears the bleed, and
+        // binds clean to the end.
+        let mut bleed = with(Effect::Bleeding, 50.0);
         let mut c = garrick();
         let mut fight = EliteFight::default();
         c.hp = 480.0;
         step(
             &mut c,
-            Some(&bleed),
+            Some(&mut bleed),
+            &mut state,
+            &mut fight,
+            &mut chronicle,
+            0.1,
+        );
+        assert!(c.is_bandaging(), "an old bleed does not stop it");
+        assert!(!bleed.has(Effect::Bleeding), "the old wrapping is off");
+        step(
+            &mut c,
+            Some(&mut bleed),
+            &mut state,
+            &mut fight,
+            &mut chronicle,
+            rows[0].over_s + 0.1,
+        );
+        assert!(!c.is_bandaging());
+        assert_eq!((fight.bandages_healed, fight.bandages_failed), (1, 0));
+        assert!(share(&c) > 0.48 + rows[0].heal - 0.02, "{}", share(&c));
+
+        // A bleed laid on mid-bandage spoils it, keeping what was bound so far.
+        let mut c = garrick();
+        let mut fight = EliteFight::default();
+        c.hp = 480.0;
+        step(&mut c, None, &mut state, &mut fight, &mut chronicle, 1.0);
+        assert!(c.is_bandaging());
+        let mut bleed = with(Effect::Bleeding, 50.0);
+        step(
+            &mut c,
+            Some(&mut bleed),
             &mut state,
             &mut fight,
             &mut chronicle,
@@ -2078,25 +2133,6 @@ mod tests {
         assert!(!c.is_bandaging());
         assert_eq!((fight.bandages_healed, fight.bandages_failed), (0, 1));
         assert!(chronicle.said().last().unwrap().contains("soaks through"));
-        assert_eq!(c.hp, 480.0, "nothing healed");
-        step(&mut c, None, &mut state, &mut fight, &mut chronicle, 5.0);
-        assert_eq!(c.hp, 480.0, "the spent row does not come back");
-
-        // A bleed laid on mid-bandage spoils it, keeping what was bound so far.
-        let mut c = garrick();
-        let mut fight = EliteFight::default();
-        c.hp = 480.0;
-        step(&mut c, None, &mut state, &mut fight, &mut chronicle, 1.0);
-        step(
-            &mut c,
-            Some(&bleed),
-            &mut state,
-            &mut fight,
-            &mut chronicle,
-            0.1,
-        );
-        assert!(!c.is_bandaging());
-        assert_eq!((fight.bandages_healed, fight.bandages_failed), (0, 1));
         let kept = share(&c);
         assert!(kept > 0.48 && kept < 0.48 + rows[0].heal, "{kept}");
         // The second row is still to come at its own mark.
