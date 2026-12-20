@@ -106,7 +106,6 @@ impl Effects {
     }
 
     /// Seconds left on `e`, 0 when it is not there.
-    #[cfg(test)]
     pub(super) fn left(&self, e: Effect) -> f32 {
         self.find(e).map_or(0.0, |a| a.left)
     }

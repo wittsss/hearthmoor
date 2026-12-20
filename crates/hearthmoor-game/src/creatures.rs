@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use super::combat::{HeroState, MELEE_REACH};
 use super::data::{CreatureDef, Zone};
-use super::effects::Afflictions;
+use super::effects::{Afflictions, Effect, Effects};
 use super::hero::{Hero, RUN_SPEED};
 use super::quests::{Book, Quests};
 use super::rng::Rng;
@@ -97,18 +97,72 @@ struct Override {
     /// What happens as its health falls, each once per fight.
     #[serde(default)]
     phase: Vec<Phase>,
+    /// A telegraphed heavy blow every so often, which a Dazed foe stumbles through.
+    #[serde(default)]
+    strike: Option<Strike>,
+    /// Stops to bandage as its health falls, once per row per fight, unless it is Bleeding.
+    #[serde(default)]
+    bandage: Vec<Bandage>,
 }
 
 impl Override {
-    /// It changes nothing about the fight (stats, swing rate, phases): it is only a row of drops,
-    /// which a plain creature carries without being an elite.
+    /// It changes nothing about the fight (stats, swing rate, phases, strikes, bandages): it is
+    /// only a row of drops, which a plain creature carries without being an elite.
     fn drops_only(&self) -> bool {
         self.tier.is_none()
             && self.hp_mult == 1.0
             && self.damage_mult == 1.0
             && self.attack_speed_mult == 1.0
             && self.phase.is_empty()
+            && self.strike.is_none()
+            && self.bandage.is_empty()
     }
+}
+
+/// A heavy blow the foe winds up for, in plain sight: it says so, the target frame shows a bar
+/// that fills over `windup_s`, and the blow lands when it is full. A foe that is Dazed at that
+/// moment stumbles: the blow does `stumble_mult` of its damage and the hero gets an Opening.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Strike {
+    /// Shown on the bar.
+    #[serde(default = "default_strike_name")]
+    name: String,
+    /// Seconds between one blow landing and the next wind-up beginning.
+    every_s: f32,
+    /// Seconds before the first wind-up of a fight (`every_s` when left out).
+    #[serde(default)]
+    first_s: Option<f32>,
+    /// Seconds the wind-up takes.
+    windup_s: f32,
+    /// The blow's damage, as a multiple of one swing.
+    damage_mult: f32,
+    /// What a Dazed foe's blow does, as a share of that.
+    stumble_mult: f32,
+    /// Told as the wind-up begins.
+    say: String,
+    /// Told when a Dazed foe stumbles through it.
+    stumble_say: String,
+}
+
+fn default_strike_name() -> String {
+    "Heavy strike".into()
+}
+
+/// One bandage: below `below_hp` of its maximum the foe stops swinging and binds its wounds,
+/// healing `heal` of its maximum over `over_s`. Damage does not interrupt it; a foe that is
+/// Bleeding cannot bandage (as it starts, or while it does) and the bandage soaks through.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bandage {
+    below_hp: f32,
+    /// A share of its maximum health, healed evenly over `over_s`.
+    heal: f32,
+    over_s: f32,
+    /// Told as it begins.
+    say: String,
+    /// Told when a bleed spoils it.
+    fail_say: String,
 }
 
 /// One of an elite foe's own drops: an `item_template` entry and the chance it falls, rolled once
@@ -315,6 +369,54 @@ impl CreatureTuning {
                     }
                 }
             }
+            if let Some(s) = &o.strike {
+                let at = format!("{at}, strike");
+                let secs = |v: f32| v.is_finite() && v > 0.0 && v <= 120.0;
+                for (what, v) in [("every_s", s.every_s), ("windup_s", s.windup_s)] {
+                    if !secs(v) {
+                        out.push(format!("{at}: {what} {v} is not in (0, 120]"));
+                    }
+                }
+                if let Some(v) = s.first_s.filter(|&v| !secs(v)) {
+                    out.push(format!("{at}: first_s {v} is not in (0, 120]"));
+                }
+                if !positive(s.damage_mult) {
+                    out.push(format!(
+                        "{at}: damage_mult {} is not in (0, 20]",
+                        s.damage_mult
+                    ));
+                }
+                if !(s.stumble_mult.is_finite() && (0.0..=1.0).contains(&s.stumble_mult)) {
+                    out.push(format!(
+                        "{at}: stumble_mult {} is not in [0, 1]",
+                        s.stumble_mult
+                    ));
+                }
+                if s.say.trim().is_empty() || s.stumble_say.trim().is_empty() {
+                    out.push(format!("{at}: it needs a say and a stumble_say"));
+                }
+            }
+            if o.bandage.len() > MAX_PHASES {
+                out.push(format!("{at}: more than {MAX_PHASES} bandages"));
+            }
+            for (j, b) in o.bandage.iter().enumerate() {
+                let at = format!("{at}, bandage {}", j + 1);
+                if !(b.below_hp > 0.0 && b.below_hp < 1.0) {
+                    out.push(format!("{at}: below_hp {} is not in (0, 1)", b.below_hp));
+                }
+                if !(b.heal > 0.0 && b.heal <= 1.0) {
+                    out.push(format!("{at}: heal {} is not in (0, 1]", b.heal));
+                }
+                if !(b.over_s.is_finite() && b.over_s > 0.0 && b.over_s <= 60.0) {
+                    out.push(format!("{at}: over_s {} is not in (0, 60]", b.over_s));
+                }
+                if b.say.trim().is_empty() || b.fail_say.trim().is_empty() {
+                    out.push(format!("{at}: it needs a say and a fail_say"));
+                }
+                if o.bandage[..j].iter().any(|q| q.below_hp == b.below_hp) {
+                    out.push(format!("{at}: below_hp {} is used twice", b.below_hp));
+                }
+            }
         }
         out
     }
@@ -403,8 +505,36 @@ pub(super) struct Creature {
     elite: Option<usize>,
     /// The elite phases fired this fight, one bit each.
     fired: u32,
+    /// Seconds until its next heavy-strike wind-up begins (counted while no other act is under way).
+    strike_t: f32,
+    /// Seconds left of the heavy strike's wind-up, while one is under way.
+    windup: Option<f32>,
+    /// A heavy strike wound up and waiting to land: whether the foe was Dazed, so it stumbles.
+    strike_due: Option<bool>,
+    /// The bandage rows begun or spoiled this fight, one bit each.
+    bandaged: u32,
+    /// The bandage under way.
+    bandaging: Option<Bandaging>,
     /// Called to a fight by another creature: no spawn row, no respawn, gone when the chase ends.
     pub(super) add: bool,
+}
+
+/// A bandage being bound: which row of the override, and how long is left.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Bandaging {
+    row: usize,
+    left: f32,
+}
+
+/// What an elite is doing that the hero can see and answer: the bar on the target frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Act {
+    /// The name on the bar.
+    pub(super) label: &'static str,
+    /// How full the bar is, 0 to 1.
+    pub(super) frac: f32,
+    /// A blow winding up (the hero may Daze it), not a bandage being bound.
+    pub(super) blow: bool,
 }
 
 impl Creature {
@@ -436,10 +566,93 @@ impl Creature {
         self.attack_s = self.base_attack_s / rate;
     }
 
-    /// Whole again at home: the fight's phases are to be fought afresh.
+    /// Whole again at home: the fight's phases, strikes and bandages are to be fought afresh.
     fn reset_fight(&mut self) {
         self.fired = 0;
+        self.bandaged = 0;
+        self.bandaging = None;
+        self.windup = None;
+        self.strike_due = None;
+        self.strike_t = self
+            .elite_override()
+            .and_then(|o| o.strike.as_ref())
+            .map_or(0.0, |s| s.first_s.unwrap_or(s.every_s));
         self.refresh_swing();
+    }
+
+    /// Its elite override, if it has one.
+    fn elite_override(&self) -> Option<&'static Override> {
+        self.elite.and_then(|i| tuning().creature_override.get(i))
+    }
+
+    /// What it is doing that shows on the bar: a heavy blow winding up, or a bandage being bound.
+    pub(super) fn act(&self) -> Option<Act> {
+        let o = self.elite_override()?;
+        if let (Some(left), Some(s)) = (self.windup, o.strike.as_ref()) {
+            return Some(Act {
+                label: &s.name,
+                frac: (1.0 - left / s.windup_s).clamp(0.0, 1.0),
+                blow: true,
+            });
+        }
+        let b = self.bandaging?;
+        let row = o.bandage.get(b.row)?;
+        Some(Act {
+            label: "Bandaging",
+            frac: (1.0 - b.left / row.over_s).clamp(0.0, 1.0),
+            blow: false,
+        })
+    }
+
+    /// Seconds until a heavy strike's wind-up begins (0 once one is under way or due); `None`
+    /// for a foe with no heavy strike.
+    pub(super) fn strike_in(&self) -> Option<f32> {
+        self.elite_override()?.strike.as_ref()?;
+        Some(if self.windup.is_some() || self.strike_due.is_some() {
+            0.0
+        } else {
+            self.strike_t.max(0.0)
+        })
+    }
+
+    /// The health share below which its next unspent bandage starts, if any is left.
+    pub(super) fn next_bandage_below(&self) -> Option<f32> {
+        let o = self.elite_override()?;
+        o.bandage
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| self.bandaged & (1 << j) == 0)
+            .map(|(_, b)| b.below_hp)
+            .max_by(f32::total_cmp)
+    }
+
+    /// Whether a bandage is being bound.
+    pub(super) fn is_bandaging(&self) -> bool {
+        self.bandaging.is_some()
+    }
+
+    /// How hard the heavy blow that is due lands, as a multiple of a swing.
+    fn strike_mult(&self) -> Option<f32> {
+        let stumbled = self.strike_due?;
+        let s = self.elite_override()?.strike.as_ref()?;
+        Some(s.damage_mult * if stumbled { s.stumble_mult } else { 1.0 })
+    }
+
+    /// Takes the due heavy blow's damage multiple (a swing's worth), when it is in reach to land.
+    pub(super) fn take_strike(&mut self) -> Option<f32> {
+        let mult = self.strike_mult()?;
+        self.strike_due = None;
+        Some(mult)
+    }
+
+    /// Whether the foe is busy with a blow or a bandage and swings no ordinary blows.
+    pub(super) fn busy(&self) -> bool {
+        self.windup.is_some() || self.bandaging.is_some()
+    }
+
+    /// A heavy blow wound up and waiting to land.
+    pub(super) fn strike_waits(&self) -> bool {
+        self.strike_due.is_some()
     }
 
     #[cfg(test)]
@@ -468,6 +681,11 @@ impl Creature {
             grounded: true,
             elite: None,
             fired: 0,
+            strike_t: 0.0,
+            windup: None,
+            strike_due: None,
+            bandaged: 0,
+            bandaging: None,
             add: false,
         }
     }
@@ -601,6 +819,11 @@ fn spawn_body(
         grounded: false,
         elite: None,
         fired: 0,
+        strike_t: 0.0,
+        windup: None,
+        strike_due: None,
+        bandaged: 0,
+        bandaging: None,
         add: body.add,
     });
     Some(e)
@@ -859,26 +1082,52 @@ pub(super) struct EliteFight {
     hero_low_pct: f32,
     called: u32,
     enraged: bool,
+    /// Heavy blows that landed on a foe that was Dazed (it stumbled) and on one that was not.
+    windups_dazed: u32,
+    windups_undazed: u32,
+    /// Bandages bound to the end, and bandages a bleed spoiled.
+    bandages_healed: u32,
+    bandages_failed: u32,
+}
+
+impl EliteFight {
+    /// The fight's line for the log, `what` saying how it ended.
+    fn summary(&self, name: &str, what: &str) -> String {
+        format!(
+            "hearthmoor: elite fight: {name} {what} after {:.1}s; hero low {:.0}%; called {}; enraged {}; \
+             wind-ups dazed {} undazed {}; bandages healed {} failed {}",
+            self.t,
+            self.hero_low_pct,
+            self.called,
+            self.enraged,
+            self.windups_dazed,
+            self.windups_undazed,
+            self.bandages_healed,
+            self.bandages_failed
+        )
+    }
 }
 
 /// The elite phases: below each phase's health the foe speaks, calls its help and swings faster,
-/// once a fight. Logs the fight's length and the hero's lowest health when it ends.
-#[allow(clippy::too_many_arguments)]
+/// once a fight. Its heavy strikes wind up and come due, and its bandages are bound or spoiled
+/// (see [`mechanics`]). Logs the fight's length and the hero's lowest health when it ends.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn phases(
     time: Res<Time>,
-    state: Res<HeroState>,
+    mut state: ResMut<HeroState>,
     zone: Res<Zone>,
+    afflictions: Res<Afflictions>,
     mut fight: Local<EliteFight>,
     mut commands: Commands,
     mut rng: ResMut<Rng>,
     mut respawns: ResMut<Respawns>,
     mut chronicle: ResMut<super::ui::Chronicle>,
-    mut creatures: Query<(Entity, &Transform, &mut Creature)>,
+    mut creatures: Query<(Entity, &Transform, &mut Creature, &mut ObjectStore)>,
 ) {
     let dt = time.delta_secs();
     let t = tuning();
     let mut calls: Vec<(Vec3, u32, u32)> = Vec::new();
-    for (e, tf, mut c) in &mut creatures {
+    for (e, tf, mut c, mut store) in &mut creatures {
         let Some(ov) = c
             .elite
             .and_then(|i| t.creature_override.get(i))
@@ -891,34 +1140,37 @@ pub(super) fn phases(
             let pct = (state.hp / state.max_hp.max(1.0) * 100.0).clamp(0.0, 100.0);
             fight.hero_low_pct = fight.hero_low_pct.min(pct);
             if !c.alive() || c.mode != Mode::Chase || state.dead() {
-                info!(
-                    "hearthmoor: elite fight: {} {} after {:.1}s; hero low {:.0}%; called {}; enraged {}",
-                    c.name,
-                    if state.dead() {
-                        "was lost, the hero fell,"
-                    } else if c.alive() {
-                        "reset"
-                    } else {
-                        "fell"
-                    },
-                    fight.t,
-                    fight.hero_low_pct,
-                    fight.called,
-                    fight.enraged
-                );
+                let what = if state.dead() {
+                    "was lost, the hero fell,"
+                } else if c.alive() {
+                    "reset"
+                } else {
+                    "fell"
+                };
+                info!("{}", fight.summary(&c.name, what));
                 *fight = EliteFight::default();
             }
         }
         if !c.alive() || c.mode != Mode::Chase {
             continue;
         }
-        if fight.entity.is_none() && !state.dead() {
+        if fight.entity.is_none() && !state.dead() && state.hp > 0.0 {
             *fight = EliteFight {
                 entity: Some(e),
                 hero_low_pct: 100.0,
                 ..default()
             };
         }
+        mechanics(
+            ov,
+            &mut c,
+            &mut store,
+            afflictions.get(e),
+            &mut state,
+            &mut fight,
+            &mut chronicle,
+            dt,
+        );
         let share = c.hp / c.max_hp.max(1.0);
         for (j, p) in ov.phase.iter().enumerate().take(MAX_PHASES) {
             if c.fired & (1 << j) != 0 || share >= p.below_hp {
@@ -971,6 +1223,130 @@ pub(super) fn phases(
                     respawn_s: 0.0,
                     add: true,
                 },
+            );
+        }
+    }
+}
+
+/// One frame of an elite's heavy strike and bandages, which only act on one at a time: a bandage
+/// binds while no blow is winding up, and a wind-up begins only while no bandage is.
+///
+/// A wind-up runs `windup_s`; when it ends the blow is *due* (`Creature::strike_due`) and
+/// `combat::creature_attacks` lands it that frame. A Dazed foe at that moment stumbles: the due
+/// blow is weaker and the hero gets an Opening. A bandage heals evenly over its time and fails the
+/// moment the foe is Bleeding, whenever that is; damage never interrupts it.
+#[allow(clippy::too_many_arguments)]
+fn mechanics(
+    ov: &'static Override,
+    c: &mut Creature,
+    store: &mut ObjectStore,
+    fx: Option<&Effects>,
+    state: &mut HeroState,
+    fight: &mut EliteFight,
+    chronicle: &mut super::ui::Chronicle,
+    dt: f32,
+) {
+    let bleeding = fx.is_some_and(|f| f.has(Effect::Bleeding));
+    // A bandage under way: bound to the end, or soaked through by a bleed.
+    if let Some(mut b) = c.bandaging {
+        let row = &ov.bandage[b.row];
+        if bleeding {
+            c.bandaging = None;
+            c.swing_t = c.swing_t.max(0.6);
+            fight.bandages_failed += 1;
+            chronicle.say(row.fail_say.clone(), 0xFF6A5A);
+            info!(
+                "hearthmoor: elite {} bandage failed (bleeding) at {:.0}/{:.0}",
+                c.name, c.hp, c.max_hp
+            );
+        } else {
+            let step = dt.min(b.left);
+            c.hp = (c.hp + row.heal * c.max_hp * step / row.over_s).min(c.max_hp);
+            units::set_health(store, c.hp, c.max_hp);
+            b.left -= dt;
+            if b.left <= 0.0 {
+                c.bandaging = None;
+                c.swing_t = c.swing_t.max(0.6);
+                fight.bandages_healed += 1;
+                info!(
+                    "hearthmoor: elite {} bandage healed to {:.0}/{:.0}",
+                    c.name, c.hp, c.max_hp
+                );
+            } else {
+                c.bandaging = Some(b);
+            }
+        }
+        return;
+    }
+    // A heavy strike winding up lands when its time is out.
+    if let (Some(left), Some(s)) = (c.windup, ov.strike.as_ref()) {
+        if left > dt {
+            c.windup = Some(left - dt);
+            return;
+        }
+        c.windup = None;
+        c.strike_t = s.every_s;
+        let dazed = fx.is_some_and(|f| f.has(Effect::Dazed));
+        c.strike_due = Some(dazed);
+        if dazed {
+            fight.windups_dazed += 1;
+            state.effects.apply(Effect::Opening, 0.0);
+            chronicle.say(s.stumble_say.clone(), 0xA8C8F0);
+        } else {
+            fight.windups_undazed += 1;
+        }
+        info!(
+            "hearthmoor: elite {} {}: its {} lands{}",
+            c.name,
+            if dazed { "stumbles" } else { "stands firm" },
+            s.name,
+            if dazed { " at half strength" } else { "" }
+        );
+        return;
+    }
+    if c.strike_due.is_some() {
+        return;
+    }
+    // A bandage starts once health passes its row, the next one only when this is done.
+    let share = c.hp / c.max_hp.max(1.0);
+    if let Some((j, row)) = ov
+        .bandage
+        .iter()
+        .enumerate()
+        .take(MAX_PHASES)
+        .filter(|(j, row)| c.bandaged & (1 << j) == 0 && share < row.below_hp)
+        .max_by(|a, b| a.1.below_hp.total_cmp(&b.1.below_hp))
+    {
+        c.bandaged |= 1 << j;
+        if bleeding {
+            fight.bandages_failed += 1;
+            chronicle.say(row.fail_say.clone(), 0xFF6A5A);
+            info!(
+                "hearthmoor: elite {} bandage failed (bleeding) at {:.0}/{:.0}",
+                c.name, c.hp, c.max_hp
+            );
+        } else {
+            c.bandaging = Some(Bandaging {
+                row: j,
+                left: row.over_s,
+            });
+            chronicle.say(row.say.clone(), 0xFF6A5A);
+            info!(
+                "hearthmoor: elite {} stops to bandage at {:.0}/{:.0}",
+                c.name, c.hp, c.max_hp
+            );
+        }
+        return;
+    }
+    // Otherwise the next heavy strike's clock runs, and its wind-up begins when it is out.
+    if let Some(s) = &ov.strike {
+        c.strike_t -= dt;
+        if c.strike_t <= 0.0 {
+            c.windup = Some(s.windup_s);
+            chronicle.say(s.say.clone(), 0xFF6A5A);
+            info!(
+                "hearthmoor: elite {} winds up its {} ({:.1}s)",
+                c.name, s.name, s.windup_s
             );
         }
     }
@@ -1087,6 +1463,10 @@ mod tests {
             (103, Some("bounty_padfoot"))
         );
         assert_eq!(o.phase.len(), 2);
+        let strike = o.strike.as_ref().expect("the capstone has a heavy strike");
+        assert!(strike.windup_s > 0.0 && strike.stumble_mult < 1.0);
+        assert_eq!(o.bandage.len(), 2);
+        assert!(!o.drops_only());
         let book = Book::northshire();
         assert!(book.quest("bounty_padfoot").is_some());
         // Against a zone that holds Garrick, the thug and the drop, nothing is wrong.
@@ -1162,6 +1542,37 @@ mod tests {
         let twice = format!(
             "{}[[creature_override.phase]]\nbelow_hp = 0.5\nsay = \"y\"\n",
             phase("below_hp = 0.5\nsay = \"x\"")
+        );
+        assert!(bad(&twice).contains("used twice"));
+        let strike = |body: &str| {
+            format!(
+                "{base}[creature_override.strike]\nevery_s = 15\nwindup_s = 2\ndamage_mult = 3\n\
+                 stumble_mult = 0.5\nsay = \"a\"\nstumble_say = \"b\"\n{body}\n"
+            )
+        };
+        assert_eq!(bad(&strike("")), "");
+        assert!(bad(&strike("first_s = 0")).contains("first_s 0"));
+        assert!(bad(&strike("every_s = 0")).contains("every_s 0"));
+        assert!(bad(&strike("windup_s = 500")).contains("windup_s 500"));
+        assert!(bad(&strike("damage_mult = 0")).contains("damage_mult 0"));
+        assert!(bad(&strike("stumble_mult = 1.5")).contains("stumble_mult 1.5"));
+        assert!(bad(&strike("say = \" \"")).contains("needs a say"));
+        let bandage = |body: &str| {
+            format!(
+                "{base}[[creature_override.bandage]]\nbelow_hp = 0.5\nheal = 0.15\nover_s = 3\n\
+                 say = \"a\"\nfail_say = \"b\"\n{body}\n"
+            )
+        };
+        assert_eq!(bad(&bandage("")), "");
+        assert!(bad(&bandage("")).is_empty());
+        assert!(bad(&bandage("heal = 0")).contains("heal 0"));
+        assert!(bad(&bandage("heal = 1.5")).contains("heal 1.5"));
+        assert!(bad(&bandage("over_s = 0")).contains("over_s 0"));
+        assert!(bad(&bandage("below_hp = 1")).contains("below_hp 1"));
+        assert!(bad(&bandage("fail_say = \"\"")).contains("needs a say"));
+        let twice = format!(
+            "{}[[creature_override.bandage]]\nbelow_hp = 0.5\nheal = 0.1\nover_s = 2\nsay = \"c\"\nfail_say = \"d\"\n",
+            bandage("")
         );
         assert!(bad(&twice).contains("used twice"));
         // An unknown key is a parse error, not silently ignored.
@@ -1267,11 +1678,15 @@ mod tests {
             .insert_resource(test_zone())
             .init_resource::<Rng>()
             .init_resource::<Respawns>()
+            .init_resource::<Afflictions>()
             .init_resource::<crate::ui::Chronicle>()
             .add_systems(Update, phases);
         let mut boss = Creature::test_dummy(Mode::Chase);
         (boss.elite, boss.max_hp, boss.hp) = (Some(0), 1000.0, 600.0);
-        let boss = app.world_mut().spawn((Transform::default(), boss)).id();
+        let boss = app
+            .world_mut()
+            .spawn((Transform::default(), boss, ObjectStore::default()))
+            .id();
         let adds = |app: &mut App| {
             let w = app.world_mut();
             w.query::<&Creature>().iter(w).filter(|c| c.add).count()
@@ -1433,5 +1848,306 @@ mod tests {
         app.world_mut().get_mut::<Creature>(e).unwrap().hp = 50.0;
         app.update();
         assert_eq!(state(&mut app).0, Some(1), "not changed mid-fight");
+    }
+
+    /// The shipped elite (override 0) as a creature in a fight, whole, with its clocks set.
+    fn garrick() -> Creature {
+        let mut c = Creature::test_dummy(Mode::Chase);
+        (c.entry, c.elite, c.max_hp, c.hp) = (103, Some(0), 1000.0, 1000.0);
+        c.reset_fight();
+        c
+    }
+
+    fn step(
+        c: &mut Creature,
+        fx: Option<&Effects>,
+        state: &mut HeroState,
+        fight: &mut EliteFight,
+        chronicle: &mut crate::ui::Chronicle,
+        secs: f32,
+    ) {
+        let ov = c.elite_override().expect("an elite");
+        let mut store = ObjectStore::default();
+        let dt = 0.05;
+        let mut left = secs;
+        while left > 1e-4 {
+            let d = dt.min(left);
+            mechanics(ov, c, &mut store, fx, state, fight, chronicle, d);
+            left -= d;
+        }
+    }
+
+    fn with(effect: Effect, power: f32) -> Effects {
+        let mut fx = Effects::default();
+        fx.apply(effect, power);
+        fx
+    }
+
+    #[test]
+    fn a_heavy_strike_winds_up_in_plain_sight_and_lands_firm_or_stumbling() {
+        let t = tuning_from("");
+        let s = t.creature_override[0].strike.as_ref().unwrap();
+        let (mut state, mut chronicle) = (HeroState::default(), crate::ui::Chronicle::default());
+        for dazed in [false, true] {
+            let mut c = garrick();
+            let mut fight = EliteFight::default();
+            let fx = with(Effect::Dazed, 0.0);
+            let fx = dazed.then_some(&fx);
+            assert_eq!(c.strike_in(), Some(s.first_s.unwrap()));
+            assert_eq!(c.act(), None, "nothing to see before it winds up");
+            // Just short of the first wind-up: nothing yet.
+            step(
+                &mut c,
+                fx,
+                &mut state,
+                &mut fight,
+                &mut chronicle,
+                s.first_s.unwrap() - 0.5,
+            );
+            assert!(!c.busy() && !c.strike_waits());
+            // It begins: told, shown on the bar, and no ordinary swings meanwhile.
+            step(&mut c, fx, &mut state, &mut fight, &mut chronicle, 0.6);
+            assert!(c.busy() && c.strike_in() == Some(0.0));
+            assert!(chronicle
+                .said()
+                .last()
+                .unwrap()
+                .contains("draws back his blade"));
+            let act = c.act().expect("the wind-up shows");
+            assert!(
+                act.blow && act.label == "Heavy strike" && act.frac < 0.2,
+                "{act:?}"
+            );
+            step(
+                &mut c,
+                fx,
+                &mut state,
+                &mut fight,
+                &mut chronicle,
+                s.windup_s / 2.0,
+            );
+            assert!((c.act().unwrap().frac - 0.5).abs() < 0.1);
+            // It is out: the blow is due, firm or stumbling, and its clock restarts.
+            step(
+                &mut c,
+                fx,
+                &mut state,
+                &mut fight,
+                &mut chronicle,
+                s.windup_s,
+            );
+            assert!(!c.busy() && c.strike_waits());
+            assert_eq!(c.strike_t, s.every_s);
+            assert_eq!(
+                state.effects.has(Effect::Opening),
+                dazed,
+                "a stumble opens the hero"
+            );
+            let want = s.damage_mult * if dazed { s.stumble_mult } else { 1.0 };
+            assert_eq!(c.take_strike(), Some(want));
+            assert!(
+                !c.strike_waits() && c.take_strike().is_none(),
+                "it lands once"
+            );
+            assert_eq!(
+                (fight.windups_dazed, fight.windups_undazed),
+                if dazed { (1, 0) } else { (0, 1) }
+            );
+            state.effects.clear();
+            // And it comes round again after every_s.
+            step(
+                &mut c,
+                fx,
+                &mut state,
+                &mut fight,
+                &mut chronicle,
+                s.every_s - 0.5,
+            );
+            assert!(!c.busy());
+            step(&mut c, fx, &mut state, &mut fight, &mut chronicle, 0.6);
+            assert!(c.busy());
+        }
+    }
+
+    #[test]
+    fn a_stumble_hurts_less_than_a_firm_blow_and_a_firm_one_hurts_more_than_a_swing() {
+        let t = tuning_from("");
+        let s = t.creature_override[0].strike.as_ref().unwrap();
+        assert!(
+            s.damage_mult * s.stumble_mult < 1.0 + 0.6,
+            "a stumble is about a swing or less"
+        );
+        assert!(s.damage_mult > 2.0, "a firm blow is a heavy one");
+    }
+
+    #[test]
+    fn a_bandage_heals_over_its_time_unless_a_bleed_spoils_it() {
+        let t = tuning_from("");
+        let rows = &t.creature_override[0].bandage;
+        let (mut state, mut chronicle) = (HeroState::default(), crate::ui::Chronicle::default());
+        let share = |c: &Creature| c.hp / c.max_hp;
+
+        // Clean: below its mark it stops, binds for its time and heals its share, evenly.
+        let mut c = garrick();
+        let mut fight = EliteFight::default();
+        c.hp = 480.0;
+        step(&mut c, None, &mut state, &mut fight, &mut chronicle, 0.1);
+        assert!(c.is_bandaging() && c.busy());
+        assert_eq!(
+            c.next_bandage_below(),
+            Some(rows[1].below_hp),
+            "one row is spent"
+        );
+        let act = c.act().unwrap();
+        assert!(!act.blow && act.label == "Bandaging");
+        // Damage does not interrupt it: the hero hits it for a bit mid-way.
+        step(
+            &mut c,
+            None,
+            &mut state,
+            &mut fight,
+            &mut chronicle,
+            rows[0].over_s / 2.0,
+        );
+        let half = share(&c);
+        assert!((half - (0.48 + rows[0].heal / 2.0)).abs() < 0.03, "{half}");
+        c.hp -= 20.0;
+        step(
+            &mut c,
+            None,
+            &mut state,
+            &mut fight,
+            &mut chronicle,
+            rows[0].over_s,
+        );
+        assert!(!c.is_bandaging());
+        assert!(
+            (share(&c) - (0.48 - 0.02 + rows[0].heal)).abs() < 0.03,
+            "{}",
+            share(&c)
+        );
+        assert_eq!((fight.bandages_healed, fight.bandages_failed), (1, 0));
+        assert!(c.swing_t >= 0.6, "it takes a beat to swing again");
+
+        // Bleeding as it would start: it soaks through at once, and the row is spent.
+        let bleed = with(Effect::Bleeding, 50.0);
+        let mut c = garrick();
+        let mut fight = EliteFight::default();
+        c.hp = 480.0;
+        step(
+            &mut c,
+            Some(&bleed),
+            &mut state,
+            &mut fight,
+            &mut chronicle,
+            0.1,
+        );
+        assert!(!c.is_bandaging());
+        assert_eq!((fight.bandages_healed, fight.bandages_failed), (0, 1));
+        assert!(chronicle.said().last().unwrap().contains("soaks through"));
+        assert_eq!(c.hp, 480.0, "nothing healed");
+        step(&mut c, None, &mut state, &mut fight, &mut chronicle, 5.0);
+        assert_eq!(c.hp, 480.0, "the spent row does not come back");
+
+        // A bleed laid on mid-bandage spoils it, keeping what was bound so far.
+        let mut c = garrick();
+        let mut fight = EliteFight::default();
+        c.hp = 480.0;
+        step(&mut c, None, &mut state, &mut fight, &mut chronicle, 1.0);
+        step(
+            &mut c,
+            Some(&bleed),
+            &mut state,
+            &mut fight,
+            &mut chronicle,
+            0.1,
+        );
+        assert!(!c.is_bandaging());
+        assert_eq!((fight.bandages_healed, fight.bandages_failed), (0, 1));
+        let kept = share(&c);
+        assert!(kept > 0.48 && kept < 0.48 + rows[0].heal, "{kept}");
+        // The second row is still to come at its own mark.
+        assert_eq!(c.next_bandage_below(), Some(rows[1].below_hp));
+        c.hp = 240.0;
+        step(&mut c, None, &mut state, &mut fight, &mut chronicle, 0.1);
+        assert!(c.is_bandaging());
+        assert_eq!(c.next_bandage_below(), None);
+    }
+
+    #[test]
+    fn a_bandage_waits_for_a_wind_up_and_a_wind_up_for_a_bandage() {
+        let t = tuning_from("");
+        let s = t.creature_override[0].strike.as_ref().unwrap();
+        let (mut state, mut chronicle) = (HeroState::default(), crate::ui::Chronicle::default());
+        let mut c = garrick();
+        let mut fight = EliteFight::default();
+        // Winding up when health passes the mark: the blow first, then the bandage.
+        step(
+            &mut c,
+            None,
+            &mut state,
+            &mut fight,
+            &mut chronicle,
+            s.first_s.unwrap() + 0.1,
+        );
+        assert!(c.act().is_some_and(|a| a.blow));
+        c.hp = 400.0;
+        step(
+            &mut c,
+            None,
+            &mut state,
+            &mut fight,
+            &mut chronicle,
+            s.windup_s - 0.5,
+        );
+        assert!(!c.is_bandaging(), "no bandage mid-blow");
+        step(&mut c, None, &mut state, &mut fight, &mut chronicle, 0.6);
+        assert!(c.strike_waits());
+        step(&mut c, None, &mut state, &mut fight, &mut chronicle, 1.0);
+        assert!(!c.is_bandaging(), "the due blow lands first");
+        c.take_strike();
+        step(&mut c, None, &mut state, &mut fight, &mut chronicle, 0.1);
+        assert!(c.is_bandaging());
+        // Bandaging, the heavy strike's clock stands still.
+        let t0 = c.strike_t;
+        step(&mut c, None, &mut state, &mut fight, &mut chronicle, 1.0);
+        assert_eq!(c.strike_t, t0);
+    }
+
+    #[test]
+    fn a_fight_that_starts_again_starts_the_mechanics_afresh() {
+        let (mut state, mut chronicle) = (HeroState::default(), crate::ui::Chronicle::default());
+        let mut c = garrick();
+        let mut fight = EliteFight::default();
+        c.hp = 400.0;
+        step(&mut c, None, &mut state, &mut fight, &mut chronicle, 0.1);
+        assert!(c.is_bandaging());
+        c.reset_fight();
+        assert!(!c.is_bandaging() && c.windup.is_none() && c.strike_due.is_none());
+        assert_eq!(c.bandaged, 0);
+        assert_eq!(c.strike_in(), Some(10.0));
+        // A creature with no override has none of it.
+        let plain = Creature::test_dummy(Mode::Chase);
+        assert_eq!(plain.strike_in(), None);
+        assert_eq!(plain.next_bandage_below(), None);
+        assert!(!plain.busy() && plain.act().is_none());
+    }
+
+    #[test]
+    fn the_fight_line_counts_the_blows_and_bandages() {
+        let fight = EliteFight {
+            t: 80.0,
+            hero_low_pct: 23.0,
+            called: 2,
+            enraged: true,
+            windups_dazed: 4,
+            windups_undazed: 1,
+            bandages_healed: 1,
+            bandages_failed: 1,
+            ..default()
+        };
+        let line = fight.summary("Garrick Padfoot", "fell");
+        assert!(line.contains("fell after 80.0s; hero low 23%; called 2; enraged true"));
+        assert!(line.contains("wind-ups dazed 4 undazed 1; bandages healed 1 failed 1"));
     }
 }

@@ -936,6 +936,7 @@ fn finisher_ready(def: &AbilityDef, fx: &Effects) -> bool {
 ///
 /// The first of these that is off cooldown is what the bot wants; when the kit cannot pay for it
 /// yet it waits ([`Plan::Pool`]) instead of spending on a lesser one.
+#[cfg(test)]
 fn plan_ability(
     state: &HeroState,
     target_fx: Option<&Effects>,
@@ -944,6 +945,38 @@ fn plan_ability(
     near_within: impl Fn(f32) -> u32,
     idle_within: impl Fn(f32) -> u32,
     crowd: Option<u32>,
+) -> Plan {
+    plan_held(
+        state,
+        target_fx,
+        in_reach,
+        in_fight,
+        near_within,
+        idle_within,
+        crowd,
+        Hold::default(),
+    )
+}
+
+/// What the bot keeps back for a foe's mechanics: slots it does not press (a bit per slot) and
+/// resource it does not spend, so a Daze is ready and affordable when the wind-up comes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Hold {
+    slots: u32,
+    reserve: f32,
+}
+
+/// [`plan_ability`] with some slots and resource held back: the bot keeps them for later.
+#[allow(clippy::too_many_arguments)]
+fn plan_held(
+    state: &HeroState,
+    target_fx: Option<&Effects>,
+    in_reach: bool,
+    in_fight: bool,
+    near_within: impl Fn(f32) -> u32,
+    idle_within: impl Fn(f32) -> u32,
+    crowd: Option<u32>,
+    hold: Hold,
 ) -> Plan {
     if state.abilities.iter().any(|a| a.pressed) {
         return Plan::Queued;
@@ -956,14 +989,179 @@ fn plan_ability(
         near_within,
         idle_within,
         crowd,
+        hold.slots,
     ) {
         None => Plan::Idle,
-        Some(i) if state.resource >= state.abilities[i].def.cost => Plan::Press(i),
+        Some(i) if state.resource >= state.abilities[i].def.cost + hold.reserve => Plan::Press(i),
         Some(i) => Plan::Pool(i),
     }
 }
 
+/// What the bot reads off a foe with mechanics (a telegraphed heavy blow, a bandage) that it
+/// answers: only what a player sees, the wind-up and the bandage on the bar, the health bar, and
+/// the rhythm of the blows it has watched.
+#[derive(Clone, Copy, Debug)]
+struct FoeCx {
+    /// A heavy blow is winding up.
+    winding: bool,
+    /// A bandage is being bound.
+    bandaging: bool,
+    /// Seconds until the next wind-up begins, for a foe that has heavy blows.
+    strike_in: Option<f32>,
+    /// Its health share, and the share below which its next bandage starts.
+    share: f32,
+    bandage_below: Option<f32>,
+}
+
+fn foe_cx(c: &Creature) -> Option<FoeCx> {
+    let strike_in = c.strike_in();
+    let bandage_below = c.next_bandage_below();
+    if strike_in.is_none() && bandage_below.is_none() && !c.is_bandaging() {
+        return None;
+    }
+    let act = c.act();
+    Some(FoeCx {
+        winding: act.is_some_and(|a| a.blow),
+        bandaging: c.is_bandaging(),
+        strike_in,
+        share: c.hp / c.max_hp.max(1.0),
+        bandage_below,
+    })
+}
+
+/// Health share before a bandage's mark at which the bot starts a bleed, so it is on as the
+/// bandage would start (a bleed lasts 12 s, about a tenth of a capstone's health).
+const BLEED_LEAD: f32 = 0.06;
+/// A bleed with less than this left is renewed ahead of a bandage.
+const BLEED_RENEW_S: f32 = 3.0;
+
+/// Whether `i` can be pressed now: unlocked, off cooldown and its requirement met. Against a foe
+/// winding up a blow, an area Daze is worth waking a neighbour for.
+fn usable(state: &HeroState, i: usize) -> bool {
+    let a = &state.abilities[i];
+    a.unlocked && a.left == 0.0 && a.def.missing(&state.effects).is_none()
+}
+
+fn sets(state: &HeroState, i: usize, effect: super::effects::Effect) -> bool {
+    state.abilities[i]
+        .def
+        .applies
+        .iter()
+        .any(|ap| ap.effect == effect)
+}
+
+/// What a player answering a foe's mechanics presses, ahead of the usual rotation:
+/// 1. a bandage under way and the foe not bleeding: a bleed spoils it;
+/// 2. a heavy blow winding up and the foe not Dazed: Daze it, and it stumbles;
+/// 3. a bandage about to start (health within [`BLEED_LEAD`] of its mark): a bleed on it by then.
+fn mechanics_pick(state: &HeroState, target_fx: Option<&Effects>, foe: &FoeCx) -> Option<usize> {
+    use super::effects::Effect;
+    let dazed = target_fx.is_some_and(|f| f.has(Effect::Dazed));
+    let bleed_left = target_fx.map_or(0.0, |f| f.left(Effect::Bleeding));
+    let pick = |effect: Effect| {
+        (0..state.abilities.len())
+            .filter(|&i| sets(state, i, effect) && usable(state, i))
+            .min_by(|&a, &b| {
+                state.abilities[a]
+                    .def
+                    .cost
+                    .total_cmp(&state.abilities[b].def.cost)
+            })
+    };
+    if foe.bandaging && bleed_left <= 0.0 {
+        return pick(Effect::Bleeding);
+    }
+    if foe.winding && !dazed {
+        return pick(Effect::Dazed);
+    }
+    let soon = foe
+        .bandage_below
+        .is_some_and(|mark| foe.share > mark && foe.share <= mark + BLEED_LEAD);
+    if soon && bleed_left < BLEED_RENEW_S {
+        return pick(Effect::Bleeding);
+    }
+    None
+}
+
+/// What the bot holds back against a foe's mechanics: a plain Daze is kept for the wind-up when
+/// the next one begins before it would be off cooldown again, and while the foe is already Dazed
+/// through a wind-up (a reactive blow such as Revenge is never held: it is a payoff); and in the
+/// seconds before a wind-up the resource for that Daze, so it can be pressed the moment it shows.
+fn held_for(state: &HeroState, target_fx: Option<&Effects>, foe: &FoeCx) -> Hold {
+    use super::effects::Effect;
+    let Some(next) = foe.strike_in else {
+        return Hold::default();
+    };
+    let dazed = target_fx.is_some_and(|f| f.has(Effect::Dazed));
+    let dazed_left = target_fx.map_or(0.0, |f| f.left(Effect::Dazed));
+    let mut hold = Hold::default();
+    for (i, a) in state.abilities.iter().enumerate() {
+        if a.def.requires_effect.is_some() || !sets(state, i, Effect::Dazed) {
+            continue;
+        }
+        let keep = if foe.winding {
+            dazed
+        } else {
+            next < a.def.cooldown + 0.5
+        };
+        if keep {
+            hold.slots |= 1 << i;
+        }
+        // Soon to be needed, ready, and the foe not already Dazed for it: save the resource.
+        if !foe.winding
+            && next <= RESERVE_LEAD_S
+            && a.unlocked
+            && a.left == 0.0
+            && !(dazed && dazed_left > next + 2.5)
+        {
+            hold.reserve = hold.reserve.max(a.def.cost);
+        }
+    }
+    hold
+}
+
+/// Seconds before a wind-up from which the bot saves the resource for its Daze.
+const RESERVE_LEAD_S: f32 = 3.0;
+
+/// The mash of an untrained player (`HEARTHMOOR_NAIVE=1`, for measuring what the mechanics ask):
+/// every ability that is off cooldown, in reach of its target and affordable is pressed, in slot
+/// order, whatever is on the foe. It never holds a resource back.
+fn naive_plan(state: &HeroState, in_reach: bool) -> Plan {
+    if state.abilities.iter().any(|a| a.pressed) {
+        return Plan::Queued;
+    }
+    if !in_reach {
+        return Plan::Idle;
+    }
+    (0..state.abilities.len())
+        .find(|&i| {
+            let a = &state.abilities[i];
+            a.unlocked
+                && a.left == 0.0
+                && a.def.missing(&state.effects).is_none()
+                && state.resource >= a.def.cost
+        })
+        .map_or(Plan::Idle, Plan::Press)
+}
+
+/// How untrained the bot plays an elite foe's mechanics (`HEARTHMOOR_NAIVE`): `1` mashes its
+/// abilities and also ignores the fighters the foe calls, `2` mashes but still cuts them down first.
+fn naive_level() -> u8 {
+    static NAIVE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *NAIVE.get_or_init(|| match std::env::var("HEARTHMOOR_NAIVE").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether the bot plays foes' mechanics the way an untrained player would.
+fn naive() -> bool {
+    naive_level() > 0
+}
+
 /// The ability the bot wants next, whatever it costs: see [`plan_ability`].
+#[allow(clippy::too_many_arguments)]
 fn wanted_ability(
     state: &HeroState,
     target_fx: Option<&Effects>,
@@ -972,12 +1170,13 @@ fn wanted_ability(
     near_within: impl Fn(f32) -> u32,
     idle_within: impl Fn(f32) -> u32,
     crowd: Option<u32>,
+    held: u32,
 ) -> Option<usize> {
     let all = 0..state.abilities.len();
     let def = |i: usize| state.abilities[i].def;
     let free = |i: usize| {
         let a = &state.abilities[i];
-        a.unlocked && a.left == 0.0
+        a.unlocked && a.left == 0.0 && held & (1 << i) == 0
     };
     let sets_new = |def: &AbilityDef| {
         !def.applies.is_empty()
@@ -1743,15 +1942,47 @@ fn autoquest(
                 })
                 .count() as u32
         };
-        let plan = plan_ability(
-            &state,
-            target_fx,
-            in_reach,
-            target.attacking || hunted,
-            near_within,
-            idle_within,
-            crowd,
-        );
+        // A foe with mechanics (a heavy blow winding up, a bandage) as the target in reach: the
+        // bot answers them, or, with `HEARTHMOOR_NAIVE`, mashes its abilities and does not.
+        let foe = target
+            .entity
+            .filter(|_| in_reach)
+            .and_then(|e| creatures.get(e).ok())
+            .filter(|(_, _, c)| c.alive())
+            .and_then(|(_, _, c)| foe_cx(c));
+        let plan = match foe {
+            Some(_) if naive() => naive_plan(&state, in_reach),
+            Some(foe) => {
+                let forced = mechanics_pick(&state, target_fx, &foe)
+                    .filter(|_| !state.abilities.iter().any(|a| a.pressed));
+                match forced {
+                    Some(i) if state.resource >= state.abilities[i].def.cost => Plan::Press(i),
+                    Some(i) => Plan::Pool(i),
+                    // Against such a foe a neighbour woken is the lesser trouble: an area Daze
+                    // is worth its full use, so no sleeper holds it back.
+                    None => plan_held(
+                        &state,
+                        target_fx,
+                        in_reach,
+                        target.attacking || hunted,
+                        near_within,
+                        |_| 0,
+                        crowd,
+                        held_for(&state, target_fx, &foe),
+                    ),
+                }
+            }
+            None => plan_held(
+                &state,
+                target_fx,
+                in_reach,
+                target.attacking || hunted,
+                near_within,
+                &idle_within,
+                crowd,
+                Hold::default(),
+            ),
+        };
         // What the fight costs the run's kit: time in reach, and how much of it the bot held an
         // ability for want of the resource, or had nothing to press.
         if on_run_kit && in_reach && plan != Plan::Queued {
@@ -1864,7 +2095,8 @@ fn autoquest(
         .entity
         .and_then(|e| creatures.get(e).ok())
         .is_some_and(|(_, _, c)| c.add && c.alive());
-    if !on_add {
+    // The naive bot (`HEARTHMOOR_NAIVE=1`) never turns on the fighters an elite foe calls.
+    if !on_add && naive_level() != 1 {
         let add = creatures
             .iter()
             .filter(|(_, _, c)| c.add && c.alive() && c.mode == Mode::Chase)
@@ -5672,6 +5904,183 @@ mod tests {
 
     fn plan(state: &HeroState, fx: &Effects) -> Plan {
         plan_ability(state, Some(fx), true, true, |_| 1, |_| 0, None)
+    }
+
+    fn foe(winding: bool, strike_in: Option<f32>, share: f32, below: Option<f32>) -> FoeCx {
+        FoeCx {
+            winding,
+            bandaging: false,
+            strike_in,
+            share,
+            bandage_below: below,
+        }
+    }
+
+    fn ready(kit: &HeroState) -> HeroState {
+        let mut state = HeroState::default();
+        state.kit = kit.kit;
+        state.abilities = kit
+            .abilities
+            .iter()
+            .map(|a| combat::Ability::new(a.def))
+            .collect();
+        for a in &mut state.abilities {
+            a.unlocked = true;
+        }
+        state.resource = state.kit.max;
+        state
+    }
+
+    #[test]
+    fn the_bot_dazes_a_wind_up_and_holds_its_daze_for_the_next_one() {
+        use super::super::effects::Effect;
+        for kit in [ready(&HeroState::default()), ready(&rogue(0.0))] {
+            let key = |i: Option<usize>| i.map(|i| kit.abilities[i].def.key.as_str());
+            let dazer = if kit.kit.id == "warrior" {
+                "thunder_clap"
+            } else {
+                "gouge"
+            };
+            let winding = foe(true, Some(0.0), 0.9, Some(0.5));
+            // A blow winding up on a foe that is not Dazed: Daze it, ahead of the rotation.
+            assert_eq!(key(mechanics_pick(&kit, None, &winding)), Some(dazer));
+            // Already Dazed: nothing to add, and the Daze is kept back, not pressed again.
+            let mut dazed = Effects::default();
+            dazed.apply(Effect::Dazed, 0.0);
+            assert_eq!(mechanics_pick(&kit, Some(&dazed), &winding), None);
+            assert_ne!(held_for(&kit, Some(&dazed), &winding).slots, 0);
+            // No blow in sight: nothing forced.
+            let calm = foe(false, Some(6.0), 0.9, Some(0.5));
+            assert_eq!(mechanics_pick(&kit, None, &calm), None);
+            // The next wind-up begins before the Daze would be ready again: it is kept for it.
+            let cd = kit
+                .abilities
+                .iter()
+                .find(|a| a.def.key == dazer)
+                .unwrap()
+                .def
+                .cooldown;
+            let near = foe(false, Some(cd - 1.0), 0.9, Some(0.5));
+            let held = held_for(&kit, None, &near);
+            let slot = kit
+                .abilities
+                .iter()
+                .position(|a| a.def.key == dazer)
+                .unwrap();
+            assert_eq!(held, 1 << slot, "{} held for the wind-up", dazer);
+            assert_eq!(
+                wanted_ability(&kit, None, true, false, |_| 1, |_| 0, None, held)
+                    .map(|i| kit.abilities[i].def.key.as_str())
+                    .filter(|k| *k == dazer),
+                None
+            );
+            // Far from the next one, the Daze is the rotation's to use.
+            let far = foe(false, Some(cd + 5.0), 0.9, Some(0.5));
+            assert_eq!(held_for(&kit, None, &far), Hold::default());
+            // A foe with no heavy blow holds nothing.
+            assert_eq!(
+                held_for(&kit, None, &foe(false, None, 0.9, None)),
+                Hold::default()
+            );
+            // Within a few seconds of a wind-up it saves what the Daze costs, and no sooner.
+            let cost = kit.abilities[slot].def.cost;
+            assert_eq!(
+                held_for(&kit, None, &foe(false, Some(2.0), 0.9, None)).reserve,
+                cost
+            );
+            assert_eq!(
+                held_for(
+                    &kit,
+                    None,
+                    &foe(false, Some(RESERVE_LEAD_S + 1.0), 0.9, None)
+                )
+                .reserve,
+                0.0
+            );
+            // Already Dazed with time to carry through it: nothing to save for.
+            let mut long = Effects::default();
+            long.apply(Effect::Dazed, 0.0);
+            assert_eq!(
+                held_for(&kit, Some(&long), &foe(false, Some(1.0), 0.9, None)).reserve,
+                0.0
+            );
+        }
+    }
+
+    #[test]
+    fn the_bot_keeps_a_bleed_on_for_a_bandage_and_spoils_one_it_missed() {
+        use super::super::effects::Effect;
+        for kit in [ready(&HeroState::default()), ready(&rogue(0.0))] {
+            let key = |i: Option<usize>| i.map(|i| kit.abilities[i].def.key.as_str());
+            let bleeder = if kit.kit.id == "warrior" {
+                "rend"
+            } else {
+                "rupture"
+            };
+            // Health still well above the mark: no bleed for it yet.
+            assert_eq!(
+                mechanics_pick(&kit, None, &foe(false, None, 0.7, Some(0.5))),
+                None
+            );
+            // Within the lead of the mark: a bleed goes on, unless one is up with time to spare.
+            let close = foe(false, None, 0.5 + BLEED_LEAD / 2.0, Some(0.5));
+            assert_eq!(key(mechanics_pick(&kit, None, &close)), Some(bleeder));
+            let mut bleeding = Effects::default();
+            bleeding.apply(Effect::Bleeding, 40.0);
+            assert_eq!(mechanics_pick(&kit, Some(&bleeding), &close), None);
+            bleeding.tick(super::super::effects::BLEED_S - 1.0);
+            assert_eq!(
+                key(mechanics_pick(&kit, Some(&bleeding), &close)),
+                Some(bleeder),
+                "renewed with a second to go"
+            );
+            // Past the mark with no bandage begun (all spent): nothing to do.
+            assert_eq!(
+                mechanics_pick(&kit, None, &foe(false, None, 0.4, None)),
+                None
+            );
+            // A bandage under way on a foe that is not bleeding: spoil it now.
+            let mut binding = foe(false, None, 0.52, Some(0.25));
+            binding.bandaging = true;
+            assert_eq!(key(mechanics_pick(&kit, None, &binding)), Some(bleeder));
+            assert_eq!(mechanics_pick(&kit, Some(&bleeding), &binding), None);
+        }
+    }
+
+    #[test]
+    fn the_naive_bot_mashes_what_is_ready_in_slot_order_and_never_holds() {
+        let kit = ready(&HeroState::default());
+        let key = |p: Plan| match p {
+            Plan::Press(i) => Some(kit.abilities[i].def.key.as_str()),
+            _ => None,
+        };
+        // Slot order, whatever the foe has: Heroic Strike first (Revenge needs an Opening).
+        assert_eq!(key(naive_plan(&kit, true)), Some("heroic_strike"));
+        let mut kit2 = ready(&HeroState::default());
+        kit2.abilities[0].left = 1.0;
+        assert_eq!(
+            key(naive_plan(&kit2, true)),
+            Some("thunder_clap"),
+            "the next that is ready"
+        );
+        kit2.abilities[1].left = 1.0;
+        assert_eq!(key(naive_plan(&kit2, true)), Some("rend"));
+        kit2.abilities[2].left = 1.0;
+        assert_eq!(
+            key(naive_plan(&kit2, true)),
+            None,
+            "Revenge needs its Opening"
+        );
+        kit2.effects
+            .apply(super::super::effects::Effect::Opening, 0.0);
+        assert_eq!(key(naive_plan(&kit2, true)), Some("revenge"));
+        // Short of rage it presses the one it can pay for, and with none it waits.
+        let mut poor = ready(&HeroState::default());
+        poor.resource = 16.0;
+        assert_eq!(key(naive_plan(&poor, true)), Some("thunder_clap"));
+        poor.resource = 2.0;
+        assert_eq!(naive_plan(&poor, true), Plan::Idle);
+        assert_eq!(naive_plan(&kit, false), Plan::Idle, "out of reach");
     }
 
     fn named(state: &HeroState, p: Plan) -> Option<&str> {
