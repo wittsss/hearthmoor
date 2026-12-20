@@ -4,6 +4,8 @@
 //!   drinks a carried healing potion below 40% health.
 //! - `HEARTHMOOR_AUTOQUEST=1` plays the quests: talks, accepts, fights what each objective asks,
 //!   rests when hurt, hands in. `HEARTHMOOR_EXIT_WHEN_DONE=1` quits once every quest is done.
+//!   Without `HEARTHMOOR_AUTOCRAFT` it leaves the trades line (`trade_quests`) untaken and counts
+//!   the chain done without it.
 //!   It pulls one foe at a time: it weighs every idle foe's aggro reach (and stroll), starts a pull
 //!   from the side of the target away from the rest, walks round their reach, waits a few seconds
 //!   for a stroller to clear a pull, tops up health before a pull (more before a named foe or a
@@ -82,7 +84,7 @@ use super::dialog::{self, Action, Dialog, Page};
 use super::effects::{Afflictions, Effects};
 use super::hero::{Hero, MoveOrder};
 use super::npcs::{Npc, TalkOrder};
-use super::quests::{AbilityLanded, Killed, Objective, Quests};
+use super::quests::{AbilityLanded, Book, Killed, Objective, Quests};
 use super::skills::{CombatStyle, Skill, Skills};
 use super::ui::Chronicle;
 use super::units::{flat, Fx};
@@ -1394,6 +1396,32 @@ fn sellable_junk(inv: &Inventory, zone: &Zone) -> Vec<u64> {
 
 /// Plays the quest chain.
 #[allow(clippy::too_many_arguments)]
+/// The trades line: quests whose every objective is a delivery, a craft or a trade skill's level,
+/// and every quest that needs one of them. Only the craft bot (`HEARTHMOOR_AUTOCRAFT`) makes what
+/// they ask for, so the quest bot alone leaves them untaken.
+fn trade_quests(book: &Book) -> Vec<String> {
+    let trade_skill = |s: &str| {
+        matches!(
+            Skill::from_key(s),
+            Some(Skill::Mining | Skill::Blacksmithing | Skill::Herbalism | Skill::Alchemy)
+        )
+    };
+    let mut out: Vec<String> = Vec::new();
+    for q in &book.quest {
+        let trade = !q.objective.is_empty()
+            && q.objective.iter().all(|o| match o {
+                Objective::Deliver { .. } | Objective::Craft { .. } => true,
+                Objective::Level { skill, .. } => trade_skill(skill),
+                _ => false,
+            });
+        // The book lists a quest after what it requires, so one pass sees every chain.
+        if trade || q.requires.iter().any(|r| out.contains(r)) {
+            out.push(q.id.clone());
+        }
+    }
+    out
+}
+
 fn autoquest(
     (real, game): (Res<Time<Real>>, Res<Time>),
     zone: Res<Zone>,
@@ -1420,7 +1448,20 @@ fn autoquest(
             info!("bot: payoff {} as {}", l.ability, state.kit.id);
         }
     }
-    if quests.all_done() {
+    // Without the craft bot nothing mines, smelts, smiths or brews, so the trades line is left alone.
+    let skipped = if env_on("HEARTHMOOR_AUTOCRAFT") {
+        Vec::new()
+    } else {
+        trade_quests(&quests.book)
+    };
+    let finished = quests.all_done()
+        || (!skipped.is_empty()
+            && quests
+                .book
+                .quest
+                .iter()
+                .all(|q| quests.is_done(&q.id) || skipped.contains(&q.id)));
+    if finished {
         if bot.done_at.is_none() {
             bot.done_at = Some(now);
             info!("bot: every quest is done");
@@ -1475,8 +1516,13 @@ fn autoquest(
         let action = match &open.page {
             Page::Menu => dialog::options(&quests, &skills, open.entry)
                 .into_iter()
-                .find(|p| !matches!(p, Page::Progress(_)))
+                .find(|p| match p {
+                    Page::Progress(_) => false,
+                    Page::Offer(id) => !skipped.contains(id),
+                    _ => true,
+                })
                 .map_or(Action::Close, Action::Show),
+            Page::Offer(id) if skipped.contains(id) => Action::Close,
             Page::Offer(id) => {
                 shots.ask(now, 0.0, "offer");
                 Action::Accept(id.clone())
@@ -1932,7 +1978,7 @@ fn autoquest(
         .book
         .quest
         .iter()
-        .find(|q| quests.available(q) && person(q.giver).is_some())
+        .find(|q| quests.available(q) && !skipped.contains(&q.id) && person(q.giver).is_some())
         .map(|q| (q.giver, q.title.clone()));
     if let Some((giver, title)) = offer {
         if let Some(e) = person(giver) {
@@ -5104,7 +5150,8 @@ fn record_balance(
             r.kits
         );
     }
-    let done = quests.all_done();
+    // The quest bot sets `done_at` when its chain is done, the trades line left out without the craft bot.
+    let done = quests.all_done() || bot.as_deref().is_some_and(|b| b.done_at.is_some());
     if done || exiting {
         bal.tracker.finish(&obs, done);
         let craft_report = craft.map(|c| {
@@ -6191,6 +6238,13 @@ stackable = 5
         assert!(spare2
             .iter()
             .any(|&(g, cnt, val)| g == heal_guid && cnt == 2 && val == 10));
+    }
+
+    #[test]
+    fn the_quest_bot_alone_skips_the_trades_line_and_only_it() {
+        let book = Book::northshire();
+        let skipped = trade_quests(&book);
+        assert_eq!(skipped, ["bars", "dagger", "herbs", "draught", "craftsman"]);
     }
 
     #[test]
