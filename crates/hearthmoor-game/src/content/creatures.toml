@@ -69,8 +69,8 @@ damage = 1.22
 entry = 103
 when_quest = "bounty_padfoot"
 tier = "boss"
-hp_mult = 9.5
-damage_mult = 0.9
+hp_mult = 10.0
+damage_mult = 0.8
 drops = [
     { item = 1917, chance = 0.8 }, # Jeweled Dagger
     { item = 2961, chance = 0.3 }, # Burnt Leather Vest
@@ -82,7 +82,7 @@ name = "Heavy strike"
 every_s = 15.0
 first_s = 10.0
 windup_s = 2.0
-damage_mult = 10.0
+damage_mult = 8.0
 stumble_mult = 0.5
 say = "Garrick Padfoot draws back his blade!"
 stumble_say = "Garrick Padfoot stumbles, his blow gone wide!"
