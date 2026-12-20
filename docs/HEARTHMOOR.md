@@ -96,8 +96,8 @@ begins when no blow is winding, and no wind-up begins while a bandage binds), an
 when the foe is whole again at home.
 
 The one elite is **Garrick Padfoot at the capstone** (quest 28): `bounty_padfoot` turns on a Garrick
-with 10.5x the Boss tier's HP (about 14,650) and 1.35x its damage, and a fight that takes thought
-(the numbers are `content/creatures.toml`'s; the fight lasts about 70 to 95 game seconds for a
+with 10.5x the Boss tier's HP (about 14,650) and 1.05x its damage, and a fight that takes thought
+(the numbers are `content/creatures.toml`'s; the fight lasts about 70 to 110 game seconds for a
 hero that answers it):
 
 - **A heavy strike about every 15 s** (the first 10 s in). Garrick says "draws back his blade!", the
