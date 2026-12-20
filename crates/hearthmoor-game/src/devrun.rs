@@ -5637,8 +5637,8 @@ mod tests {
             (named(&state, p), matches!(p, Plan::Press(_))),
             (Some("eviscerate"), true)
         );
-        // Short of its 35 Energy it saves up rather than spend 25 on Sinister Strike.
-        state.resource = 30.0;
+        // Short of its 30 Energy it saves up rather than spend on Sinister Strike.
+        state.resource = 25.0;
         let p = plan(&state, &fx);
         assert!(matches!(p, Plan::Pool(_)), "{p:?}");
         assert_eq!(named(&state, p), Some("eviscerate"));

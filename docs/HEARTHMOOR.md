@@ -93,15 +93,15 @@ plain Boss. The bot cuts the called thugs down first, then goes back to him. In
 Abilities do not level; they unlock at a skill level, and some also need a trainer quest. They are
 data in `content/abilities.toml` (cooldown, resource cost, hit, effects), and each builds on an
 earlier one's effect. Warrior abilities spend Rage (built from white swings, bleeds and damage
-taken; spenders do not refund Rage); Rogue abilities spend regenerating Energy (11.5/s). Both
+taken; spenders do not refund Rage); Rogue abilities spend regenerating Energy (15/s). Both
 Heroic Strike and Sinister Strike are gated behind Llane's trainer quest so both kits start equal:
 
 | Key | Warrior / Rogue | Unlock | Does |
 | --- | --- | --- | --- |
 | 1 | Heroic Strike / Sinister Strike | Attack 1, Llane's quest | Warrior: heavy hit, 1.5× on Dazed, +3 s to Bleed (28 Rage, 1.5 s CD). Rogue: quick strike that stacks Sundered, 1.25× on Dazed, 1.15× on Bleeding (40 Energy, 0.5 s CD) |
 | 2 | Thunder Clap / Gouge | Strength 5 (Thunder Clap: Llane's quest) | Warrior: hits and Dazes within 8 yd (15 Rage, 8 s CD). Rogue: single-target hit and Daze (20 Energy, 10 s CD) |
-| 3 | Rend / Rupture | Attack 10 | 12 s of Bleeding (10 Rage / 25 Energy) |
-| 4 | Revenge / Eviscerate | Defence 10 | Warrior: heavy hit + Daze during an Opening (5 Rage). Rogue: finisher consuming Sundered stacks, bonus vs Bleeding and Dazed (35 Energy) |
+| 3 | Rend / Rupture | Attack 10 | 12 s of Bleeding (10 Rage / 22 Energy) |
+| 4 | Revenge / Eviscerate | Defence 10 | Warrior: heavy hit + Daze during an Opening (5 Rage). Rogue: finisher consuming Sundered stacks, bonus vs Bleeding and Dazed (30 Energy) |
 
 Effects (`effects.rs`): Dazed (6 s, creatures move at half speed), Bleeding (12 s, a tick every
 2 s), Opening (4 s after a creature dodges the hero or the hero blocks); Sundered is defined for a
