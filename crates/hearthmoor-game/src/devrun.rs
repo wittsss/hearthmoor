@@ -1084,10 +1084,20 @@ fn mechanics_pick(state: &HeroState, target_fx: Option<&Effects>, foe: &FoeCx) -
     None
 }
 
-/// Whether a bandage is about to start: health above its mark, within [`BLEED_LEAD`] of it.
+/// Whether a bleed can be laid on now: one is unlocked, off cooldown and affordable.
+fn bleed_ready(state: &HeroState) -> bool {
+    (0..state.abilities.len()).any(|i| {
+        sets(state, i, super::effects::Effect::Bleeding)
+            && usable(state, i)
+            && state.resource >= state.abilities[i].def.cost
+    })
+}
+
+/// Whether a bandage is about to start: its mark is near (within [`BLEED_LEAD`]) or just passed
+/// and he has not yet begun it (a blow winding up goes first).
 fn bandage_soon(foe: &FoeCx) -> bool {
     foe.bandage_below
-        .is_some_and(|mark| foe.share > mark && foe.share <= mark + BLEED_LEAD)
+        .is_some_and(|mark| foe.share <= mark + BLEED_LEAD)
 }
 
 /// What the bot holds back against a foe's mechanics: a plain Daze is kept for the wind-up when
@@ -2120,8 +2130,25 @@ fn autoquest(
         .entity
         .and_then(|e| creatures.get(e).ok())
         .is_some_and(|(_, _, c)| c.add && c.alive());
+    // A bandage being bound (or about to be) on the target with a bleed in hand: the bleed goes on
+    // first (it is three seconds' work) and the called fighters wait for it. The naive bot does not look.
+    let spoiling = !naive()
+        && target
+            .entity
+            .and_then(|e| creatures.get(e).ok().map(|(_, _, c)| (e, c)))
+            .is_some_and(|(e, c)| {
+                c.alive()
+                    && (c.is_bandaging()
+                        || c
+                            .next_bandage_below()
+                            .is_some_and(|mark| c.hp / c.max_hp.max(1.0) < mark))
+                    && !afflictions
+                        .get(e)
+                        .is_some_and(|f| f.has(super::effects::Effect::Bleeding))
+                    && bleed_ready(&state)
+            });
     // The naive bot (`HEARTHMOOR_NAIVE=1`) never turns on the fighters an elite foe calls.
-    if !on_add && naive_level() != 1 {
+    if !on_add && !spoiling && naive_level() != 1 {
         let add = creatures
             .iter()
             .filter(|(_, _, c)| c.add && c.alive() && c.mode == Mode::Chase)
