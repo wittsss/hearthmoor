@@ -66,13 +66,15 @@ struct TierOverride {
     tier: CreatureTier,
 }
 
-/// One creature's own tuning, on top of its tier and level rows: an elite foe. It applies to every
-/// spawn of `entry` while `when_quest` is taken (or always, with none), and a creature already
-/// standing at full health picks it up the moment it turns on ([`elite_sync`]).
+/// One creature's own tuning, on top of its tier and level rows: an elite foe, or just its drops.
+/// It applies to every spawn of `entry` while `when_quest` is taken (or always, with none), and a
+/// creature already standing at full health picks it up the moment it turns on ([`elite_sync`]).
+/// An entry may have several, for different quests: the first listed whose quest is taken wins,
+/// so the one for the later quest comes first and the plain one after it.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Override {
-    /// The `creature_template` entry it applies to; at most one override per entry.
+    /// The `creature_template` entry it applies to.
     entry: u32,
     /// The quest that turns it on, once taken (in the log or handed in).
     #[serde(default)]
@@ -95,6 +97,18 @@ struct Override {
     /// What happens as its health falls, each once per fight.
     #[serde(default)]
     phase: Vec<Phase>,
+}
+
+impl Override {
+    /// It changes nothing about the fight (stats, swing rate, phases): it is only a row of drops,
+    /// which a plain creature carries without being an elite.
+    fn drops_only(&self) -> bool {
+        self.tier.is_none()
+            && self.hp_mult == 1.0
+            && self.damage_mult == 1.0
+            && self.attack_speed_mult == 1.0
+            && self.phase.is_empty()
+    }
 }
 
 /// One of an elite foe's own drops: an `item_template` entry and the chance it falls, rolled once
@@ -226,11 +240,20 @@ impl CreatureTuning {
         let positive = |v: f32| v.is_finite() && v > 0.0 && v <= 20.0;
         for (i, o) in self.creature_override.iter().enumerate() {
             let at = format!("creature_override {} (entry {})", i + 1, o.entry);
-            if self.creature_override[..i]
-                .iter()
-                .any(|p| p.entry == o.entry)
-            {
-                out.push(format!("{at}: a second override for the same creature"));
+            // One per entry and quest, and none after one that always applies.
+            let earlier = || {
+                self.creature_override[..i]
+                    .iter()
+                    .filter(|p| p.entry == o.entry)
+            };
+            if earlier().any(|p| p.when_quest == o.when_quest) {
+                out.push(format!(
+                    "{at}: a second override for the same creature and quest"
+                ));
+            } else if earlier().any(|p| p.when_quest.is_none()) {
+                out.push(format!(
+                    "{at}: an earlier override of the creature always applies, so this one never does"
+                ));
             }
             if zone.creature(o.entry).is_none() {
                 out.push(format!("{at}: creature {} is in no zone file", o.entry));
@@ -775,9 +798,11 @@ pub(super) fn think(
     }
 }
 
-/// Puts an elite override on a creature that is standing whole when its quest is taken: the
-/// stats it spawned with are re-scaled and its health refilled, so Garrick Padfoot is the elite
-/// from the moment `bounty_padfoot` is accepted, and again after every respawn.
+/// Puts an override on a creature that is standing whole when its quest is taken: the stats it
+/// spawned with are re-scaled and its health refilled, so Garrick Padfoot is the elite from the
+/// moment `bounty_padfoot` is accepted, and again after every respawn. A creature that carries
+/// the override of an earlier quest changes to this one when the quest of a first-listed one is
+/// taken and it stands whole again.
 pub(super) fn elite_sync(
     quests: Res<Quests>,
     zone: Res<Zone>,
@@ -788,12 +813,15 @@ pub(super) fn elite_sync(
         return;
     }
     for (mut c, mut store) in &mut creatures {
-        if c.elite.is_some() || !c.alive() || c.add || c.hp < c.max_hp {
+        if !c.alive() || c.add || c.hp < c.max_hp {
             continue;
         }
         let Some(i) = t.active_override(c.entry, &quests) else {
             continue;
         };
+        if c.elite == Some(i) {
+            continue;
+        }
         let Some(def) = zone.creature(c.entry) else {
             continue;
         };
@@ -805,10 +833,21 @@ pub(super) fn elite_sync(
         c.damage = damage;
         c.reset_fight();
         units::set_health(&mut store, hp, hp);
-        info!(
-            "hearthmoor: elite {}: {hp:.0} hp, {damage:.1} a swing every {:.2}s",
-            c.name, c.attack_s
-        );
+        if ov.drops_only() {
+            info!(
+                "hearthmoor: {} carries drops: {:?}",
+                c.name,
+                ov.drops
+                    .iter()
+                    .map(|d| (d.item, d.chance))
+                    .collect::<Vec<_>>()
+            );
+        } else {
+            info!(
+                "hearthmoor: elite {}: {hp:.0} hp, {damage:.1} a swing every {:.2}s",
+                c.name, c.attack_s
+            );
+        }
     }
 }
 
@@ -840,7 +879,11 @@ pub(super) fn phases(
     let t = tuning();
     let mut calls: Vec<(Vec3, u32, u32)> = Vec::new();
     for (e, tf, mut c) in &mut creatures {
-        let Some(ov) = c.elite.and_then(|i| t.creature_override.get(i)) else {
+        let Some(ov) = c
+            .elite
+            .and_then(|i| t.creature_override.get(i))
+            .filter(|o| !o.drops_only())
+        else {
             continue;
         };
         if fight.entity == Some(e) {
@@ -1095,7 +1138,15 @@ mod tests {
             "{base}drops = [{{ item = 1 }}, {{ item = 1, chance = 0.5 }}]\n"
         ))
         .contains("listed twice"));
-        assert!(bad(&format!("{base}{base}")).contains("second override"));
+        assert!(bad(&format!("{base}{base}"))
+            .contains("second override for the same creature and quest"));
+        // Two quests may share a creature, but not after one that always applies.
+        let quest = |q: &str| format!("{base}when_quest = \"{q}\"\n");
+        assert_eq!(
+            bad(&format!("{}{}", quest("bounty_padfoot"), quest("padfoot"))),
+            ""
+        );
+        assert!(bad(&format!("{base}{}", quest("padfoot"))).contains("always applies"));
         let phase = |body: &str| format!("{base}[[creature_override.phase]]\n{body}\n");
         assert!(bad(&phase("below_hp = 1.5\nsay = \"x\"")).contains("below_hp 1.5"));
         assert!(bad(&phase("below_hp = 0.5")).contains("does nothing"));
@@ -1252,5 +1303,135 @@ mod tests {
         assert_eq!(adds(&mut app), 2);
         let c = app.world().get::<Creature>(boss).unwrap();
         assert!(c.attack_s < before, "{} vs {before}", c.attack_s);
+    }
+
+    fn taken(ids: &[&str]) -> Quests {
+        let mut save = crate::save::SaveFile::default();
+        for id in ids {
+            save.quests.insert(
+                (*id).into(),
+                crate::save::QuestSave {
+                    done: false,
+                    progress: vec![0],
+                },
+            );
+        }
+        Quests::new(Book::northshire(), &save)
+    }
+
+    #[test]
+    fn the_plain_boss_keeps_his_stats_and_drops_the_dagger_at_fifteen_percent() {
+        let t = tuning_from("");
+        let zone = test_zone();
+        let def = zone.creature(103).unwrap();
+        let plain = &t.creature_override[1];
+        assert_eq!(
+            (plain.entry, plain.when_quest.as_deref()),
+            (103, Some("padfoot"))
+        );
+        assert!(plain.drops_only() && !t.creature_override[0].drops_only());
+        assert_eq!(
+            plain.drops,
+            [Drop {
+                item: 1917,
+                chance: 0.15
+            }]
+        );
+        // His stats and swing are the tier's, exactly, with or without the override.
+        assert_eq!(t.scale_with(def, 1, 5, Some(plain)), t.scale(def, 1, 5));
+        let mut c = Creature::test_dummy(Mode::Chase);
+        (c.base_attack_s, c.attack_s, c.elite) = (2.0, 2.0, Some(1));
+        c.refresh_swing();
+        assert_eq!(c.attack_s, 2.0);
+
+        // His own row is 15% over many seeded kills, and the elite's the old 80%.
+        let zone = test_zone_with_drop(&t.creature_override[0].drops);
+        let share = |elite: usize| {
+            let mut c = Creature::test_dummy(Mode::Dead);
+            c.elite = Some(elite);
+            let mut rng = Rng::seeded(42);
+            let n = 20_000;
+            let fell = (0..n)
+                .filter(|_| {
+                    !crate::loot::roll_elite_drops(&zone, elite_drops(&c), &mut rng).is_empty()
+                })
+                .count();
+            fell as f64 / f64::from(n)
+        };
+        let plain_share = share(1);
+        assert!(
+            (plain_share - 0.15).abs() < 0.01,
+            "plain boss {plain_share}"
+        );
+        let elite_dagger = {
+            let mut c = Creature::test_dummy(Mode::Dead);
+            c.elite = Some(0);
+            let mut rng = Rng::seeded(42);
+            (0..20_000)
+                .filter(|_| {
+                    crate::loot::roll_elite_drops(&zone, elite_drops(&c), &mut rng).contains(&1917)
+                })
+                .count() as f64
+                / 20_000.0
+        };
+        assert!((elite_dagger - 0.8).abs() < 0.01, "elite {elite_dagger}");
+        // Neither plain creatures nor the plain boss before `padfoot` carry anything.
+        assert!(elite_drops(&Creature::test_dummy(Mode::Dead)).is_empty());
+    }
+
+    #[test]
+    fn the_elite_wins_once_its_quest_is_taken() {
+        let t = tuning_from("");
+        assert_eq!(t.active_override(103, &taken(&[])), None);
+        assert_eq!(t.active_override(103, &taken(&["padfoot"])), Some(1));
+        assert_eq!(t.active_override(103, &taken(&["bounty_padfoot"])), Some(0));
+        assert_eq!(
+            t.active_override(103, &taken(&["padfoot", "bounty_padfoot"])),
+            Some(0),
+            "both taken: the elite is first"
+        );
+    }
+
+    #[test]
+    fn a_plain_boss_standing_whole_becomes_the_elite_when_the_bounty_is_taken() {
+        let mut app = App::new();
+        app.insert_resource(test_zone())
+            .insert_resource(taken(&["padfoot"]))
+            .add_systems(Update, elite_sync);
+        let mut garrick = Creature::test_dummy(Mode::Idle);
+        (garrick.entry, garrick.level, garrick.hp, garrick.max_hp) = (103, 4, 100.0, 100.0);
+        let e = app
+            .world_mut()
+            .spawn((garrick, benilla_app::host::ObjectStore::default()))
+            .id();
+        let state = |app: &mut App| {
+            let c = app.world().get::<Creature>(e).unwrap();
+            (c.elite, c.max_hp)
+        };
+        let t = tuning_from("");
+        let zone = test_zone();
+        let def = zone.creature(103).unwrap();
+        let spawns = zone.spawn_count(103);
+
+        // The plain boss: his tier's HP, the dagger row on him, no elite.
+        app.update();
+        let (elite, hp) = state(&mut app);
+        assert_eq!(elite, Some(1));
+        assert_eq!(hp, t.scale(def, spawns, 4).0);
+        // Quest 28 taken, and he is whole: the elite takes over at once.
+        app.insert_resource(taken(&["padfoot", "bounty_padfoot"]));
+        app.update();
+        let (elite, hp) = state(&mut app);
+        assert_eq!(elite, Some(0));
+        let want = t
+            .scale_with(def, spawns, 4, Some(&t.creature_override[0]))
+            .0;
+        assert_eq!(hp, want);
+        assert!(hp > 5.0 * t.scale(def, spawns, 4).0 * 0.95, "{hp}");
+        // Hurt, he keeps what he has.
+        app.world_mut().get_mut::<Creature>(e).unwrap().elite = Some(1);
+        app.world_mut().get_mut::<Creature>(e).unwrap().hp = 50.0;
+        app.update();
+        assert_eq!(state(&mut app).0, Some(1), "not changed mid-fight");
     }
 }

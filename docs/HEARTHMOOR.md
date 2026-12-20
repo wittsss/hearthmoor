@@ -68,7 +68,8 @@ On top of the tiers, `[[creature_override]]` rows tune one creature entry as an 
 drops on top of its loot table, each rolled on its own at its `chance`: `{ item, chance }`, the chance
 in (0, 1] and 1 when left out), `when_quest` (the override applies once that
 quest is taken, in the log or handed in; a creature already standing whole picks it up at once and
-again after every respawn) and `[[creature_override.phase]]` rows. A phase fires once a fight when
+again after every respawn; an entry may have one row per quest, and the first listed whose quest is
+taken wins, so the later quest's row comes first) and `[[creature_override.phase]]` rows. A phase fires once a fight when
 its `below_hp` share of maximum health is passed: it can `say` a line in the chronicle, `call`
 `{ entry, count }` fighters from beside it (ordinary spawns of that creature, already on the hero,
 with no respawn row, sent away if the chase ends) and speed its swings with `attack_speed_mult`
@@ -83,8 +84,13 @@ table, each rolled on its own: a Jeweled Dagger (80%, required level 5), and a B
 and Burnt Leather Breeches (30% each), the two pieces of [Padfoot's Burnt Leathers](#item-sets).
 `scripts/zones.psd1`'s `items` exports them for him (another drop is an item named there, a
 re-export, then a row in `drops`). The rolls use the game's seeded `Rng`, so `HEARTHMOOR_SEED` runs
-are alike; each kill logs `hearthmoor: elite drop: <item> fell from Garrick Padfoot`. In quest 11 he
-is still the plain Boss. The bot cuts the called thugs down first, then goes back to him. In
+are alike; each kill logs `hearthmoor: elite drop: <item> fell from Garrick Padfoot`. In quest 11
+(`padfoot`) he is still the plain Boss, stats and swing exactly the tier's, with a second, drops-only
+row (`when_quest = "padfoot"`): a 15% Jeweled Dagger. It is no elite (no phases, no `elite fight` in
+the log; `hearthmoor: Garrick Padfoot carries drops: ...` says it is on), and listed after the
+elite's row, so a Garrick standing whole when `bounty_padfoot` is taken becomes the elite at once,
+with the elite's own 80% dagger and set pieces instead. The bot cuts the called thugs down first,
+then goes back to him. In
 `HEARTHMOOR_AUTOQUEST` + `HEARTHMOOR_AUTOCRAFT` runs the fight is logged as
 `hearthmoor: elite fight: ... after <s>s; hero low <pct>%; called <n>; enraged <bool>`.
 
@@ -129,7 +135,7 @@ teaches one thing:
 | 8 | Thunder in the Ranks | Llane | Fighting crowds | Ensign Cloak |
 | 9 | The Echo Ridge Kobolds | McBride | — | Outfitter Belt |
 | 10 | Brigands in the Vineyard | McBride | Tougher foes | Layered Tunic |
-| 11 | The Man Behind the Mask | McBride | A boss: Garrick Padfoot | Pikeman Shield |
+| 11 | The Man Behind the Mask | McBride | A boss: Garrick Padfoot (plain Boss stats; 15% chance of a Jeweled Dagger) | Pikeman Shield |
 | 12 | Bars for the Armorer | Godric Rothgar | Smelting: hand in 4 Copper Bars (needs `scrap`) | Blacksmithing XP, Elixir of Minor Defense |
 | 13 | A Blade for the Watch | Godric → Deputy Willem | Smithing: craft a Copper Dagger | Blacksmithing XP, Elixir of Lion's Strength |
 | 14 | Herbs for Merissa | Merissa Stilwell | Herbalism: hand in 3 Peacebloom and 2 Silverleaf (needs `pelts`) | Herbalism XP |
