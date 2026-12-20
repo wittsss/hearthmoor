@@ -240,6 +240,11 @@ impl Afflictions {
         self.by_unit.get(&e)
     }
 
+    /// The effects on `e`, to change them; none made for a unit that has none.
+    pub(super) fn get_mut(&mut self, e: Entity) -> Option<&mut Effects> {
+        self.by_unit.get_mut(&e)
+    }
+
     /// The share of its speed `e` keeps: what a creature's movement multiplies its pace by.
     pub(super) fn speed(&self, e: Entity) -> f32 {
         self.get(e).map_or(1.0, Effects::speed)

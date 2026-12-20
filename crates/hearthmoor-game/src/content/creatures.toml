@@ -57,7 +57,8 @@ damage = 1.22
 #                                `stumble_say`, and the hero gets an Opening
 #   [[creature_override.bandage]]  below_hp (share of max HP, once per row per fight): the foe
 #                                stops swinging and heals `heal` (share of max HP) over `over_s`;
-#                                damage does not stop it, a bleed does (fail_say)
+#                                damage does not stop it; it begins by clearing any bleed on the
+#                                foe, and a bleed laid on it while it binds does (fail_say)
 #
 # Garrick Padfoot, back at the vineyard shack with his crew for `bounty_padfoot`: the capstone is
 # an elite fight. The earlier `padfoot` quest meets him as the plain boss. His own drops are
@@ -81,7 +82,7 @@ name = "Heavy strike"
 every_s = 15.0
 first_s = 10.0
 windup_s = 2.0
-damage_mult = 3.0
+damage_mult = 5.0
 stumble_mult = 0.5
 say = "Garrick Padfoot draws back his blade!"
 stumble_say = "Garrick Padfoot stumbles, his blow gone wide!"

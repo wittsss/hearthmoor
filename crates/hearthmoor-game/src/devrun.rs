@@ -26,8 +26,8 @@
 //!   the ore, herbs, bars, pieces and potions so far, and ride the balance CSV (below).
 //!   Against an elite foe's mechanics (a heavy blow that winds up, a bandage) it answers them like
 //!   a player who watches the bar: it Dazes a wind-up (keeping its Daze and the resource for it as
-//!   the next one nears, and not caring whom a Thunder Clap wakes), keeps a bleed on as a bandage
-//!   would start and spoils one under way, and cuts down the fighters the foe calls first.
+//!   the next one nears, and not caring whom a Thunder Clap wakes), holds its bleed (off cooldown, its cost
+//!   saved) as a bandage nears and spoils the bandage as he binds, and cuts down the fighters the foe calls first.
 //!   `HEARTHMOOR_NAIVE=1` is the same bot played without that, for measuring what the mechanics ask:
 //!   against such a foe it mashes every ability that is ready and affordable in slot order and
 //!   never turns on its called fighters; `HEARTHMOOR_NAIVE=2` mashes but still cuts the called
@@ -1038,11 +1038,10 @@ fn foe_cx(c: &Creature) -> Option<FoeCx> {
     })
 }
 
-/// Health share before a bandage's mark at which the bot starts a bleed, so it is on as the
-/// bandage would start (a bleed lasts 12 s, about a tenth of a capstone's health).
-const BLEED_LEAD: f32 = 0.06;
-/// A bleed with less than this left is renewed ahead of a bandage.
-const BLEED_RENEW_S: f32 = 3.0;
+/// Health share above a bandage's mark from which the bot stops pressing its bleed and keeps it
+/// (and what it costs) ready: the bandage clears any bleed as it starts, so the bleed that spoils
+/// it is the one laid on while he binds (a bleed's cooldown is about ten seconds of the fight).
+const BLEED_LEAD: f32 = 0.14;
 
 /// Whether `i` can be pressed now: unlocked, off cooldown and its requirement met. Against a foe
 /// winding up a blow, an area Daze is worth waking a neighbour for.
@@ -1062,7 +1061,6 @@ fn sets(state: &HeroState, i: usize, effect: super::effects::Effect) -> bool {
 /// What a player answering a foe's mechanics presses, ahead of the usual rotation:
 /// 1. a bandage under way and the foe not bleeding: a bleed spoils it;
 /// 2. a heavy blow winding up and the foe not Dazed: Daze it, and it stumbles;
-/// 3. a bandage about to start (health within [`BLEED_LEAD`] of its mark): a bleed on it by then.
 fn mechanics_pick(state: &HeroState, target_fx: Option<&Effects>, foe: &FoeCx) -> Option<usize> {
     use super::effects::Effect;
     let dazed = target_fx.is_some_and(|f| f.has(Effect::Dazed));
@@ -1083,13 +1081,13 @@ fn mechanics_pick(state: &HeroState, target_fx: Option<&Effects>, foe: &FoeCx) -
     if foe.winding && !dazed {
         return pick(Effect::Dazed);
     }
-    let soon = foe
-        .bandage_below
-        .is_some_and(|mark| foe.share > mark && foe.share <= mark + BLEED_LEAD);
-    if soon && bleed_left < BLEED_RENEW_S {
-        return pick(Effect::Bleeding);
-    }
     None
+}
+
+/// Whether a bandage is about to start: health above its mark, within [`BLEED_LEAD`] of it.
+fn bandage_soon(foe: &FoeCx) -> bool {
+    foe.bandage_below
+        .is_some_and(|mark| foe.share > mark && foe.share <= mark + BLEED_LEAD)
 }
 
 /// What the bot holds back against a foe's mechanics: a plain Daze is kept for the wind-up when
@@ -1098,12 +1096,22 @@ fn mechanics_pick(state: &HeroState, target_fx: Option<&Effects>, foe: &FoeCx) -
 /// seconds before a wind-up the resource for that Daze, so it can be pressed the moment it shows.
 fn held_for(state: &HeroState, target_fx: Option<&Effects>, foe: &FoeCx) -> Hold {
     use super::effects::Effect;
+    let mut hold = Hold::default();
+    // A bandage is near and clears any bleed as it starts: the bleed is kept off cooldown, and its
+    // cost saved, for the moment he binds.
+    if bandage_soon(foe) {
+        for (i, a) in state.abilities.iter().enumerate() {
+            if a.unlocked && sets(state, i, Effect::Bleeding) {
+                hold.slots |= 1 << i;
+                hold.reserve += a.def.cost;
+            }
+        }
+    }
     let Some(next) = foe.strike_in else {
-        return Hold::default();
+        return hold;
     };
     let dazed = target_fx.is_some_and(|f| f.has(Effect::Dazed));
     let dazed_left = target_fx.map_or(0.0, |f| f.left(Effect::Dazed));
-    let mut hold = Hold::default();
     for (i, a) in state.abilities.iter().enumerate() {
         if a.def.requires_effect.is_some() || !sets(state, i, Effect::Dazed) {
             continue;
@@ -1123,7 +1131,7 @@ fn held_for(state: &HeroState, target_fx: Option<&Effects>, foe: &FoeCx) -> Hold
             && a.left == 0.0
             && !(dazed && dazed_left > next + 2.5)
         {
-            hold.reserve = hold.reserve.max(a.def.cost);
+            hold.reserve += a.def.cost;
         }
     }
     hold
@@ -6025,7 +6033,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bot_keeps_a_bleed_on_for_a_bandage_and_spoils_one_it_missed() {
+    fn the_bot_holds_its_bleed_for_a_bandage_and_spoils_it_as_he_binds() {
         use super::super::effects::Effect;
         for kit in [ready(&HeroState::default()), ready(&rogue(0.0))] {
             let key = |i: Option<usize>| i.map(|i| kit.abilities[i].def.key.as_str());
@@ -6034,32 +6042,40 @@ mod tests {
             } else {
                 "rupture"
             };
-            // Health still well above the mark: no bleed for it yet.
-            assert_eq!(
-                mechanics_pick(&kit, None, &watch(false, None, 0.7, Some(0.5))),
-                None
-            );
-            // Within the lead of the mark: a bleed goes on, unless one is up with time to spare.
+            let slot = kit
+                .abilities
+                .iter()
+                .position(|a| a.def.key == bleeder)
+                .unwrap();
+            // Health still well above the mark: the bleed is the rotation's to use.
+            let far = watch(false, None, 0.5 + BLEED_LEAD + 0.1, Some(0.5));
+            assert_eq!(held_for(&kit, None, &far), Hold::default());
+            assert_eq!(mechanics_pick(&kit, None, &far), None);
+            // Within the lead of the mark: it is kept off cooldown and its cost saved, and nothing
+            // is forced yet (an old bleed would only be torn off with the wrapping).
             let close = watch(false, None, 0.5 + BLEED_LEAD / 2.0, Some(0.5));
-            assert_eq!(key(mechanics_pick(&kit, None, &close)), Some(bleeder));
-            let mut bleeding = Effects::default();
-            bleeding.apply(Effect::Bleeding, 40.0);
-            assert_eq!(mechanics_pick(&kit, Some(&bleeding), &close), None);
-            bleeding.tick(super::super::effects::BLEED_S - 1.0);
+            let hold = held_for(&kit, None, &close);
+            assert_eq!(hold.slots, 1 << slot, "{bleeder} held");
+            assert_eq!(hold.reserve, kit.abilities[slot].def.cost);
+            assert_eq!(mechanics_pick(&kit, None, &close), None);
             assert_eq!(
-                key(mechanics_pick(&kit, Some(&bleeding), &close)),
-                Some(bleeder),
-                "renewed with a second to go"
+                wanted_ability(&kit, None, true, false, |_| 1, |_| 0, None, hold.slots)
+                    .map(|i| kit.abilities[i].def.key.as_str())
+                    .filter(|k| *k == bleeder),
+                None,
+                "not pressed while held"
             );
-            // Past the mark with no bandage begun (all spent): nothing to do.
+            // Past the mark with no bandage left to come: nothing to hold.
             assert_eq!(
-                mechanics_pick(&kit, None, &watch(false, None, 0.4, None)),
-                None
+                held_for(&kit, None, &watch(false, None, 0.4, None)),
+                Hold::default()
             );
             // A bandage under way on a foe that is not bleeding: spoil it now.
             let mut binding = watch(false, None, 0.52, Some(0.25));
             binding.bandaging = true;
             assert_eq!(key(mechanics_pick(&kit, None, &binding)), Some(bleeder));
+            let mut bleeding = Effects::default();
+            bleeding.apply(Effect::Bleeding, 40.0);
             assert_eq!(mechanics_pick(&kit, Some(&bleeding), &binding), None);
         }
     }
